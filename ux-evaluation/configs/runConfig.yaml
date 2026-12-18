@@ -1,0 +1,61 @@
+# MacVector Automotive UXAgent Batch Evaluation Configuration
+total_personas: 3
+concurrency: 1
+
+demographics:
+  - name: "Role"
+    choices:
+      - { name: "Embedded CAN Firmware Engineer", weight: 1 }
+      - { name: "J1939 Heavy-Duty Fleet Diagnostics Engineer", weight: 1 }
+      - { name: "Vehicle Calibration & Controls Engineer", weight: 1 }
+  - name: "Experience"
+    choices:
+      - { name: "6 years", weight: 1 }
+      - { name: "10 years", weight: 1 }
+      - { name: "14 years", weight: 1 }
+  - name: "Primary Protocol"
+    choices:
+      - { name: "High-Speed CAN 500k & CANdb++ DBC Design", weight: 1 }
+      - { name: "SAE J1939 250k PGN & Multi-Packet BAM/RTS-CTS TP", weight: 1 }
+      - { name: "EV Powertrain Calibration, Oscilloscope Plotting & Cyclic TX", weight: 1 }
+
+general_intent: >-
+  Evaluate MacVector on macOS by starting virtual CAN & SAE J1939 traffic, inspecting DBC bit
+  layouts in CANdb++, filtering J1939 PGNs in Overwrite mode, measuring dual-signal deltas in
+  Graphics, and transmitting a periodic CAN message.
+
+example_persona: |
+  Persona: Senior Embedded CAN Firmware Engineer
+  Background:
+    10 years developing ECU CAN/CAN-FD communication stacks and maintaining vehicle .dbc files.
+  Tooling Habits:
+    Power user of Vector CANalyzer and CANdb++ looking for a native Apple Silicon macOS replacement.
+  UX Expectations:
+    Demands clear 8x8 Intel/Motorola bit-layout visualization, fast J1939 PGN filtering, and responsive 60 FPS signal plotting.
+
+start_url: http://127.0.0.1:8765/
+max_steps: 7
+
+questionnaire:
+  questionnaire_id: macvector_automotive_sus_v1
+  title: MacVector Automotive Engineering Usability Survey (SUS + Domain Feedback)
+  questions:
+    - id: sus_1_frequent_use
+      type: multiple_choice
+      prompt: "I would use MacVector frequently for macOS CAN and SAE J1939 bench analysis. (1 = Strongly disagree, 5 = Strongly agree)"
+      options: ["1", "2", "3", "4", "5"]
+    - id: sus_2_complexity
+      type: multiple_choice
+      prompt: "I found the workspace unnecessarily complex or cumbersome to navigate. (1 = Strongly disagree, 5 = Strongly agree)"
+      options: ["1", "2", "3", "4", "5"]
+    - id: sus_3_ease_of_use
+      type: multiple_choice
+      prompt: "Switching between Trace Overwrite mode, Graphics cursor delta measurement, CANdb++ 8x8 matrix, and Periodic Transmit felt intuitive. (1 = Strongly disagree, 5 = Strongly agree)"
+      options: ["1", "2", "3", "4", "5"]
+    - id: sus_4_confidence
+      type: multiple_choice
+      prompt: "I felt confident interpreting decoded physical signals, enums, and J1939 PGN/TP frames. (1 = Strongly disagree, 5 = Strongly agree)"
+      options: ["1", "2", "3", "4", "5"]
+    - id: ux_improvement_feedback
+      type: short_text
+      prompt: "What concrete UI/UX improvements would make your automotive CAN / J1939 workflow faster?"

@@ -1,0 +1,116 @@
+VERSION "1.0.0"
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_VALTYPE_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: VCU BMS Inverter_Front ABS_ESC Gateway
+
+VAL_TABLE_ GearSelectorTbl 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" 4 "Sport" ;
+VAL_TABLE_ DriveModeTbl 0 "Eco" 1 "Normal" 2 "Track" 3 "Snow" ;
+VAL_TABLE_ ContactorStateTbl 0 "Open" 1 "Precharge" 2 "Closed" 3 "WeldFault" ;
+
+BO_ 256 VCU_DriveCommand: 8 VCU
+ SG_ GearSelector : 0|4@1+ (1,0) [0|4] ""  Inverter_Front,BMS,Gateway
+ SG_ DriveMode : 4|3@1+ (1,0) [0|3] ""  Inverter_Front,ABS_ESC
+ SG_ CruiseActive : 7|1@1+ (1,0) [0|1] ""  Inverter_Front,Gateway
+ SG_ AccelPedalPos : 8|8@1+ (0.4,0) [0|100] "%"  Inverter_Front
+ SG_ BrakePedalPos : 16|8@1+ (0.4,0) [0|100] "%"  Inverter_Front,ABS_ESC
+ SG_ TorqueRequestNm : 24|16@1- (0.1,0) [-350|450] "Nm"  Inverter_Front
+ SG_ AliveCounter : 40|4@1+ (1,0) [0|15] ""  Inverter_Front,ABS_ESC
+ SG_ RegenLevel : 44|4@1+ (1,0) [0|3] ""  Inverter_Front,BMS
+
+BO_ 272 Inverter_Status: 8 Inverter_Front
+ SG_ MotorRPM : 0|16@1- (1,0) [-12000|18000] "rpm"  VCU,Gateway
+ SG_ MotorTorqueActual : 16|16@1- (0.1,0) [-350|450] "Nm"  VCU,ABS_ESC
+ SG_ InverterTempC : 32|8@1+ (1,-40) [-40|175] "degC"  VCU,BMS
+ SG_ MotorTempC : 40|8@1+ (1,-40) [-40|200] "degC"  VCU,BMS
+ SG_ MotorPhaseCurrentA : 48|16@1+ (0.1,0) [0|750] "A"  VCU,BMS
+
+BO_ 512 BMS_PackTelemetry: 8 BMS
+ SG_ PackVoltageV : 0|16@1+ (0.05,0) [0|950] "V"  VCU,Inverter_Front,Gateway
+ SG_ PackCurrentA : 16|16@1- (0.1,0) [-600|600] "A"  VCU,Inverter_Front,Gateway
+ SG_ StateOfChargePct : 32|8@1+ (0.5,0) [0|100] "%"  VCU,Gateway
+ SG_ MaxCellTempC : 40|8@1+ (1,-40) [-40|120] "degC"  VCU,Gateway
+ SG_ MinCellTempC : 48|8@1+ (1,-40) [-40|120] "degC"  VCU
+ SG_ ContactorState : 56|4@1+ (1,0) [0|3] ""  VCU,Inverter_Front
+ SG_ IsolationOk : 60|1@1+ (1,0) [0|1] ""  VCU
+
+BO_ 528 BMS_CellMuxDiag: 8 BMS
+ SG_ MuxBankID M : 0|8@1+ (1,0) [0|3] ""  VCU,Gateway
+ SG_ Cell1Voltage_mV m0 : 8|16@1+ (1,0) [2500|4300] "mV"  VCU
+ SG_ Cell2Voltage_mV m0 : 24|16@1+ (1,0) [2500|4300] "mV"  VCU
+ SG_ Cell3Voltage_mV m0 : 40|16@1+ (1,0) [2500|4300] "mV"  VCU
+ SG_ Cell4Voltage_mV m1 : 8|16@1+ (1,0) [2500|4300] "mV"  VCU
+ SG_ Cell5Voltage_mV m1 : 24|16@1+ (1,0) [2500|4300] "mV"  VCU
+ SG_ Cell6Voltage_mV m1 : 40|16@1+ (1,0) [2500|4300] "mV"  VCU
+
+BO_ 768 ABS_WheelSpeeds: 8 ABS_ESC
+ SG_ WheelSpeedFL : 7|16@0+ (0.01,0) [0|320] "km/h"  VCU,Inverter_Front,Gateway
+ SG_ WheelSpeedFR : 23|16@0+ (0.01,0) [0|320] "km/h"  VCU,Inverter_Front,Gateway
+ SG_ WheelSpeedRL : 39|16@0+ (0.01,0) [0|320] "km/h"  VCU,Inverter_Front,Gateway
+ SG_ WheelSpeedRR : 55|16@0+ (0.01,0) [0|320] "km/h"  VCU,Inverter_Front,Gateway
+
+CM_ "MacVector EV Powertrain & Chassis High-Speed CAN 500 kbps Database";
+CM_ BU_ VCU "Vehicle Control Unit - Primary Torque & Energy Coordinator";
+CM_ BU_ BMS "High-Voltage 800V Battery Management System";
+CM_ BU_ Inverter_Front "SiC Traction Inverter Front Axle";
+CM_ BU_ ABS_ESC "Anti-Lock Braking & Electronic Stability Controller";
+CM_ BO_ 256 "Primary driver pedal demand, gear selection, and torque command";
+CM_ BO_ 272 "High-rate traction motor speed, actual torque, and thermal status";
+CM_ BO_ 512 "HV battery pack bus voltage, current, SoC, and contactor status";
+CM_ BO_ 528 "Multiplexed individual cell voltage supervision frames";
+CM_ BO_ 768 "Motorola big-endian wheel speed sensors for all four corners";
+CM_ SG_ 256 TorqueRequestNm "Signed axle torque command requested by VCU";
+CM_ SG_ 272 MotorRPM "Signed rotor mechanical speed";
+CM_ SG_ 512 StateOfChargePct "Usable HV battery state of charge";
+CM_ SG_ 768 WheelSpeedFL "Front-left wheel linear speed (Motorola Big-Endian)";
+
+BA_DEF_  "BusType" STRING ;
+BA_DEF_ BO_  "GenMsgCycleTime" INT 0 10000 ;
+BA_DEF_ BO_  "VFrameFormat" ENUM  "StandardCAN","ExtendedCAN","reserved","J1939PG","StandardCAN_FD","ExtendedCAN_FD";
+BA_DEF_DEF_  "BusType" "CAN";
+BA_DEF_DEF_  "GenMsgCycleTime" 100;
+BA_DEF_DEF_  "VFrameFormat" "StandardCAN";
+
+BA_ "BusType" "CAN";
+BA_ "GenMsgCycleTime" BO_ 256 20;
+BA_ "GenMsgCycleTime" BO_ 272 10;
+BA_ "GenMsgCycleTime" BO_ 512 50;
+BA_ "GenMsgCycleTime" BO_ 528 100;
+BA_ "GenMsgCycleTime" BO_ 768 20;
+
+VAL_ 256 GearSelector 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" 4 "Sport" ;
+VAL_ 256 DriveMode 0 "Eco" 1 "Normal" 2 "Track" 3 "Snow" ;
+VAL_ 256 CruiseActive 0 "Inactive" 1 "Engaged" ;
+VAL_ 512 ContactorState 0 "Open" 1 "Precharge" 2 "Closed" 3 "WeldFault" ;
+VAL_ 512 IsolationOk 0 "IsolationFault" 1 "Normal" ;

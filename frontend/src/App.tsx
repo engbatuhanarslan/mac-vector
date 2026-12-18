@@ -1,0 +1,443 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { api, getWsUrl } from './api/client';
+import { BusConfigPanel } from './components/BusConfigPanel';
+import { CanDbStudio } from './components/CanDbStudio';
+import {
+  GraphicsWindow,
+  type PlottedSignalConfig,
+  pickSignalColor,
+} from './components/GraphicsWindow';
+import { TopToolbar, type WorkspaceTab } from './components/TopToolbar';
+import { TraceWindow, type OverwriteEntry } from './components/TraceWindow';
+import { TransmitReplay } from './components/TransmitReplay';
+import type {
+  CanFrameRecord,
+  ChannelConfig,
+  DbcDetail,
+  DbcSummary,
+  EngineStatusSnapshot,
+  HardwareInterfaceInfo,
+  SignalSamplePoint,
+} from './types';
+
+const MAX_SCROLL_BUFFER = 3000;
+const MAX_SIGNAL_SAMPLES = 3600;
+
+export const App: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('trace');
+  const [status, setStatus] = useState<EngineStatusSnapshot>({
+    running: false,
+    recording: false,
+    replaying: false,
+    channels: {},
+  });
+  const [channels, setChannels] = useState<Record<string, ChannelConfig>>({});
+  const [interfaces, setInterfaces] = useState<HardwareInterfaceInfo[]>([]);
+  const [dbcs, setDbcs] = useState<DbcSummary[]>([]);
+  const [dbcDetails, setDbcDetails] = useState<Record<string, DbcDetail>>({});
+
+  const [scrollFrames, setScrollFrames] = useState<CanFrameRecord[]>([]);
+  const [overwriteMap, setOverwriteMap] = useState<Map<string, OverwriteEntry>>(new Map());
+  const signalBuffersRef = useRef<Map<string, SignalSamplePoint[]>>(new Map());
+  const [observedSignals, setObservedSignals] = useState<
+    { key: string; channel: string; message: string; signal: string; unit: string }[]
+  >([]);
+  const observedKeysRef = useRef<Set<string>>(new Set());
+
+  const [plottedSignals, setPlottedSignals] = useState<PlottedSignalConfig[]>([
+    {
+      key: 'CAN1.Inverter_Status.MotorRPM',
+      label: 'CAN1 · MotorRPM',
+      unit: 'rpm',
+      color: pickSignalColor(0),
+      axis: 'Y1',
+    },
+    {
+      key: 'CAN2.EEC1.EngineSpeed',
+      label: 'CAN2 · EngineSpeed',
+      unit: 'rpm',
+      color: pickSignalColor(1),
+      axis: 'Y2',
+    },
+  ]);
+
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
+
+  const loadInitialMetadata = useCallback(async () => {
+    try {
+      const [chRes, hwRes, dbcList] = await Promise.all([
+        api.getChannels(),
+        api.getHardwareInterfaces(),
+        api.listDbcs(),
+      ]);
+      setChannels(chRes.configs);
+      setStatus(chRes.status);
+      setInterfaces(hwRes);
+      setDbcs(dbcList);
+
+      const detailEntries = await Promise.all(
+        dbcList.map(async (d) => [d.dbc_id, await api.getDbcDetail(d.dbc_id)] as const)
+      );
+      const nextDetails: Record<string, DbcDetail> = {};
+      for (const [id, det] of detailEntries) {
+        nextDetails[id] = det;
+      }
+      setDbcDetails(nextDetails);
+    } catch {
+      // Backend still warming up
+    }
+  }, []);
+
+  useEffect(() => {
+    loadInitialMetadata();
+  }, [loadInitialMetadata]);
+
+  // Ingest incoming frame batches into scroll ring buffer, overwrite map, and oscilloscope signal buffers
+  const ingestFrames = useCallback((incoming: CanFrameRecord[]) => {
+    if (!incoming.length) return;
+
+    setScrollFrames((prev) => {
+      const combined = prev.concat(incoming);
+      return combined.length > MAX_SCROLL_BUFFER
+        ? combined.slice(combined.length - MAX_SCROLL_BUFFER)
+        : combined;
+    });
+
+    setOverwriteMap((prev) => {
+      const next = new Map(prev);
+      for (const f of incoming) {
+        const groupId = f.j1939 ? `PGN_${f.j1939.pgn}_SA_${f.j1939.sa}` : f.id_hex;
+        const key = `${f.channel}:${groupId}`;
+        const existing = next.get(key);
+        next.set(key, {
+          key,
+          frame: f,
+          count: (existing?.count ?? 0) + 1,
+        });
+      }
+      return next;
+    });
+
+    const newlyDiscovered: {
+      key: string;
+      channel: string;
+      message: string;
+      signal: string;
+      unit: string;
+    }[] = [];
+
+    for (const f of incoming) {
+      const msgPart = f.message_name || f.id_hex;
+      for (const [sigName, sigVal] of Object.entries(f.signals)) {
+        if (typeof sigVal.value !== 'number') continue;
+        const key = `${f.channel}.${msgPart}.${sigName}`;
+        let buf = signalBuffersRef.current.get(key);
+        if (!buf) {
+          buf = [];
+          signalBuffersRef.current.set(key, buf);
+        }
+        buf.push({ t: f.rel_time, v: sigVal.value });
+        if (buf.length > MAX_SIGNAL_SAMPLES) {
+          buf.splice(0, buf.length - MAX_SIGNAL_SAMPLES);
+        }
+        if (!observedKeysRef.current.has(key)) {
+          observedKeysRef.current.add(key);
+          newlyDiscovered.push({
+            key,
+            channel: f.channel,
+            message: msgPart,
+            signal: sigName,
+            unit: sigVal.unit || '',
+          });
+        }
+      }
+    }
+
+    if (newlyDiscovered.length > 0) {
+      setObservedSignals((prev) => prev.concat(newlyDiscovered));
+    }
+  }, []);
+
+  // Real-time WebSocket stream connection
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let alive = true;
+    let retryTimer = 0;
+
+    const connect = () => {
+      if (!alive) return;
+      try {
+        ws = new WebSocket(getWsUrl());
+      } catch {
+        retryTimer = window.setTimeout(connect, 1200);
+        return;
+      }
+
+      ws.onopen = () => {
+        setWsConnected(true);
+      };
+      ws.onmessage = (evt) => {
+        try {
+          const payload = JSON.parse(evt.data) as {
+            type: string;
+            stats?: EngineStatusSnapshot;
+            frames?: CanFrameRecord[];
+          };
+          if (payload.stats) {
+            setStatus(payload.stats);
+          }
+          if (payload.frames && payload.frames.length > 0) {
+            ingestFrames(payload.frames);
+          }
+        } catch {
+          // ignore malformed packet
+        }
+      };
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (alive) {
+          retryTimer = window.setTimeout(connect, 1200);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      alive = false;
+      window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }, [ingestFrames]);
+
+  const handleClearBuffers = useCallback(() => {
+    setScrollFrames([]);
+    setOverwriteMap(new Map());
+    signalBuffersRef.current.clear();
+  }, []);
+
+  const handleToggleMeasurement = useCallback(async () => {
+    if (status.running) {
+      const next = await api.stopMeasurement();
+      setStatus(next);
+    } else {
+      handleClearBuffers();
+      const next = await api.startMeasurement();
+      setStatus(next);
+    }
+  }, [status.running, handleClearBuffers]);
+
+  const handleUploadDbc = useCallback(
+    async (filename: string, content: string) => {
+      const bindCh = filename.toLowerCase().includes('j1939') ? 'CAN2' : 'CAN1';
+      const detail = await api.uploadDbcText(filename, content, bindCh);
+      setDbcDetails((prev) => ({ ...prev, [detail.dbc_id]: detail }));
+      const [list, chRes] = await Promise.all([api.listDbcs(), api.getChannels()]);
+      setDbcs(list);
+      setChannels(chRes.configs);
+      setActiveTab('candb');
+    },
+    []
+  );
+
+  const handleTogglePlotSignal = useCallback((key: string, unit = '') => {
+    setPlottedSignals((prev) => {
+      const exists = prev.some((s) => s.key === key);
+      if (exists) {
+        return prev.filter((s) => s.key !== key);
+      }
+      const parts = key.split('.');
+      const shortLabel = `${parts[0]} · ${parts[parts.length - 1]}`;
+      const nextAxis: 'Y1' | 'Y2' = prev.length % 2 === 0 ? 'Y1' : 'Y2';
+      return [
+        ...prev,
+        {
+          key,
+          label: shortLabel,
+          unit,
+          color: pickSignalColor(prev.length),
+          axis: nextAxis,
+        },
+      ];
+    });
+  }, []);
+
+  const handlePlotFromTrace = useCallback(
+    (key: string) => {
+      setPlottedSignals((prev) => {
+        if (prev.some((s) => s.key === key)) return prev;
+        const parts = key.split('.');
+        return [
+          ...prev,
+          {
+            key,
+            label: `${parts[0]} · ${parts[parts.length - 1]}`,
+            unit: '',
+            color: pickSignalColor(prev.length),
+            axis: prev.length % 2 === 0 ? 'Y1' : 'Y2',
+          },
+        ];
+      });
+      if (activeTab === 'trace') {
+        setActiveTab('split_trace_graphics');
+      }
+    },
+    [activeTab]
+  );
+
+  const handleChangePlotAxis = useCallback((key: string, axis: 'Y1' | 'Y2') => {
+    setPlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, axis } : s)));
+  }, []);
+
+  // macOS Keyboard Shortcuts & Electron Native Menu Bar Commands
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const meta = e.metaKey || e.ctrlKey;
+      if ((meta && e.key.toLowerCase() === 'r') || e.key === 'F9') {
+        e.preventDefault();
+        handleToggleMeasurement();
+      } else if (meta && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        handleClearBuffers();
+      } else if (meta && e.key === '1') {
+        e.preventDefault();
+        setActiveTab('trace');
+      } else if (meta && e.key === '2') {
+        e.preventDefault();
+        setActiveTab('graphics');
+      } else if (meta && e.key === '3') {
+        e.preventDefault();
+        setActiveTab('split_trace_graphics');
+      } else if (meta && e.key === '4') {
+        e.preventDefault();
+        setActiveTab('candb');
+      } else if (meta && e.key === '5') {
+        e.preventDefault();
+        setActiveTab('transmit');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    const unsubscribeMenu = window.macvectorDesktop?.onMenuCommand?.((cmd) => {
+      if (cmd === 'toggle-measurement') handleToggleMeasurement();
+      else if (cmd === 'clear-trace') handleClearBuffers();
+      else if (cmd.startsWith('tab:')) setActiveTab(cmd.slice(4) as WorkspaceTab);
+    });
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      unsubscribeMenu?.();
+    };
+  }, [handleToggleMeasurement, handleClearBuffers]);
+
+  return (
+    <div className="app-shell">
+      <TopToolbar
+        status={status}
+        channels={channels}
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onToggleMeasurement={handleToggleMeasurement}
+        onClearBuffers={handleClearBuffers}
+        onUploadDbc={handleUploadDbc}
+      />
+
+      <main className="workspace-main">
+        {activeTab === 'trace' && (
+          <TraceWindow
+            scrollFrames={scrollFrames}
+            overwriteMap={overwriteMap}
+            onPlotSignal={handlePlotFromTrace}
+          />
+        )}
+
+        {activeTab === 'graphics' && (
+          <GraphicsWindow
+            signalBuffersRef={signalBuffersRef}
+            availableSignals={observedSignals}
+            dbcDetails={dbcDetails}
+            selectedSignals={plottedSignals}
+            onToggleSignal={handleTogglePlotSignal}
+            onChangeAxis={handleChangePlotAxis}
+          />
+        )}
+
+        {activeTab === 'split_trace_graphics' && (
+          <div className="split-grid">
+            <TraceWindow
+              scrollFrames={scrollFrames}
+              overwriteMap={overwriteMap}
+              onPlotSignal={handlePlotFromTrace}
+            />
+            <GraphicsWindow
+              signalBuffersRef={signalBuffersRef}
+              availableSignals={observedSignals}
+              dbcDetails={dbcDetails}
+              selectedSignals={plottedSignals}
+              onToggleSignal={handleTogglePlotSignal}
+              onChangeAxis={handleChangePlotAxis}
+            />
+          </div>
+        )}
+
+        {activeTab === 'candb' && (
+          <CanDbStudio
+            dbcs={dbcs}
+            dbcDetails={dbcDetails}
+            onUploadDbc={handleUploadDbc}
+            onDbcUpdated={async (detail) => {
+              setDbcDetails((prev) => ({ ...prev, [detail.dbc_id]: detail }));
+              setDbcs(await api.listDbcs());
+            }}
+          />
+        )}
+
+        {activeTab === 'transmit' && (
+          <TransmitReplay
+            channels={channels}
+            dbcDetails={dbcDetails}
+            status={status}
+            onStatusChange={async () => {
+              const ch = await api.getChannels();
+              setStatus(ch.status);
+            }}
+          />
+        )}
+
+        {activeTab === 'bus_config' && (
+          <BusConfigPanel
+            channels={channels}
+            status={status}
+            interfaces={interfaces}
+            dbcs={dbcs}
+            onSaveChannel={async (cfg) => {
+              const res = await api.saveChannel(cfg);
+              setChannels((prev) => ({ ...prev, [cfg.id]: res.config }));
+              setStatus(res.status);
+            }}
+            onLoadSampleDbc={async (sample, bindCh) => {
+              const detail = await api.loadSampleDbc(sample, bindCh);
+              setDbcDetails((prev) => ({ ...prev, [detail.dbc_id]: detail }));
+              const [list, chRes] = await Promise.all([api.listDbcs(), api.getChannels()]);
+              setDbcs(list);
+              setChannels(chRes.configs);
+            }}
+            onRefreshHardware={async () => {
+              setInterfaces(await api.getHardwareInterfaces());
+            }}
+          />
+        )}
+      </main>
+
+      <footer className="status-footer">
+        <div className="mono">
+          IPC Stream: {wsConnected ? '● Connected (WS 33Hz Batch)' : '○ Reconnecting...'} · Buffered
+          Frames: {scrollFrames.length} · Unique IDs/PGNs: {overwriteMap.size}
+        </div>
+        <div>
+          Shortcuts: <span className="mono">⌘R / F9</span> Start/Stop ·{' '}
+          <span className="mono">⌘1..⌘5</span> Views · <span className="mono">⌘K</span> Clear
+        </div>
+      </footer>
+    </div>
+  );
+};

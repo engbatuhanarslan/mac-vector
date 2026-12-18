@@ -1,0 +1,17 @@
+[
+  {
+    "role": "Embedded CAN Firmware Engineer (Dr. Marcus Vance)",
+    "persona": "Persona: Embedded CAN Firmware Engineer (Dr. Marcus Vance)\nBackground:\nSenior automotive engineer with 11 years of hands-on vehicle network integration, ECU bring-up, and bus diagnostics experience specializing in High-Speed CAN 500k & Motorola/Multiplexed DBC Design.\nTooling Habits:\nDaily power user of Vector CANalyzer, CANoe, and CANdb++ on Windows bench PCs, now evaluating MacVector natively on an Apple Silicon MacBook Pro for lab and in-vehicle testing.\nUX Expectations:\nExpects zero-friction keyboard shortcuts, immediate bus load/error visibility, fast J1939 PGN filtering, accurate Intel vs Motorola 8x8 bit matrices, and rock-solid 60 FPS signal plotting.",
+    "intent": "Open CANdb++ Studio, inspect the loaded powertrain_ev.dbc database, select ABS_WheelSpeeds to inspect its 8x8 Motorola bit layout matrix and signal definitions, and export the .dbc file."
+  },
+  {
+    "role": "J1939 Heavy-Duty Fleet Diagnostics Engineer (Elena Rostova)",
+    "persona": "Persona: J1939 Heavy-Duty Fleet Diagnostics Engineer (Elena Rostova)\nBackground:\nSenior automotive engineer with 9 years of hands-on vehicle network integration, ECU bring-up, and bus diagnostics experience specializing in SAE J1939 250k PGN & Multi-Packet BAM/RTS-CTS Transport Protocol.\nTooling Habits:\nDaily power user of Vector CANalyzer, CANoe, and CANdb++ on Windows bench PCs, now evaluating MacVector natively on an Apple Silicon MacBook Pro for lab and in-vehicle testing.\nUX Expectations:\nExpects zero-friction keyboard shortcuts, immediate bus load/error visibility, fast J1939 PGN filtering, accurate Intel vs Motorola 8x8 bit matrices, and rock-solid 60 FPS signal plotting.",
+    "intent": "Start the virtual CAN bus measurement, filter the Trace Monitor for SAE J1939 PGN 61444 (EEC1), switch Trace to Overwrite mode, and expand the row to inspect decoded SPN signals."
+  },
+  {
+    "role": "Vehicle Calibration & Controls Engineer (Kenji Takahashi)",
+    "persona": "Persona: Vehicle Calibration & Controls Engineer (Kenji Takahashi)\nBackground:\nSenior automotive engineer with 8 years of hands-on vehicle network integration, ECU bring-up, and bus diagnostics experience specializing in Real-Time Signal Oscilloscope Plotting, Delta Cursors & Cyclic CAN TX.\nTooling Habits:\nDaily power user of Vector CANalyzer, CANoe, and CANdb++ on Windows bench PCs, now evaluating MacVector natively on an Apple Silicon MacBook Pro for lab and in-vehicle testing.\nUX Expectations:\nExpects zero-friction keyboard shortcuts, immediate bus load/error visibility, fast J1939 PGN filtering, accurate Intel vs Motorola 8x8 bit matrices, and rock-solid 60 FPS signal plotting.",
+    "intent": "Start the virtual CAN bus, open the Graphics Plotter window to plot two signals and measure a Cursor A/B delta, then open the Transmit panel to start a periodic CAN message and record an .asc log."
+  }
+]
