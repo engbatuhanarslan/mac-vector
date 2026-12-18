@@ -1,0 +1,821 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api/client';
+import type { DbcDetail, DbcMessageSchema, DbcSignalSchema, DbcSummary } from '../types';
+
+interface CanDbStudioProps {
+  dbcs: DbcSummary[];
+  dbcDetails: Record<string, DbcDetail>;
+  onUploadDbc: (filename: string, content: string) => Promise<void>;
+  onDbcUpdated: (detail: DbcDetail) => void;
+}
+
+const EMPTY_SIGNAL: DbcSignalSchema = {
+  name: 'NewSignal',
+  start_bit: 48,
+  length: 8,
+  byte_order: 'little_endian',
+  value_type: 'unsigned',
+  scale: 1,
+  offset: 0,
+  minimum: 0,
+  maximum: 255,
+  unit: '',
+  receivers: [],
+  is_multiplexer: false,
+  multiplexer_ids: null,
+  multiplexer_signal: null,
+  spn: null,
+  choices: null,
+  comment: '',
+};
+
+export const CanDbStudio: React.FC<CanDbStudioProps> = ({
+  dbcs,
+  dbcDetails,
+  onUploadDbc,
+  onDbcUpdated,
+}) => {
+  const [selectedDbcId, setSelectedDbcId] = useState<string>(dbcs[0]?.dbc_id || 'dbc_powertrain_ev');
+  const [sectionTab, setSectionTab] = useState<'messages' | 'nodes' | 'valuetables' | 'attributes'>('messages');
+  const [selectedFrameId, setSelectedFrameId] = useState<number | null>(null);
+  const [selectedSignalName, setSelectedSignalName] = useState<string | null>(null);
+  const [isCreatingNew, setIsCreatingNew] = useState<boolean>(false);
+  const [draft, setDraft] = useState<DbcSignalSchema>(EMPTY_SIGNAL);
+  const [muxInput, setMuxInput] = useState<string>('');
+  const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!dbcDetails[selectedDbcId] && dbcs.length > 0) {
+      setSelectedDbcId(dbcs[0].dbc_id);
+    }
+  }, [dbcs, dbcDetails, selectedDbcId]);
+
+  const currentDbc = dbcDetails[selectedDbcId];
+
+  const activeMessage: DbcMessageSchema | null = useMemo(() => {
+    if (!currentDbc || currentDbc.messages.length === 0) return null;
+    const found = currentDbc.messages.find((m) => m.frame_id === selectedFrameId);
+    return found || currentDbc.messages[0];
+  }, [currentDbc, selectedFrameId]);
+
+  useEffect(() => {
+    if (!activeMessage) return;
+    if (selectedFrameId !== activeMessage.frame_id) {
+      setSelectedFrameId(activeMessage.frame_id);
+    }
+    if (!isCreatingNew) {
+      const sig =
+        activeMessage.signals.find((s) => s.name === selectedSignalName) || activeMessage.signals[0];
+      if (sig) {
+        setSelectedSignalName(sig.name);
+        setDraft(sig);
+        setMuxInput(
+          sig.is_multiplexer
+            ? 'M'
+            : sig.multiplexer_ids
+            ? `m${sig.multiplexer_ids.join(',')}`
+            : ''
+        );
+      }
+    }
+  }, [activeMessage, selectedSignalName, isCreatingNew, selectedFrameId]);
+
+  const handleSelectSignal = (sig: DbcSignalSchema) => {
+    setIsCreatingNew(false);
+    setSelectedSignalName(sig.name);
+    setDraft(sig);
+    setMuxInput(
+      sig.is_multiplexer ? 'M' : sig.multiplexer_ids ? `m${sig.multiplexer_ids.join(',')}` : ''
+    );
+    setStatusMsg(null);
+  };
+
+  const handleStartNewSignal = () => {
+    setIsCreatingNew(true);
+    setSelectedSignalName(null);
+    setDraft({ ...EMPTY_SIGNAL, name: `CustomSig_${Math.floor(Math.random() * 90 + 10)}` });
+    setMuxInput('');
+    setStatusMsg(null);
+  };
+
+  const handleSaveSignal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentDbc || !activeMessage) return;
+
+    let isMux = false;
+    let muxIds: number[] | null = null;
+    let muxSig: string | null = draft.multiplexer_signal;
+    const trimmedMux = muxInput.trim();
+    if (trimmedMux === 'M') {
+      isMux = true;
+    } else if (trimmedMux.toLowerCase().startsWith('m')) {
+      const nums = trimmedMux
+        .slice(1)
+        .split(',')
+        .map((x) => parseInt(x.trim(), 10))
+        .filter((n) => !Number.isNaN(n));
+      if (nums.length > 0) {
+        muxIds = nums;
+        const master = activeMessage.signals.find((s) => s.is_multiplexer);
+        muxSig = master ? master.name : muxSig;
+      }
+    }
+
+    const payload: DbcSignalSchema = {
+      ...draft,
+      is_multiplexer: isMux,
+      multiplexer_ids: muxIds,
+      multiplexer_signal: muxSig,
+    };
+
+    try {
+      const updated = isCreatingNew
+        ? await api.createSignal(currentDbc.dbc_id, activeMessage.frame_id, payload)
+        : await api.updateSignal(
+            currentDbc.dbc_id,
+            activeMessage.frame_id,
+            selectedSignalName || payload.name,
+            payload
+          );
+      onDbcUpdated(updated);
+      setIsCreatingNew(false);
+      setSelectedSignalName(payload.name);
+      setStatusMsg({
+        kind: 'ok',
+        text: `Saved signal '${payload.name}' in ${activeMessage.name} (${currentDbc.filename})`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleExportDbc = async () => {
+    if (!currentDbc) return;
+    try {
+      const text = await api.exportDbcText(currentDbc.dbc_id);
+      if (window.macvectorDesktop?.saveDbcDialog) {
+        const saved = await window.macvectorDesktop.saveDbcDialog(currentDbc.filename, text);
+        if (saved) {
+          setStatusMsg({ kind: 'ok', text: `Exported ${currentDbc.filename}` });
+        }
+        return;
+      }
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = currentDbc.filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatusMsg({ kind: 'ok', text: `Downloaded modified DBC '${currentDbc.filename}'` });
+    } catch (err) {
+      setStatusMsg({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const content = await file.text();
+    await onUploadDbc(file.name, content);
+    e.target.value = '';
+  };
+
+  return (
+    <section className="panel" aria-label="CANdb++ Database Inspector and Bit-Layout Editor">
+      <div className="panel-header">
+        <div className="panel-title-group">
+          <h2 className="panel-title">CANdb++ Studio — DBC Viewer, 8×8 Bit Matrix & Signal Editor</h2>
+          {currentDbc && (
+            <span className="badge badge-teal mono">
+              {currentDbc.messages.length} Messages · {currentDbc.nodes.length} ECUs
+            </span>
+          )}
+        </div>
+
+        <div className="panel-toolbar">
+          <select
+            id="sel-candb-database"
+            name="candb_database"
+            className="select"
+            value={selectedDbcId}
+            onChange={(e) => {
+              setSelectedDbcId(e.target.value);
+              setSelectedFrameId(null);
+              setStatusMsg(null);
+            }}
+          >
+            {dbcs.map((d) => (
+              <option key={d.dbc_id} value={d.dbc_id}>
+                {d.filename} ({d.message_count} msgs, {d.signal_count} sigs)
+              </option>
+            ))}
+          </select>
+
+          <button
+            id="btn-candb-import"
+            type="button"
+            className="btn btn-xs"
+            onClick={() => fileRef.current?.click()}
+          >
+            Import .dbc
+          </button>
+          <input
+            ref={fileRef}
+            id="inp-candb-file"
+            type="file"
+            accept=".dbc"
+            style={{ display: 'none' }}
+            onChange={handleFileImport}
+          />
+
+          <button
+            id="btn-candb-export"
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={handleExportDbc}
+          >
+            Export / Save .dbc
+          </button>
+        </div>
+      </div>
+
+      <div className="candb-layout">
+        {/* Left Tree: ECUs / Messages / Value Tables / Attributes */}
+        <aside className="candb-tree" aria-label="DBC Object Tree">
+          <div style={{ display: 'flex', gap: '4px', marginBottom: '10px', flexWrap: 'wrap' }}>
+            <button
+              id="btn-candb-tab-messages"
+              type="button"
+              className={`btn btn-xs ${sectionTab === 'messages' ? 'btn-primary' : ''}`}
+              onClick={() => setSectionTab('messages')}
+            >
+              Messages
+            </button>
+            <button
+              id="btn-candb-tab-nodes"
+              type="button"
+              className={`btn btn-xs ${sectionTab === 'nodes' ? 'btn-primary' : ''}`}
+              onClick={() => setSectionTab('nodes')}
+            >
+              Nodes
+            </button>
+            <button
+              id="btn-candb-tab-valuetables"
+              type="button"
+              className={`btn btn-xs ${sectionTab === 'valuetables' ? 'btn-primary' : ''}`}
+              onClick={() => setSectionTab('valuetables')}
+            >
+              Enums
+            </button>
+            <button
+              id="btn-candb-tab-attributes"
+              type="button"
+              className={`btn btn-xs ${sectionTab === 'attributes' ? 'btn-primary' : ''}`}
+              onClick={() => setSectionTab('attributes')}
+            >
+              Attrs
+            </button>
+          </div>
+
+          {currentDbc && sectionTab === 'messages' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+              {currentDbc.messages.map((msg) => {
+                const isSelected = activeMessage?.frame_id === msg.frame_id;
+                return (
+                  <button
+                    key={msg.frame_id}
+                    id={`btn-candb-msg-${msg.name}`}
+                    type="button"
+                    className={`btn ${isSelected ? 'btn-primary' : ''}`}
+                    style={{
+                      justifyContent: 'space-between',
+                      width: '100%',
+                      padding: '7px 9px',
+                      textAlign: 'left',
+                    }}
+                    onClick={() => {
+                      setSelectedFrameId(msg.frame_id);
+                      setIsCreatingNew(false);
+                      setSelectedSignalName(msg.signals[0]?.name || null);
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      <strong>{msg.name}</strong>
+                      <span
+                        className="mono"
+                        style={{ display: 'block', fontSize: '10.5px', opacity: 0.85 }}
+                      >
+                        {msg.id_hex} {msg.pgn ? `· PGN ${msg.pgn}` : ''} · {msg.dlc}B
+                      </span>
+                    </span>
+                    <span className="badge mono">{msg.signals.length}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {currentDbc && sectionTab === 'nodes' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {currentDbc.nodes.map((node) => (
+                <div
+                  key={node.name}
+                  style={{
+                    padding: '8px',
+                    background: 'var(--bg-panel)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 'var(--radius-sm)',
+                  }}
+                >
+                  <strong className="mono" style={{ color: 'var(--accent-sky)' }}>
+                    ECU: {node.name}
+                  </strong>
+                  <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginTop: '3px' }}>
+                    {node.comment || 'Network ECU Node'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {currentDbc && sectionTab === 'valuetables' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {currentDbc.value_tables.map((vt) => (
+                <div
+                  key={vt.name}
+                  style={{
+                    padding: '8px',
+                    background: 'var(--bg-panel)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 'var(--radius-sm)',
+                  }}
+                >
+                  <strong className="mono" style={{ color: 'var(--accent-amber)', fontSize: '11.5px' }}>
+                    {vt.name}
+                  </strong>
+                  <div className="mono" style={{ fontSize: '10.5px', marginTop: '4px', color: 'var(--text-secondary)' }}>
+                    {Object.entries(vt.choices).map(([val, label]) => (
+                      <div key={val}>
+                        {val} → "{label}"
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {currentDbc && sectionTab === 'attributes' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '11.5px' }}>
+              <div
+                style={{
+                  padding: '8px',
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <strong>Database Comment</strong>
+                <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)' }}>
+                  {currentDbc.comment || '—'}
+                </p>
+              </div>
+              {Object.entries(currentDbc.attributes).map(([k, v]) => (
+                <div
+                  key={k}
+                  className="mono"
+                  style={{
+                    padding: '6px 8px',
+                    background: 'var(--bg-panel)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 'var(--radius-sm)',
+                  }}
+                >
+                  {k} = <strong style={{ color: 'var(--accent-sky)' }}>{v}</strong>
+                </div>
+              ))}
+            </div>
+          )}
+        </aside>
+
+        {/* Center Pane: Vector CANdb++ 8x8 Byte/Bit Matrix + Signals Table */}
+        <div className="candb-center">
+          {statusMsg && (
+            <div
+              role="status"
+              style={{
+                padding: '8px 12px',
+                borderRadius: 'var(--radius-sm)',
+                fontSize: '12px',
+                background:
+                  statusMsg.kind === 'ok' ? 'var(--accent-emerald-dim)' : 'var(--accent-coral-dim)',
+                color: statusMsg.kind === 'ok' ? 'var(--accent-emerald)' : 'var(--accent-coral)',
+                border: `1px solid ${
+                  statusMsg.kind === 'ok'
+                    ? 'hsla(154, 70%, 45%, 0.4)'
+                    : 'hsla(4, 80%, 58%, 0.4)'
+                }`,
+              }}
+            >
+              {statusMsg.text}
+            </div>
+          )}
+
+          {activeMessage && (
+            <>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '14px' }}>
+                    {activeMessage.name}{' '}
+                    <span className="mono" style={{ color: 'var(--accent-sky)' }}>
+                      ({activeMessage.id_hex})
+                    </span>
+                  </h3>
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                    DLC: {activeMessage.dlc} Bytes · Sender:{' '}
+                    {activeMessage.senders.join(', ') || 'Vector__XXX'}
+                    {activeMessage.cycle_time ? ` · Cycle: ${activeMessage.cycle_time} ms` : ''}
+                    {activeMessage.pgn ? ` · J1939 PGN ${activeMessage.pgn} (${activeMessage.pgn_hex})` : ''}
+                    {activeMessage.comment ? ` — ${activeMessage.comment}` : ''}
+                  </div>
+                </div>
+
+                <button
+                  id="btn-candb-add-signal"
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  onClick={handleStartNewSignal}
+                >
+                  + New Signal
+                </button>
+              </div>
+
+              {/* 8x8 Byte/Bit Layout Matrix */}
+              <div>
+                <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                  Bit-Layout Matrix ({activeMessage.bit_matrix.num_bytes} × 8 Byte/Bit Grid — Click any signal cell to inspect/edit)
+                </div>
+                <table className="bit-matrix-table" aria-label="CANdb++ 8x8 Bit Layout Matrix">
+                  <thead>
+                    <tr>
+                      <th>Byte</th>
+                      {[7, 6, 5, 4, 3, 2, 1, 0].map((bitCol) => (
+                        <th key={bitCol}>Bit {bitCol}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeMessage.bit_matrix.cells.slice(0, 12).map((row, byteIdx) => (
+                      <tr key={byteIdx}>
+                        <td className="byte-label">Byte {byteIdx}</td>
+                        {[7, 6, 5, 4, 3, 2, 1, 0].map((bitInByte) => {
+                          const bitNum = byteIdx * 8 + bitInByte;
+                          const occupants = row[bitInByte] || [];
+                          const primary = occupants[0];
+                          const isSelectedSig =
+                            primary && primary.signal === selectedSignalName && !isCreatingNew;
+                          return (
+                            <td
+                              key={bitInByte}
+                              className={`bit-cell ${primary ? 'occupied' : ''}`}
+                              style={{
+                                background: primary
+                                  ? `${primary.color}${isSelectedSig ? '48' : '24'}`
+                                  : undefined,
+                                outline: isSelectedSig ? `1.5px solid ${primary.color}` : undefined,
+                              }}
+                            >
+                              <div className="bit-cell-inner">
+                                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                                  <span className="bit-num">{bitNum}</span>
+                                  {primary && (primary.is_msb || primary.is_lsb) && (
+                                    <span style={{ fontSize: '9px', color: primary.color, fontWeight: 700 }}>
+                                      {primary.is_msb ? 'MSB' : 'LSB'}
+                                    </span>
+                                  )}
+                                </div>
+                                {primary && (
+                                  <button
+                                    id={`btn-bitcell-${byteIdx}-${bitInByte}`}
+                                    type="button"
+                                    onClick={() => {
+                                      const target = activeMessage.signals.find(
+                                        (s) => s.name === primary.signal
+                                      );
+                                      if (target) handleSelectSignal(target);
+                                    }}
+                                    style={{
+                                      all: 'unset',
+                                      cursor: 'pointer',
+                                      color: primary.color,
+                                      fontWeight: 600,
+                                      fontSize: '9.5px',
+                                      whiteSpace: 'nowrap',
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                    }}
+                                    title={`${primary.signal} ${
+                                      occupants.length > 1
+                                        ? `(Mux shared with ${occupants.map((o) => o.signal).join(', ')})`
+                                        : ''
+                                    }`}
+                                  >
+                                    {primary.mux ? `[${primary.mux}] ` : ''}
+                                    {primary.signal}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Signals Table */}
+              <div>
+                <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                  Signal Definitions ({activeMessage.signals.length})
+                </div>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Signal Name</th>
+                      <th>Start | Len</th>
+                      <th>Byte Order</th>
+                      <th>Type</th>
+                      <th>Factor, Offset</th>
+                      <th>Min .. Max</th>
+                      <th>Unit</th>
+                      <th>Mux / SPN</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeMessage.signals.map((sig) => (
+                      <tr
+                        key={sig.name}
+                        className={
+                          !isCreatingNew && selectedSignalName === sig.name ? 'row-selected' : ''
+                        }
+                      >
+                        <td className="mono">
+                          <strong>{sig.name}</strong>
+                        </td>
+                        <td className="mono">
+                          {sig.start_bit} | {sig.length}
+                        </td>
+                        <td>
+                          <span className="badge">
+                            {sig.byte_order === 'little_endian' ? 'Intel (LE)' : 'Motorola (BE)'}
+                          </span>
+                        </td>
+                        <td className="mono">{sig.value_type}</td>
+                        <td className="mono">
+                          ({sig.scale}, {sig.offset})
+                        </td>
+                        <td className="mono">
+                          [{sig.minimum ?? '—'} .. {sig.maximum ?? '—'}]
+                        </td>
+                        <td className="mono">{sig.unit || '—'}</td>
+                        <td className="mono">
+                          {sig.is_multiplexer
+                            ? 'M'
+                            : sig.multiplexer_ids
+                            ? `m${sig.multiplexer_ids.join(',')}`
+                            : sig.spn
+                            ? `SPN ${sig.spn}`
+                            : '—'}
+                        </td>
+                        <td>
+                          <button
+                            id={`btn-edit-sig-${sig.name}`}
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => handleSelectSignal(sig)}
+                          >
+                            Inspect / Edit
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Right Inspector: Signal Editor Form */}
+        <aside className="candb-inspector" aria-label="Signal Definition Editor">
+          <h3 style={{ margin: '0 0 10px 0', fontSize: '13px' }}>
+            {isCreatingNew ? 'Create New Signal' : `Edit Signal: ${selectedSignalName || ''}`}
+          </h3>
+
+          <form onSubmit={handleSaveSignal} style={{ display: 'flex', flexDirection: 'column', gap: '9px' }}>
+            <div className="form-field">
+              <label htmlFor="inp-sig-name">Signal Name</label>
+              <input
+                id="inp-sig-name"
+                name="signal_name"
+                className="input mono"
+                required
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              />
+            </div>
+
+            <div className="form-grid">
+              <div className="form-field">
+                <label htmlFor="inp-sig-start">Start Bit</label>
+                <input
+                  id="inp-sig-start"
+                  name="signal_start_bit"
+                  type="number"
+                  min={0}
+                  max={511}
+                  className="input mono"
+                  value={draft.start_bit}
+                  onChange={(e) => setDraft({ ...draft, start_bit: Number(e.target.value) })}
+                />
+              </div>
+              <div className="form-field">
+                <label htmlFor="inp-sig-length">Bit Length</label>
+                <input
+                  id="inp-sig-length"
+                  name="signal_length"
+                  type="number"
+                  min={1}
+                  max={64}
+                  className="input mono"
+                  value={draft.length}
+                  onChange={(e) => setDraft({ ...draft, length: Number(e.target.value) })}
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="sel-sig-endian">Byte Order</label>
+                <select
+                  id="sel-sig-endian"
+                  name="signal_byte_order"
+                  className="select"
+                  value={draft.byte_order}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      byte_order: e.target.value as 'little_endian' | 'big_endian',
+                    })
+                  }
+                >
+                  <option value="little_endian">Intel (Little Endian @1)</option>
+                  <option value="big_endian">Motorola (Big Endian @0)</option>
+                </select>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="sel-sig-valtype">Value Type</label>
+                <select
+                  id="sel-sig-valtype"
+                  name="signal_value_type"
+                  className="select"
+                  value={draft.value_type}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      value_type: e.target.value as 'unsigned' | 'signed' | 'float',
+                    })
+                  }
+                >
+                  <option value="unsigned">Unsigned (+)</option>
+                  <option value="signed">Signed (-)</option>
+                  <option value="float">IEEE Float</option>
+                </select>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="inp-sig-scale">Factor (Scale)</label>
+                <input
+                  id="inp-sig-scale"
+                  name="signal_scale"
+                  type="number"
+                  step="any"
+                  className="input mono"
+                  value={draft.scale}
+                  onChange={(e) => setDraft({ ...draft, scale: Number(e.target.value) })}
+                />
+              </div>
+              <div className="form-field">
+                <label htmlFor="inp-sig-offset">Offset</label>
+                <input
+                  id="inp-sig-offset"
+                  name="signal_offset"
+                  type="number"
+                  step="any"
+                  className="input mono"
+                  value={draft.offset}
+                  onChange={(e) => setDraft({ ...draft, offset: Number(e.target.value) })}
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="inp-sig-min">Minimum</label>
+                <input
+                  id="inp-sig-min"
+                  name="signal_min"
+                  type="number"
+                  step="any"
+                  className="input mono"
+                  value={draft.minimum ?? 0}
+                  onChange={(e) => setDraft({ ...draft, minimum: Number(e.target.value) })}
+                />
+              </div>
+              <div className="form-field">
+                <label htmlFor="inp-sig-max">Maximum</label>
+                <input
+                  id="inp-sig-max"
+                  name="signal_max"
+                  type="number"
+                  step="any"
+                  className="input mono"
+                  value={draft.maximum ?? 0}
+                  onChange={(e) => setDraft({ ...draft, maximum: Number(e.target.value) })}
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="inp-sig-unit">Physical Unit</label>
+                <input
+                  id="inp-sig-unit"
+                  name="signal_unit"
+                  className="input mono"
+                  placeholder="rpm, km/h, V, Nm..."
+                  value={draft.unit}
+                  onChange={(e) => setDraft({ ...draft, unit: e.target.value })}
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="inp-sig-mux">Multiplexing</label>
+                <input
+                  id="inp-sig-mux"
+                  name="signal_mux"
+                  className="input mono"
+                  placeholder="Empty, M, m0, m1"
+                  value={muxInput}
+                  onChange={(e) => setMuxInput(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="form-field">
+              <label htmlFor="inp-sig-comment">Signal Comment</label>
+              <input
+                id="inp-sig-comment"
+                name="signal_comment"
+                className="input"
+                value={draft.comment}
+                onChange={(e) => setDraft({ ...draft, comment: e.target.value })}
+              />
+            </div>
+
+            {draft.choices && (
+              <div
+                className="mono"
+                style={{
+                  fontSize: '11px',
+                  padding: '7px',
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                <div style={{ color: 'var(--text-secondary)', marginBottom: '3px' }}>
+                  Value Table (Enum):
+                </div>
+                {Object.entries(draft.choices).map(([k, v]) => (
+                  <div key={k}>
+                    {k}: <span style={{ color: 'var(--accent-amber)' }}>{v}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <button id="btn-save-signal" type="submit" className="btn btn-primary">
+              {isCreatingNew ? 'Add Signal to Message' : 'Apply Signal Changes'}
+            </button>
+          </form>
+        </aside>
+      </div>
+    </section>
+  );
+};

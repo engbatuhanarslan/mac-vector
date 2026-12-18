@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+*.spec.bak
+
+# Node / Frontend / Electron
+node_modules/
+frontend/dist/
+release/
+dist-electron/
+*.dmg
+*.zip
+*.blockmap
+
+# Runtime logs & recordings
+recordings/*.asc
+recordings/*.blf
+recordings/*.csv
+.macvector_runtime/
+
+# UXAgent virtual env & artifacts (keep reports, configs, personas)
+ux-evaluation/uxagent/.venv/
+ux-evaluation/uxagent/node_modules/
+ux-evaluation/uxagent/experiment-ui/node_modules/
+ux-evaluation/.env
+.env
+
+# macOS
+.DS_Store
+
+ux-evaluation/uxagent/runs/
+ux-evaluation/reports/baseline_runs/
+ux-evaluation/uxagent/browser_cache/
+backend/build/
+backend/*.spec
+__pycache__/
+.pytest_cache/

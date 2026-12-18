@@ -1,0 +1,15 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+const backendPort = process.env.MACVECTOR_PORT || '8765';
+
+contextBridge.exposeInMainWorld('macvectorDesktop', {
+  apiBaseUrl: `http://127.0.0.1:${backendPort}`,
+  openDbcDialog: () => ipcRenderer.invoke('dialog:open-dbc'),
+  saveDbcDialog: (defaultFilename, content) =>
+    ipcRenderer.invoke('dialog:save-dbc', { defaultFilename, content }),
+  onMenuCommand: (callback) => {
+    const handler = (_event, command) => callback(command);
+    ipcRenderer.on('menu:command', handler);
+    return () => ipcRenderer.removeListener('menu:command', handler);
+  },
+});

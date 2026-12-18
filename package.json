@@ -1,0 +1,81 @@
+{
+  "name": "mac-vector",
+  "productName": "MacVector",
+  "version": "1.0.0",
+  "description": "Native macOS Automotive CAN, CAN FD, SAE J1939 & CANdb++ Analysis Suite powered by python-can and cantools",
+  "main": "electron/main.cjs",
+  "author": "MacVector Automotive Engineering",
+  "license": "MIT",
+  "scripts": {
+    "dev:backend": "backend/.venv/bin/python backend/macvector_server.py --port 8765",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "start": "electron .",
+    "pack:mac:dir": "electron-builder --mac dir --x64 --arm64",
+    "dist:mac": "electron-builder --mac dmg zip --x64 --arm64"
+  },
+  "build": {
+    "appId": "com.macvector.automotive.analyzer",
+    "productName": "MacVector",
+    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "frontend/dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "frontend/dist",
+        "to": "frontend_dist"
+      },
+      {
+        "from": "sample_dbc",
+        "to": "sample_dbc"
+      },
+      {
+        "from": "backend/dist/macvector-engine",
+        "to": "backend/macvector-engine"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "darkModeSupport": true,
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "electron/entitlements.mac.plist",
+      "entitlementsInherit": "electron/entitlements.mac.plist",
+      "identity": null,
+      "target": [
+        {
+          "target": "dir",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "extendInfo": {
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "CAN Database File",
+            "CFBundleTypeExtensions": ["dbc"],
+            "CFBundleTypeRole": "Editor"
+          },
+          {
+            "CFBundleTypeName": "Vector CAN Trace Log",
+            "CFBundleTypeExtensions": ["asc", "blf", "csv"],
+            "CFBundleTypeRole": "Viewer"
+          }
+        ]
+      }
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  }
+}

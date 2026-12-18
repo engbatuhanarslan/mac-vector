@@ -1,0 +1,148 @@
+import type {
+  ChannelConfig,
+  DbcDetail,
+  DbcSignalSchema,
+  DbcSummary,
+  EngineStatusSnapshot,
+  HardwareInterfaceInfo,
+  TransmitJobInfo,
+} from '../types';
+
+declare global {
+  interface Window {
+    macvectorDesktop?: {
+      apiBaseUrl?: string;
+      openDbcDialog?: () => Promise<{ filename: string; content: string } | null>;
+      saveDbcDialog?: (filename: string, content: string) => Promise<boolean>;
+      onMenuCommand?: (cb: (command: string) => void) => () => void;
+    };
+  }
+}
+
+export function getApiBase(): string {
+  if (window.macvectorDesktop?.apiBaseUrl) {
+    return window.macvectorDesktop.apiBaseUrl;
+  }
+  const envUrl = import.meta.env.VITE_API_BASE_URL as string | undefined;
+  if (envUrl) return envUrl;
+  return '';
+}
+
+export function getWsUrl(): string {
+  const base = getApiBase();
+  if (base.startsWith('http://') || base.startsWith('https://')) {
+    return base.replace(/^http/, 'ws') + '/ws/stream';
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws/stream`;
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${getApiBase()}${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(errBody.detail || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getHealth: () => apiJson<EngineStatusSnapshot & { status: string; uptime_s: number }>('/api/health'),
+  getHardwareInterfaces: () => apiJson<HardwareInterfaceInfo[]>('/api/hardware/interfaces'),
+  getChannels: () =>
+    apiJson<{ configs: Record<string, ChannelConfig>; status: EngineStatusSnapshot }>('/api/channels'),
+  saveChannel: (cfg: ChannelConfig) =>
+    apiJson<{ config: ChannelConfig; status: EngineStatusSnapshot }>('/api/channels', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    }),
+  startMeasurement: () => apiJson<EngineStatusSnapshot>('/api/measurement/start', { method: 'POST' }),
+  stopMeasurement: () => apiJson<EngineStatusSnapshot>('/api/measurement/stop', { method: 'POST' }),
+
+  listDbcs: () => apiJson<DbcSummary[]>('/api/dbc'),
+  getDbcDetail: (dbcId: string) => apiJson<DbcDetail>(`/api/dbc/${dbcId}`),
+  loadSampleDbc: (sampleName: 'powertrain_ev' | 'j1939_heavy_duty', bindChannel?: string) =>
+    apiJson<DbcDetail>('/api/dbc/load-sample', {
+      method: 'POST',
+      body: JSON.stringify({ sample_name: sampleName, bind_channel: bindChannel || null }),
+    }),
+  uploadDbcText: (filename: string, content: string, bindChannel?: string) =>
+    apiJson<DbcDetail>('/api/dbc/upload-text', {
+      method: 'POST',
+      body: JSON.stringify({ filename, content, bind_channel: bindChannel || null }),
+    }),
+  updateSignal: (dbcId: string, frameId: number, existingName: string, payload: DbcSignalSchema) =>
+    apiJson<DbcDetail>(
+      `/api/dbc/${dbcId}/messages/${frameId}/signals/${encodeURIComponent(existingName)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+  createSignal: (dbcId: string, frameId: number, payload: DbcSignalSchema) =>
+    apiJson<DbcDetail>(`/api/dbc/${dbcId}/messages/${frameId}/signals`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exportDbcText: async (dbcId: string): Promise<string> => {
+    const res = await fetch(`${getApiBase()}/api/dbc/${dbcId}/export`);
+    if (!res.ok) throw new Error('Failed to export DBC');
+    return res.text();
+  },
+
+  listTxJobs: () => apiJson<TransmitJobInfo[]>('/api/transmit/jobs'),
+  sendTransmit: (payload: {
+    job_id?: string;
+    channel: string;
+    arbitration_id: number;
+    is_extended?: boolean;
+    is_fd?: boolean;
+    periodic: boolean;
+    period_ms: number;
+    mode: 'raw' | 'signals';
+    data_hex?: string;
+    dbc_id?: string;
+    signal_values?: Record<string, number | string>;
+  }) =>
+    apiJson<TransmitJobInfo>('/api/transmit/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  stopTxJob: (jobId: string) =>
+    apiJson<{ stopped: boolean; job_id: string }>(`/api/transmit/jobs/${jobId}`, {
+      method: 'DELETE',
+    }),
+
+  startLogging: (format: 'asc' | 'blf' | 'csv', filename?: string) =>
+    apiJson<{ active: boolean; filename: string; format: string }>('/api/logging/start', {
+      method: 'POST',
+      body: JSON.stringify({ format, filename: filename || null }),
+    }),
+  stopLogging: () =>
+    apiJson<{ active: boolean; filename: string; frame_count: number }>('/api/logging/stop', {
+      method: 'POST',
+    }),
+  listLogFiles: () =>
+    apiJson<{ filename: string; format: string; size_bytes: number; modified_at: number }[]>(
+      '/api/logging/files'
+    ),
+  startReplay: (filename: string, speed = 1.0, channelOverride?: string) =>
+    apiJson<{ active: boolean; filename: string; total_frames: number }>('/api/replay/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        filename,
+        speed,
+        channel_override: channelOverride || null,
+      }),
+    }),
+  stopReplay: () =>
+    apiJson<{ active: boolean }>('/api/replay/stop', {
+      method: 'POST',
+    }),
+};

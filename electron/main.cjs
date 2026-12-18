@@ -1,0 +1,282 @@
+const { app, BrowserWindow, Menu, dialog, ipcMain } = require('electron');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const path = require('path');
+
+let mainWindow = null;
+let backendProcess = null;
+let backendPort = Number(process.env.MACVECTOR_PORT || 8765);
+
+function findFreePort(preferred) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.listen(preferred, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+    srv.on('error', () => {
+      const fallback = net.createServer();
+      fallback.listen(0, '127.0.0.1', () => {
+        const addr = fallback.address();
+        fallback.close(() => resolve(addr.port));
+      });
+    });
+  });
+}
+
+function waitForBackend(port, timeoutMs = 15000) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+        if (res.statusCode === 200) {
+          res.resume();
+          resolve();
+        } else {
+          retry();
+        }
+      });
+      req.on('error', retry);
+      req.setTimeout(1000, () => {
+        req.destroy();
+        retry();
+      });
+    };
+    const retry = () => {
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error('Timed out waiting for MacVector Python CAN engine'));
+      } else {
+        setTimeout(check, 200);
+      }
+    };
+    check();
+  });
+}
+
+async function startPythonBackend() {
+  backendPort = await findFreePort(backendPort);
+  process.env.MACVECTOR_PORT = String(backendPort);
+
+  const isPackaged = app.isPackaged;
+  let cmd;
+  let args;
+
+  if (isPackaged) {
+    const resources = process.resourcesPath;
+    const binName = process.platform === 'win32' ? 'macvector-engine.exe' : 'macvector-engine';
+    cmd = path.join(resources, 'backend', 'macvector-engine', binName);
+    const sampleDir = path.join(resources, 'sample_dbc');
+    const recDir = path.join(app.getPath('documents'), 'MacVector', 'Recordings');
+    const staticDir = path.join(resources, 'frontend_dist');
+    args = [
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(backendPort),
+      '--sample-dbc-dir',
+      sampleDir,
+      '--recordings-dir',
+      recDir,
+      '--static-dir',
+      staticDir,
+    ];
+  } else {
+    const repoRoot = path.resolve(__dirname, '..');
+    const venvPy = path.join(repoRoot, 'backend', '.venv', 'bin', 'python');
+    cmd = fs.existsSync(venvPy) ? venvPy : 'python3';
+    args = [
+      path.join(repoRoot, 'backend', 'macvector_server.py'),
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(backendPort),
+    ];
+  }
+
+  backendProcess = spawn(cmd, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, MACVECTOR_PORT: String(backendPort) },
+  });
+
+  backendProcess.stdout.on('data', (chunk) => {
+    process.stdout.write(`[macvector-engine] ${chunk}`);
+  });
+  backendProcess.stderr.on('data', (chunk) => {
+    process.stderr.write(`[macvector-engine] ${chunk}`);
+  });
+
+  await waitForBackend(backendPort);
+}
+
+function stopPythonBackend() {
+  if (backendProcess && !backendProcess.killed) {
+    backendProcess.kill('SIGTERM');
+    backendProcess = null;
+  }
+}
+
+function buildNativeMacMenu() {
+  const sendCmd = (cmd) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('menu:command', cmd);
+    }
+  };
+
+  const template = [
+    ...(process.platform === 'darwin'
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: 'about' },
+              { type: 'separator' },
+              { role: 'services' },
+              { type: 'separator' },
+              { role: 'hide' },
+              { role: 'hideOthers' },
+              { role: 'unhide' },
+              { type: 'separator' },
+              { role: 'quit' },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'Load DBC Database...',
+          accelerator: 'CmdOrCtrl+O',
+          click: async () => {
+            const picked = await openNativeDbcDialog();
+            if (picked && mainWindow) {
+              await fetch(`http://127.0.0.1:${backendPort}/api/dbc/upload-text`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  filename: picked.filename,
+                  content: picked.content,
+                  bind_channel: 'CAN1',
+                }),
+              });
+              sendCmd('tab:candb');
+            }
+          },
+        },
+        { type: 'separator' },
+        process.platform === 'darwin' ? { role: 'close' } : { role: 'quit' },
+      ],
+    },
+    {
+      label: 'Measurement',
+      submenu: [
+        {
+          label: 'Start / Stop Measurement',
+          accelerator: 'CmdOrCtrl+R',
+          click: () => sendCmd('toggle-measurement'),
+        },
+        {
+          label: 'Clear Trace & Signal Buffers',
+          accelerator: 'CmdOrCtrl+K',
+          click: () => sendCmd('clear-trace'),
+        },
+      ],
+    },
+    {
+      label: 'Workspace',
+      submenu: [
+        { label: 'Trace Monitor', accelerator: 'CmdOrCtrl+1', click: () => sendCmd('tab:trace') },
+        { label: 'Graphics Plotter', accelerator: 'CmdOrCtrl+2', click: () => sendCmd('tab:graphics') },
+        {
+          label: 'Split: Trace + Graphics',
+          accelerator: 'CmdOrCtrl+3',
+          click: () => sendCmd('tab:split_trace_graphics'),
+        },
+        { label: 'CANdb++ Studio', accelerator: 'CmdOrCtrl+4', click: () => sendCmd('tab:candb') },
+        { label: 'Transmit & Logging', accelerator: 'CmdOrCtrl+5', click: () => sendCmd('tab:transmit') },
+        { label: 'Bus & Hardware Config', click: () => sendCmd('tab:bus_config') },
+        { type: 'separator' },
+        { role: 'toggleDevTools' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+async function openNativeDbcDialog() {
+  const result = await dialog.showOpenDialog({
+    title: 'Open CAN Database (.dbc)',
+    filters: [{ name: 'CAN Database', extensions: ['dbc'] }],
+    properties: ['openFile'],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const fullPath = result.filePaths[0];
+  return {
+    filename: path.basename(fullPath),
+    content: fs.readFileSync(fullPath, 'utf-8'),
+  };
+}
+
+ipcMain.handle('dialog:open-dbc', openNativeDbcDialog);
+
+ipcMain.handle('dialog:save-dbc', async (_evt, { defaultFilename, content }) => {
+  const result = await dialog.showSaveDialog({
+    title: 'Save Modified DBC Database',
+    defaultPath: defaultFilename || 'modified.dbc',
+    filters: [{ name: 'CAN Database', extensions: ['dbc'] }],
+  });
+  if (result.canceled || !result.filePath) return false;
+  fs.writeFileSync(result.filePath, content, 'utf-8');
+  return true;
+});
+
+async function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1460,
+    height: 920,
+    minWidth: 1024,
+    minHeight: 680,
+    backgroundColor: '#0e1116',
+    title: 'MacVector — Automotive CAN, CANdb++ & SAE J1939 Analyzer',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  const devUrl = process.env.MACVECTOR_DEV_URL;
+  if (devUrl) {
+    await mainWindow.loadURL(devUrl);
+  } else {
+    // Load directly from the embedded Python FastAPI + WebSocket engine serving frontend/dist
+    await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
+  }
+}
+
+app.whenReady().then(async () => {
+  buildNativeMacMenu();
+  await startPythonBackend();
+  await createWindow();
+
+  app.on('activate', async () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      await createWindow();
+    }
+  });
+});
+
+app.on('before-quit', () => {
+  stopPythonBackend();
+});
+
+app.on('window-all-closed', () => {
+  stopPythonBackend();
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

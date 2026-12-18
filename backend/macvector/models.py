@@ -1,0 +1,162 @@
+"""Pydantic data models for MacVector REST & WebSocket IPC."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+from pydantic import BaseModel, Field
+
+
+class HardwareInterfaceInfo(BaseModel):
+    interface: str
+    title: str
+    macos_supported: bool = True
+    driver_available: bool = True
+    detected_channels: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class ChannelConfig(BaseModel):
+    id: str = Field(..., description="Logical channel ID, e.g., CAN1 or CAN2")
+    enabled: bool = True
+    interface: str = Field(default="virtual", description="python-can interface name")
+    hardware_channel: str = Field(default="vcan_bus_1", description="Underlying python-can channel identifier")
+    bitrate: int = Field(default=500000)
+    fd: bool = Field(default=False)
+    data_bitrate: int = Field(default=2000000)
+    protocol_hint: Literal["can", "j1939"] = "can"
+    dbc_ids: list[str] = Field(default_factory=list)
+    simulator_profile: Literal["none", "ev_powertrain", "j1939_fleet", "mixed"] = "ev_powertrain"
+
+
+class ChannelStats(BaseModel):
+    id: str
+    status: Literal["disconnected", "connected", "error"] = "disconnected"
+    error_message: str | None = None
+    bus_load_pct: float = 0.0
+    fps: float = 0.0
+    rx_count: int = 0
+    tx_count: int = 0
+    error_count: int = 0
+
+
+class DecodedSignalValue(BaseModel):
+    raw: int | float | str
+    value: int | float | str
+    unit: str = ""
+    label: str | None = None
+    spn: int | None = None
+
+
+class J1939FrameInfo(BaseModel):
+    priority: int
+    edp: int
+    dp: int
+    pf: int
+    ps: int
+    pdu_format: Literal["PDU1", "PDU2"]
+    pgn: int
+    pgn_hex: str
+    pgn_label: str
+    sa: int
+    sa_hex: str
+    da: int
+    da_hex: str
+    is_tp_control: bool = False
+    is_tp_data: bool = False
+    is_tp_reassembled: bool = False
+    tp_protocol: Literal["BAM", "RTS/CTS"] | None = None
+    tp_total_bytes: int | None = None
+    tp_packets: int | None = None
+
+
+class CanFrameRecord(BaseModel):
+    seq: int
+    timestamp: float
+    rel_time: float
+    dt: float
+    channel: str
+    direction: Literal["Rx", "Tx"]
+    arbitration_id: int
+    id_hex: str
+    frame_type: Literal["Std", "Ext", "FD Std", "FD Ext", "RTR", "ERR"]
+    is_extended: bool = False
+    is_fd: bool = False
+    is_remote: bool = False
+    is_error: bool = False
+    dlc: int
+    data_hex: str
+    data_ascii: str
+    message_name: str | None = None
+    sender: str | None = None
+    signals: dict[str, DecodedSignalValue] = Field(default_factory=dict)
+    j1939: J1939FrameInfo | None = None
+
+
+class SignalUpdatePayload(BaseModel):
+    name: str
+    start_bit: int = Field(..., ge=0, le=511)
+    length: int = Field(..., ge=1, le=64)
+    byte_order: Literal["little_endian", "big_endian"] = "little_endian"
+    value_type: Literal["unsigned", "signed", "float"] = "unsigned"
+    scale: float = 1.0
+    offset: float = 0.0
+    minimum: float | None = None
+    maximum: float | None = None
+    unit: str = ""
+    is_multiplexer: bool = False
+    multiplexer_ids: list[int] | None = None
+    multiplexer_signal: str | None = None
+    comment: str | None = None
+    choices: dict[int, str] | None = None
+    spn: int | None = None
+
+
+class TransmitRequest(BaseModel):
+    job_id: str | None = None
+    channel: str = "CAN1"
+    arbitration_id: int
+    is_extended: bool = False
+    is_fd: bool = False
+    periodic: bool = False
+    period_ms: int = Field(default=100, ge=5, le=60000)
+    mode: Literal["raw", "signals"] = "raw"
+    data_hex: str = "00 00 00 00 00 00 00 00"
+    dbc_id: str | None = None
+    signal_values: dict[str, float | int | str] = Field(default_factory=dict)
+
+
+class TransmitJobInfo(BaseModel):
+    job_id: str
+    channel: str
+    arbitration_id: int
+    id_hex: str
+    message_name: str | None = None
+    is_extended: bool
+    is_fd: bool
+    periodic: bool
+    period_ms: int
+    data_hex: str
+    active: bool = True
+    sent_count: int = 0
+
+
+class LoggingStartRequest(BaseModel):
+    filename: str | None = None
+    format: Literal["asc", "blf", "csv"] = "asc"
+
+
+class ReplayStartRequest(BaseModel):
+    filename: str
+    channel_override: str | None = None
+    speed: float = Field(default=1.0, ge=0.1, le=20.0)
+
+
+class DbcTextUploadRequest(BaseModel):
+    filename: str
+    content: str
+    bind_channel: str | None = None
+
+
+class SampleDbcLoadRequest(BaseModel):
+    sample_name: Literal["powertrain_ev", "j1939_heavy_duty"]
+    bind_channel: str | None = None
