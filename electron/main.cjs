@@ -69,7 +69,7 @@ async function startPythonBackend() {
     cmd = path.join(resources, 'backend', 'macvector-engine', binName);
     const sampleDir = path.join(resources, 'sample_dbc');
     const recDir = path.join(app.getPath('documents'), 'MacVector', 'Recordings');
-    const staticDir = path.join(__dirname, '..', 'frontend', 'dist');
+    const staticDir = path.join(resources, 'frontend_dist');
     args = [
       '--host',
       '127.0.0.1',

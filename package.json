@@ -28,6 +28,10 @@
     ],
     "extraResources": [
       {
+        "from": "frontend/dist",
+        "to": "frontend_dist"
+      },
+      {
         "from": "sample_dbc",
         "to": "sample_dbc"
       },
