@@ -10,8 +10,7 @@ export type TraceColumnId =
   | 'j1939'
   | 'dlc'
   | 'count'
-  | 'data'
-  | 'message';
+  | 'data';
 
 export type TraceSortField =
   | 'time'
@@ -23,8 +22,7 @@ export type TraceSortField =
   | 'type'
   | 'j1939'
   | 'dlc'
-  | 'count'
-  | 'message';
+  | 'count';
 
 export type TraceSortDirection = 'asc' | 'desc';
 
@@ -192,23 +190,11 @@ export const TRACE_COLUMN_DEFINITIONS: Record<TraceColumnId, TraceColumnDefiniti
     label: 'Data',
     shortLabel: 'Data (Hex)',
     description: 'Raw payload bytes in hexadecimal (with live byte-change highlight)',
-    defaultWidth: 244,
+    defaultWidth: 260,
     minWidth: 120,
-    maxWidth: 560,
+    maxWidth: 640,
     defaultVisible: true,
     sortable: false,
-  },
-  message: {
-    id: 'message',
-    label: 'Message & Decoded Signals',
-    shortLabel: 'Message & Signals',
-    description: 'DBC message name and inline decoded physical signal preview',
-    defaultWidth: 420,
-    minWidth: 180,
-    maxWidth: 960,
-    defaultVisible: true,
-    sortable: true,
-    sortField: 'message',
   },
 };
 
@@ -225,7 +211,6 @@ export const DEFAULT_COLUMN_ORDER: TraceColumnId[] = [
   'dlc',
   'count',
   'data',
-  'message',
 ];
 
 export interface TraceColumnPreset {
@@ -240,14 +225,14 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
   {
     id: 'full_engineering',
     name: 'Full Analyzer',
-    description: 'All timing, channel, CAN ID, J1939 PGN, payload, and signal columns',
+    description: 'All timing, channel, CAN ID, J1939 PGN, DLC, count, and payload columns',
     order: DEFAULT_COLUMN_ORDER,
     visible: DEFAULT_COLUMN_ORDER,
   },
   {
     id: 'vector_overwrite',
     name: 'Vector Overwrite',
-    description: 'Channel, CAN ID, Cycle Time, Count, Data & Signals first',
+    description: 'Channel, CAN ID, Cycle Time, Count, and Data first',
     order: [
       'sig',
       'channel',
@@ -258,7 +243,6 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
       'count',
       'dlc',
       'data',
-      'message',
       'j1939',
       'type',
       'dt',
@@ -273,7 +257,6 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
       'count',
       'dlc',
       'data',
-      'message',
       'j1939',
       'type',
     ],
@@ -281,7 +264,7 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
   {
     id: 'j1939_heavy_duty',
     name: 'SAE J1939 Focus',
-    description: 'Prioritize J1939 PGN, SA→DA, Cycle Time, and SPN signals',
+    description: 'Prioritize J1939 PGN, SA→DA, Cycle Time, DLC, Count, and Data',
     order: [
       'sig',
       'channel',
@@ -291,13 +274,12 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
       'dt',
       'dlc',
       'count',
-      'message',
       'data',
       'time',
       'dir',
       'type',
     ],
-    visible: ['sig', 'channel', 'can_id', 'j1939', 'cycle', 'dlc', 'count', 'message', 'data'],
+    visible: ['sig', 'channel', 'can_id', 'j1939', 'cycle', 'dlc', 'count', 'data'],
   },
   {
     id: 'compact_split',
@@ -310,7 +292,6 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
       'cycle',
       'j1939',
       'data',
-      'message',
       'time',
       'dt',
       'dir',
@@ -318,7 +299,7 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
       'dlc',
       'count',
     ],
-    visible: ['sig', 'channel', 'can_id', 'cycle', 'data', 'message'],
+    visible: ['sig', 'channel', 'can_id', 'cycle', 'data'],
   },
 ];
 

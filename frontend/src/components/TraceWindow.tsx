@@ -34,7 +34,8 @@ interface TraceWindowProps {
   onChangeFilterText?: (text: string) => void;
   channelFilter?: string;
   onChangeChannelFilter?: (channel: string) => void;
-  onPlotSignal?: (signalKey: string) => void;
+  onPlotSignal?: (signalKey: string, unit?: string) => void;
+  plottedSignalKeys?: Set<string>;
 }
 
 const ROW_HEIGHT = 32;
@@ -177,6 +178,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   channelFilter: controlledChannelFilter,
   onChangeChannelFilter,
   onPlotSignal,
+  plottedSignalKeys,
 }) => {
   const [internalDisplayMode, setInternalDisplayMode] = useState<'overwrite' | 'scroll'>('overwrite');
   const [internalFilterText, setInternalFilterText] = useState('');
@@ -543,13 +545,6 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
           const diff = a.count - b.count;
           return diff !== 0 ? diff * dirMul : tieBreak(a, b);
         }
-        case 'message': {
-          const aName = a.frame.message_name || '';
-          const bName = b.frame.message_name || '';
-          if (Boolean(aName) !== Boolean(bName)) return aName ? -1 : 1;
-          const cmp = aName.localeCompare(bName);
-          return cmp !== 0 ? cmp * dirMul : tieBreak(a, b);
-        }
         default:
           return tieBreak(a, b);
       }
@@ -767,46 +762,6 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
                 </span>
               )}
             </span>
-          </td>
-        );
-      }
-
-      case 'message': {
-        const tooltipSummary = frame.message_name
-          ? `${frame.message_name}: ${signalEntries
-              .map(
-                ([sName, sVal]) =>
-                  `${sName}=${sVal.value}${sVal.unit ? ' ' + sVal.unit : ''}${
-                    sVal.label ? ` (${sVal.label})` : ''
-                  }`
-              )
-              .join(', ')}`
-          : 'Raw Frame';
-        return (
-          <td key="message" title={tooltipSummary}>
-            {frame.message_name ? (
-              <span className="trace-cell-inline">
-                <strong style={{ color: 'var(--text-primary)', flexShrink: 0 }}>
-                  {frame.message_name}
-                </strong>
-                <span className="signal-inline-list">
-                  {signalEntries.slice(0, 3).map(([sName, sVal]) => (
-                    <span key={sName} className="signal-chip">
-                      {sName}=<strong>{formatInlineSignalValue(sVal.value)}</strong>
-                      {sVal.unit ? ` ${sVal.unit}` : ''}
-                      {sVal.label ? <em> ({sVal.label})</em> : ''}
-                    </span>
-                  ))}
-                  {signalEntries.length > 3 && (
-                    <span className="text-muted-xs" style={{ flexShrink: 0 }}>
-                      +{signalEntries.length - 3} more
-                    </span>
-                  )}
-                </span>
-              </span>
-            ) : (
-              <span style={{ color: 'var(--text-muted)' }}>Raw Frame</span>
-            )}
           </td>
         );
       }
@@ -1054,7 +1009,6 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             <option value="channel">Channel</option>
             <option value="count">Count</option>
             <option value="dlc">DLC</option>
-            <option value="message">Message Name</option>
             <option value="type">Frame Type</option>
             <option value="dir">Direction</option>
           </select>
@@ -1286,51 +1240,72 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
                       <tr className="trace-expanded-row">
                         <td colSpan={colCount} style={{ padding: 0 }}>
                           <div className="expanded-signals-box">
-                            {signalEntries.map(([sName, sVal]) => {
-                              const fullSignalKey = `${frame.channel}.${
-                                frame.message_name || frame.id_hex
-                              }.${sName}`;
-                              const fullText = `${sName}: ${sVal.value}${
-                                sVal.unit ? ` ${sVal.unit}` : ''
-                              }${sVal.label ? ` [${sVal.label}]` : ''}${
-                                sVal.spn ? ` (SPN ${sVal.spn})` : ''
-                              }`;
-                              return (
-                                <div key={sName} className="expanded-signal-card mono" title={fullText}>
-                                  <span className="expanded-signal-text text-sm">
-                                    <span style={{ color: 'var(--text-secondary)' }}>{sName}: </span>
-                                    <strong style={{ color: 'var(--accent-sky)' }}>
-                                      {formatInlineSignalValue(sVal.value)}
-                                    </strong>
-                                    {sVal.unit ? ` ${sVal.unit}` : ''}
-                                    {sVal.label ? (
-                                      <span style={{ color: 'var(--accent-amber)' }}>
-                                        {' '}
-                                        [{sVal.label}]
+                            <div className="expanded-signals-header mono">
+                              <span className="expanded-signals-msg-title">
+                                {frame.message_name || frame.j1939?.pgn_label || frame.id_hex}
+                              </span>
+                              <span className="badge badge-sky">
+                                {signalEntries.length} {signalEntries.length === 1 ? 'signal' : 'signals'}
+                              </span>
+                            </div>
+                            <div className="expanded-signals-list">
+                              {signalEntries.map(([sName, sVal], sigIdx) => {
+                                const fullSignalKey = `${frame.channel}.${
+                                  frame.message_name || frame.id_hex
+                                }.${sName}`;
+                                const isAlreadyPlotted = plottedSignalKeys?.has(fullSignalKey) ?? false;
+                                const isLast = sigIdx === signalEntries.length - 1;
+                                const fullText = `${sName}: ${sVal.value}${
+                                  sVal.unit ? ` ${sVal.unit}` : ''
+                                }${sVal.label ? ` [${sVal.label}]` : ''}${
+                                  sVal.spn ? ` (SPN ${sVal.spn})` : ''
+                                }`;
+                                return (
+                                  <div
+                                    key={sName}
+                                    className="expanded-signal-card mono"
+                                    title={fullText}
+                                  >
+                                    <div className="expanded-signal-main text-sm">
+                                      <span className="expanded-signal-tree" aria-hidden="true">
+                                        {isLast ? '└─' : '├─'}
                                       </span>
-                                    ) : null}
-                                    {sVal.spn ? (
-                                      <span style={{ color: 'var(--text-muted)' }}>
-                                        {' '}
-                                        (SPN {sVal.spn})
+                                      <span className="expanded-signal-name">{sName}</span>
+                                      <span className="expanded-signal-value-group">
+                                        <strong className="expanded-signal-val">
+                                          {formatInlineSignalValue(sVal.value)}
+                                        </strong>
+                                        {sVal.unit ? (
+                                          <span className="expanded-signal-unit">{sVal.unit}</span>
+                                        ) : null}
+                                        {sVal.label ? (
+                                          <span className="expanded-signal-enum">[{sVal.label}]</span>
+                                        ) : null}
+                                        {sVal.spn ? (
+                                          <span className="expanded-signal-spn">(SPN {sVal.spn})</span>
+                                        ) : null}
                                       </span>
-                                    ) : null}
-                                  </span>
-                                  {onPlotSignal && typeof sVal.value === 'number' && (
-                                    <button
-                                      id={`btn-plot-from-trace-${sName}`}
-                                      type="button"
-                                      className="btn btn-xs"
-                                      style={{ flexShrink: 0 }}
-                                      onClick={() => onPlotSignal(fullSignalKey)}
-                                      title={`Add ${sName} to Graphics Oscilloscope`}
-                                    >
-                                      Plot
-                                    </button>
-                                  )}
-                                </div>
-                              );
-                            })}
+                                    </div>
+                                    {onPlotSignal && typeof sVal.value === 'number' && (
+                                      <button
+                                        id={`btn-plot-from-trace-${sName}`}
+                                        type="button"
+                                        className={`btn btn-xs ${isAlreadyPlotted ? 'btn-primary' : ''}`}
+                                        style={{ flexShrink: 0 }}
+                                        onClick={() => onPlotSignal(fullSignalKey, sVal.unit || '')}
+                                        title={
+                                          isAlreadyPlotted
+                                            ? `${sName} is plotted in Graphics Oscilloscope (click to open)`
+                                            : `Add ${sName} to Graphics Oscilloscope`
+                                        }
+                                      >
+                                        {isAlreadyPlotted ? '✓ Plotted' : '+ Plot'}
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
                         </td>
                       </tr>

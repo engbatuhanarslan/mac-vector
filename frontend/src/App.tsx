@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getWsUrl } from './api/client';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
@@ -73,6 +73,7 @@ export const App: React.FC = () => {
         unit: 'rpm',
         color: savedColors['CAN1.Inverter_Status.MotorRPM'] || pickSignalColor(0),
         axis: 'Y1',
+        pane: 1,
         visible: true,
       },
       {
@@ -81,10 +82,16 @@ export const App: React.FC = () => {
         unit: 'rpm',
         color: savedColors['CAN2.EEC1.EngineSpeed'] || pickSignalColor(1),
         axis: 'Y2',
+        pane: 2,
         visible: true,
       },
     ];
   });
+
+  const plottedSignalKeys = useMemo(
+    () => new Set(plottedSignals.map((s) => s.key)),
+    [plottedSignals]
+  );
 
   const [wsConnected, setWsConnected] = useState<boolean>(false);
 
@@ -379,6 +386,7 @@ export const App: React.FC = () => {
       const parts = key.split('.');
       const shortLabel = `${parts[0]} · ${parts[parts.length - 1]}`;
       const nextAxis: 'Y1' | 'Y2' = prev.length % 2 === 0 ? 'Y1' : 'Y2';
+      const maxPane = prev.reduce((acc, s, i) => Math.max(acc, s.pane ?? i + 1), 0);
       const savedColor = signalColorOverridesRef.current[key];
       return [
         ...prev,
@@ -388,6 +396,7 @@ export const App: React.FC = () => {
           unit,
           color: savedColor || pickSignalColor(prev.length),
           axis: nextAxis,
+          pane: maxPane + 1,
           visible: true,
         },
       ];
@@ -395,19 +404,25 @@ export const App: React.FC = () => {
   }, []);
 
   const handlePlotFromTrace = useCallback(
-    (key: string) => {
+    (key: string, unit = '') => {
       setPlottedSignals((prev) => {
-        if (prev.some((s) => s.key === key)) return prev;
+        if (prev.some((s) => s.key === key)) {
+          return prev.map((s) =>
+            s.key === key ? { ...s, visible: true, unit: s.unit || unit } : s
+          );
+        }
         const parts = key.split('.');
+        const maxPane = prev.reduce((acc, s, i) => Math.max(acc, s.pane ?? i + 1), 0);
         const savedColor = signalColorOverridesRef.current[key];
         return [
           ...prev,
           {
             key,
             label: `${parts[0]} · ${parts[parts.length - 1]}`,
-            unit: '',
+            unit,
             color: savedColor || pickSignalColor(prev.length),
             axis: prev.length % 2 === 0 ? 'Y1' : 'Y2',
+            pane: maxPane + 1,
             visible: true,
           },
         ];
@@ -444,6 +459,60 @@ export const App: React.FC = () => {
     },
     []
   );
+
+  const handleReorderPlotSignal = useCallback((key: string, delta: -1 | 1) => {
+    setPlottedSignals((prev) => {
+      const idx = prev.findIndex((s) => s.key === key);
+      if (idx < 0) return prev;
+      const targetIdx = idx + delta;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const handleSoloPlotSignal = useCallback((key: string) => {
+    setPlottedSignals((prev) => {
+      const visibleOnes = prev.filter((s) => s.visible !== false);
+      const isAlreadySolo = visibleOnes.length === 1 && visibleOnes[0].key === key;
+      if (isAlreadySolo) {
+        return prev.map((s) => ({ ...s, visible: true }));
+      }
+      return prev.map((s) => ({ ...s, visible: s.key === key }));
+    });
+  }, []);
+
+  const handleChangePlotPane = useCallback((key: string, pane: number) => {
+    setPlottedSignals((prev) =>
+      prev.map((s, idx) =>
+        s.key === key ? { ...s, pane: Math.max(1, Math.round(pane)) } : { ...s, pane: s.pane ?? idx + 1 }
+      )
+    );
+  }, []);
+
+  const handleSeparatePlotSignal = useCallback((key: string, fromOverlay = false) => {
+    setPlottedSignals((prev) => {
+      if (fromOverlay) {
+        return prev.map((s) => ({
+          ...s,
+          pane: s.key === key ? 2 : 1,
+          visible: true,
+        }));
+      }
+      const normalized = prev.map((s, idx) => ({
+        ...s,
+        pane: s.pane && s.pane >= 1 ? s.pane : idx + 1,
+      }));
+      const maxPane = normalized.reduce((acc, s) => Math.max(acc, s.pane), 1);
+      return normalized.map((s) => (s.key === key ? { ...s, pane: maxPane + 1, visible: true } : s));
+    });
+  }, []);
+
+  const handleClearPlottedSignals = useCallback(() => {
+    setPlottedSignals([]);
+  }, []);
 
   // macOS Keyboard Shortcuts & Electron Native Menu Bar Commands
   useEffect(() => {
@@ -529,6 +598,7 @@ export const App: React.FC = () => {
             channelFilter={traceChannelFilter}
             onChangeChannelFilter={setTraceChannelFilter}
             onPlotSignal={handlePlotFromTrace}
+            plottedSignalKeys={plottedSignalKeys}
           />
         )}
 
@@ -544,6 +614,11 @@ export const App: React.FC = () => {
             onChangeColor={handleChangePlotColor}
             onToggleVisible={handleTogglePlotVisible}
             onChangeYBounds={handleChangePlotYBounds}
+            onReorderSignal={handleReorderPlotSignal}
+            onSoloSignal={handleSoloPlotSignal}
+            onChangePane={handleChangePlotPane}
+            onSeparateSignal={handleSeparatePlotSignal}
+            onClearSignals={handleClearPlottedSignals}
           />
         )}
 
@@ -560,6 +635,7 @@ export const App: React.FC = () => {
                 channelFilter={traceChannelFilter}
                 onChangeChannelFilter={setTraceChannelFilter}
                 onPlotSignal={handlePlotFromTrace}
+                plottedSignalKeys={plottedSignalKeys}
               />
             }
             right={
@@ -574,6 +650,11 @@ export const App: React.FC = () => {
                 onChangeColor={handleChangePlotColor}
                 onToggleVisible={handleTogglePlotVisible}
                 onChangeYBounds={handleChangePlotYBounds}
+                onReorderSignal={handleReorderPlotSignal}
+                onSoloSignal={handleSoloPlotSignal}
+                onChangePane={handleChangePlotPane}
+                onSeparateSignal={handleSeparatePlotSignal}
+                onClearSignals={handleClearPlottedSignals}
               />
             }
           />

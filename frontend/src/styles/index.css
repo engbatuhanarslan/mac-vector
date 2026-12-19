@@ -665,33 +665,97 @@ body,
 
 .expanded-signals-box {
   background: hsl(216, 21%, 8%);
-  padding: 8px 14px;
+  padding: 8px 16px 10px 22px;
   border-left: 2px solid var(--accent-sky);
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 6px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.expanded-signals-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.expanded-signals-msg-title {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0.02em;
+}
+
+.expanded-signals-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .expanded-signal-card {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  height: 28px;
+  gap: 12px;
+  width: 100%;
+  min-height: 28px;
   min-width: 0;
-  padding: 2px 7px;
+  padding: 3px 10px;
   background: var(--bg-panel);
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
-  overflow: hidden;
 }
 
-.expanded-signal-text {
+.expanded-signal-card:hover {
+  border-color: var(--border-default);
+  background: var(--bg-row-hover);
+}
+
+.expanded-signal-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   flex: 1;
   min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-wrap: wrap;
+}
+
+.expanded-signal-tree {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.expanded-signal-name {
+  color: var(--text-secondary);
+  font-weight: 600;
+  min-width: 220px;
+}
+
+.expanded-signal-value-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.expanded-signal-val {
+  color: var(--accent-sky);
+  font-weight: 700;
+}
+
+.expanded-signal-unit {
+  color: var(--text-primary);
+}
+
+.expanded-signal-enum {
+  color: var(--accent-amber);
+}
+
+.expanded-signal-spn {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
 }
 
 /* Overwrite Mode Cycle Time Pills & Byte-Diff Highlights */
@@ -1103,7 +1167,7 @@ body,
 /* Graphics Oscilloscope Layout */
 .graphics-layout {
   display: grid;
-  grid-template-columns: minmax(175px, 240px) minmax(0, 1fr);
+  grid-template-columns: minmax(215px, 275px) minmax(0, 1fr);
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -1126,6 +1190,75 @@ body,
   background: hsl(216, 18%, 9%);
 }
 
+.active-traces-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.active-traces-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.active-traces-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 270px;
+  overflow-y: auto;
+}
+
+.active-trace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.active-trace-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.active-trace-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.subplot-floating-actions {
+  position: absolute;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: var(--radius-xs);
+  background: hsla(216, 20%, 8%, 0.84);
+  border: 1px solid hsla(214, 14%, 25%, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+.subplot-action-btn {
+  padding: 1px 6px;
+  height: 20px;
+  font-size: 10.5px;
+}
+
 .canvas-stage {
   display: flex;
   flex-direction: column;
@@ -1146,7 +1279,7 @@ body,
   overflow-y: auto;
 }
 
-/* Segmented Toggle (Separate / Overlay) */
+/* Segmented Toggle (Separate / Custom Panes / Overlay) */
 .segmented-toggle {
   display: inline-flex;
   align-items: center;
@@ -1165,10 +1298,12 @@ body,
   font-family: var(--font-sans);
   font-size: var(--text-xs);
   font-weight: 600;
-  padding: 2px 8px;
+  padding: 2px 7px;
   border-radius: 3px;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
+  flex: 1;
+  white-space: nowrap;
 }
 .segmented-btn:hover {
   color: var(--text-primary);

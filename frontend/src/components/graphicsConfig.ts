@@ -1,4 +1,4 @@
-export type PlotLayoutMode = 'separate' | 'overlay';
+export type PlotLayoutMode = 'separate' | 'grouped' | 'overlay';
 export type GridLineStyle = 'solid' | 'dashed' | 'dotted';
 
 export interface GraphicsDisplaySettings {
@@ -111,7 +111,12 @@ export function loadGraphicsSettings(): GraphicsDisplaySettings {
     return {
       ...DEFAULT_GRAPHICS_SETTINGS,
       ...parsed,
-      layoutMode: parsed.layoutMode === 'overlay' ? 'overlay' : 'separate',
+      layoutMode:
+        parsed.layoutMode === 'overlay'
+          ? 'overlay'
+          : parsed.layoutMode === 'grouped'
+          ? 'grouped'
+          : 'separate',
       gridStyle:
         parsed.gridStyle === 'dashed' || parsed.gridStyle === 'dotted' ? parsed.gridStyle : 'solid',
       gridXDivisions: clampInt(parsed.gridXDivisions ?? DEFAULT_GRAPHICS_SETTINGS.gridXDivisions, 2, 24),

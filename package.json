@@ -10,6 +10,7 @@
     "dev:backend": "backend/.venv/bin/python backend/macvector_server.py --port 8765",
     "dev:frontend": "npm --prefix frontend run dev",
     "build:frontend": "npm --prefix frontend run build",
+    "prestart": "npm run build:frontend",
     "start": "electron .",
     "pack:mac:dir": "electron-builder --mac dir --x64 --arm64",
     "dist:mac": "electron-builder --mac dmg zip --x64 --arm64"

@@ -2,7 +2,7 @@ name: Build macOS .app & .dmg (Apple Silicon & Intel)
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", "feature/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
