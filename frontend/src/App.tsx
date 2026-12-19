@@ -7,6 +7,10 @@ import {
   type PlottedSignalConfig,
   pickSignalColor,
 } from './components/GraphicsWindow';
+import {
+  loadSignalColorOverrides,
+  saveSignalColorOverrides,
+} from './components/graphicsConfig';
 import { TopToolbar, type WorkspaceTab } from './components/TopToolbar';
 import { ResizableSplitPane } from './components/ResizableSplitPane';
 import { TraceWindow, type OverwriteEntry } from './components/TraceWindow';
@@ -56,22 +60,29 @@ export const App: React.FC = () => {
   >([]);
   const observedKeysRef = useRef<Set<string>>(new Set());
 
-  const [plottedSignals, setPlottedSignals] = useState<PlottedSignalConfig[]>([
-    {
-      key: 'CAN1.Inverter_Status.MotorRPM',
-      label: 'CAN1 · MotorRPM',
-      unit: 'rpm',
-      color: pickSignalColor(0),
-      axis: 'Y1',
-    },
-    {
-      key: 'CAN2.EEC1.EngineSpeed',
-      label: 'CAN2 · EngineSpeed',
-      unit: 'rpm',
-      color: pickSignalColor(1),
-      axis: 'Y2',
-    },
-  ]);
+  const signalColorOverridesRef = useRef<Record<string, string>>(loadSignalColorOverrides());
+
+  const [plottedSignals, setPlottedSignals] = useState<PlottedSignalConfig[]>(() => {
+    const savedColors = signalColorOverridesRef.current;
+    return [
+      {
+        key: 'CAN1.Inverter_Status.MotorRPM',
+        label: 'CAN1 · MotorRPM',
+        unit: 'rpm',
+        color: savedColors['CAN1.Inverter_Status.MotorRPM'] || pickSignalColor(0),
+        axis: 'Y1',
+        visible: true,
+      },
+      {
+        key: 'CAN2.EEC1.EngineSpeed',
+        label: 'CAN2 · EngineSpeed',
+        unit: 'rpm',
+        color: savedColors['CAN2.EEC1.EngineSpeed'] || pickSignalColor(1),
+        axis: 'Y2',
+        visible: true,
+      },
+    ];
+  });
 
   const [wsConnected, setWsConnected] = useState<boolean>(false);
 
@@ -320,14 +331,16 @@ export const App: React.FC = () => {
       const parts = key.split('.');
       const shortLabel = `${parts[0]} · ${parts[parts.length - 1]}`;
       const nextAxis: 'Y1' | 'Y2' = prev.length % 2 === 0 ? 'Y1' : 'Y2';
+      const savedColor = signalColorOverridesRef.current[key];
       return [
         ...prev,
         {
           key,
           label: shortLabel,
           unit,
-          color: pickSignalColor(prev.length),
+          color: savedColor || pickSignalColor(prev.length),
           axis: nextAxis,
+          visible: true,
         },
       ];
     });
@@ -338,14 +351,16 @@ export const App: React.FC = () => {
       setPlottedSignals((prev) => {
         if (prev.some((s) => s.key === key)) return prev;
         const parts = key.split('.');
+        const savedColor = signalColorOverridesRef.current[key];
         return [
           ...prev,
           {
             key,
             label: `${parts[0]} · ${parts[parts.length - 1]}`,
             unit: '',
-            color: pickSignalColor(prev.length),
+            color: savedColor || pickSignalColor(prev.length),
             axis: prev.length % 2 === 0 ? 'Y1' : 'Y2',
+            visible: true,
           },
         ];
       });
@@ -359,6 +374,28 @@ export const App: React.FC = () => {
   const handleChangePlotAxis = useCallback((key: string, axis: 'Y1' | 'Y2') => {
     setPlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, axis } : s)));
   }, []);
+
+  const handleChangePlotColor = useCallback((key: string, color: string) => {
+    signalColorOverridesRef.current = {
+      ...signalColorOverridesRef.current,
+      [key]: color,
+    };
+    saveSignalColorOverrides(signalColorOverridesRef.current);
+    setPlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, color } : s)));
+  }, []);
+
+  const handleTogglePlotVisible = useCallback((key: string) => {
+    setPlottedSignals((prev) =>
+      prev.map((s) => (s.key === key ? { ...s, visible: s.visible === false ? true : false } : s))
+    );
+  }, []);
+
+  const handleChangePlotYBounds = useCallback(
+    (key: string, yMin: number | null, yMax: number | null) => {
+      setPlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, yMin, yMax } : s)));
+    },
+    []
+  );
 
   // macOS Keyboard Shortcuts & Electron Native Menu Bar Commands
   useEffect(() => {
@@ -436,6 +473,9 @@ export const App: React.FC = () => {
             selectedSignals={plottedSignals}
             onToggleSignal={handleTogglePlotSignal}
             onChangeAxis={handleChangePlotAxis}
+            onChangeColor={handleChangePlotColor}
+            onToggleVisible={handleTogglePlotVisible}
+            onChangeYBounds={handleChangePlotYBounds}
           />
         )}
 
@@ -462,6 +502,9 @@ export const App: React.FC = () => {
                 selectedSignals={plottedSignals}
                 onToggleSignal={handleTogglePlotSignal}
                 onChangeAxis={handleChangePlotAxis}
+                onChangeColor={handleChangePlotColor}
+                onToggleVisible={handleTogglePlotVisible}
+                onChangeYBounds={handleChangePlotYBounds}
               />
             }
           />
