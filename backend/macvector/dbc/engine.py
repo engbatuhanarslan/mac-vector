@@ -203,14 +203,14 @@ class DbcEngine:
 
     def decode_frame(
         self,
-        dbc_ids: list[str],
+        dbc_ids: list[str] | None,
         arbitration_id: int,
         data: bytes,
         is_extended: bool,
         pgn: int | None = None,
     ) -> tuple[str | None, str | None, dict[str, DecodedSignalValue]]:
         """Decode a CAN or J1939 frame against bound DBC databases."""
-        search_ids = dbc_ids if dbc_ids else list(self._databases.keys())
+        search_ids = list(self._databases.keys()) if dbc_ids is None else dbc_ids
         for dbc_id in search_ids:
             loaded = self._databases.get(dbc_id)
             if loaded is None:

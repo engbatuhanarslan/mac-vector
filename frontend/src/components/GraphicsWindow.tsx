@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { DbcDetail, SignalSamplePoint } from '../types';
+import type { ChannelConfig, DbcDetail, SignalSamplePoint } from '../types';
 import {
   TRACE_COLORS,
   hexToRgba,
@@ -26,6 +26,7 @@ interface GraphicsWindowProps {
   signalBuffersRef: React.MutableRefObject<Map<string, SignalSamplePoint[]>>;
   availableSignals: { key: string; channel: string; message: string; signal: string; unit: string }[];
   dbcDetails: Record<string, DbcDetail>;
+  channels?: Record<string, ChannelConfig>;
   selectedSignals: PlottedSignalConfig[];
   onToggleSignal: (key: string, unit?: string) => void;
   onChangeAxis: (key: string, axis: 'Y1' | 'Y2') => void;
@@ -94,6 +95,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   signalBuffersRef,
   availableSignals,
   dbcDetails,
+  channels,
   selectedSignals,
   onToggleSignal,
   onChangeAxis,
@@ -163,18 +165,24 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       map.set(item.key, item);
     }
     for (const detail of Object.values(dbcDetails)) {
-      const defaultCh = detail.filename.toLowerCase().includes('j1939') ? 'CAN2' : 'CAN1';
-      for (const msg of detail.messages) {
-        for (const sig of msg.signals) {
-          const key = `${defaultCh}.${msg.name}.${sig.name}`;
-          if (!map.has(key)) {
-            map.set(key, {
-              key,
-              channel: defaultCh,
-              message: msg.name,
-              signal: sig.name,
-              unit: sig.unit || '',
-            });
+      const boundChannels = channels
+        ? Object.values(channels)
+            .filter((ch) => ch.dbc_ids.includes(detail.dbc_id))
+            .map((ch) => ch.id)
+        : [detail.filename.toLowerCase().includes('j1939') ? 'CAN2' : 'CAN1'];
+      for (const chId of boundChannels) {
+        for (const msg of detail.messages) {
+          for (const sig of msg.signals) {
+            const key = `${chId}.${msg.name}.${sig.name}`;
+            if (!map.has(key)) {
+              map.set(key, {
+                key,
+                channel: chId,
+                message: msg.name,
+                signal: sig.name,
+                unit: sig.unit || '',
+              });
+            }
           }
         }
       }
@@ -187,7 +195,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
         s.message.toLowerCase().includes(q) ||
         s.channel.toLowerCase().includes(q)
     );
-  }, [availableSignals, dbcDetails, signalSearch]);
+  }, [availableSignals, dbcDetails, channels, signalSearch]);
 
   // Periodic readout refresh at 5 Hz for semantic HTML Cursor Delta Measurement table
   useEffect(() => {
@@ -467,7 +475,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               settings.gridYDivisions
             );
             ctx.fillStyle = axisLabelColor;
-            ctx.font = '12.5px "Inter", sans-serif';
+            ctx.font = '13px "Inter", sans-serif';
             ctx.textAlign = 'center';
             ctx.fillText(
               'Select or unhide signals from the left sidebar to plot waveforms',
@@ -529,7 +537,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               );
 
               // Draw Y-axis labels for this lane
-              ctx.font = '10px "JetBrains Mono", monospace';
+              ctx.font = '11px "JetBrains Mono", monospace';
               ctx.fillStyle = axisLabelColor;
               ctx.textAlign = 'right';
               const yDivs = settings.gridYDivisions;
@@ -572,7 +580,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 ? `${latestPt.v.toFixed(2)}${sig.unit ? ` ${sig.unit}` : ''}`
                 : 'waiting...';
               const titleText = `${sig.label}  ·  ${latestText}`;
-              ctx.font = '600 10.5px "JetBrains Mono", monospace';
+              ctx.font = '600 11px "JetBrains Mono", monospace';
               const textW = ctx.measureText(titleText).width;
               const pillW = Math.min(plotW - 16, textW + 24);
               const pillH = 18;
@@ -643,7 +651,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               settings.gridYDivisions
             );
 
-            ctx.font = '10.5px "JetBrains Mono", monospace';
+            ctx.font = '11px "JetBrains Mono", monospace';
             const yDivs = settings.gridYDivisions;
             const hasY2 = visibleSignals.some((s) => s.axis === 'Y2');
             for (let i = 0; i <= yDivs; i++) {
@@ -703,7 +711,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
           }
 
           // Shared Bottom Time X-Axis labels
-          ctx.font = '10.5px "JetBrains Mono", monospace';
+          ctx.font = '11px "JetBrains Mono", monospace';
           ctx.fillStyle = timeLabelColor;
           ctx.textAlign = 'center';
           const xDivs = settings.gridXDivisions;
@@ -762,7 +770,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               }
 
               ctx.fillStyle = '#090d14';
-              ctx.font = '700 10.5px "JetBrains Mono", monospace';
+              ctx.font = '700 11px "JetBrains Mono", monospace';
               ctx.textAlign = 'center';
               ctx.fillText(id, hx + handleW / 2, hy + 12.5);
               ctx.restore();
@@ -1097,9 +1105,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       <div className="graphics-layout">
         {/* Left Sidebar: DBC Signal Selector + Per-Signal Color, Visibility & Y-Scale Controls */}
         <aside className="signal-picker-sidebar" aria-label="DBC Signal Picker">
-          <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-secondary)' }}>
-            Quick Multi-Signal Presets
-          </div>
+          <h3 className="section-heading">Quick Multi-Signal Presets</h3>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
             <button
               id="btn-plot-preset-ev"
@@ -1135,9 +1141,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             </button>
           </div>
 
-          <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-secondary)', marginTop: '4px' }}>
+          <h3 className="section-heading" style={{ marginTop: '4px' }}>
             Select Signals to Plot
-          </div>
+          </h3>
           <input
             id="inp-graphics-signal-search"
             name="graphics_signal_search"
@@ -1184,9 +1190,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                       )}
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div
-                          className="mono"
+                          className="mono text-sm"
                           style={{
-                            fontSize: '11.5px',
                             fontWeight: 600,
                             color: active ? active.color : 'var(--text-primary)',
                             overflow: 'hidden',
@@ -1195,7 +1200,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                         >
                           {item.signal} {item.unit ? `(${item.unit})` : ''}
                         </div>
-                        <div style={{ fontSize: '10.5px', color: 'var(--text-muted)' }}>
+                        <div className="text-muted-xs">
                           {item.channel} · {item.message}
                         </div>
                       </div>
@@ -1206,7 +1211,6 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          style={{ padding: '2px 5px', fontSize: '10px' }}
                           onClick={() => onToggleVisible(item.key)}
                           title={isVisible ? 'Hide trace temporarily' : 'Show trace'}
                         >
@@ -1218,7 +1222,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                           id={`sel-axis-${item.signal}`}
                           name={`axis_${item.signal}`}
                           className="select mono"
-                          style={{ padding: '2px 4px', fontSize: '10.5px' }}
+                          style={{ padding: '2px 4px' }}
                           value={active.axis}
                           onChange={(e) => onChangeAxis(item.key, e.target.value as 'Y1' | 'Y2')}
                         >
@@ -1240,11 +1244,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                   {/* Manual Y Min/Max Controls when Auto-Scale is OFF in Separate Mode */}
                   {active && !autoScale && settings.layoutMode === 'separate' && (
                     <div className="signal-manual-bounds">
-                      <span style={{ fontSize: '10px', color: 'var(--text-muted)' }}>Y:</span>
+                      <span className="text-muted-xs">Y:</span>
                       <input
                         type="number"
                         className="input mono"
-                        style={{ width: '58px', padding: '1px 4px', fontSize: '10.5px' }}
+                        style={{ width: '58px', padding: '2px 5px' }}
                         placeholder="Min"
                         value={active.yMin ?? ''}
                         onChange={(e) => {
@@ -1252,11 +1256,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                           onChangeYBounds(item.key, Number.isFinite(v) ? v : null, active.yMax ?? null);
                         }}
                       />
-                      <span style={{ fontSize: '10px', color: 'var(--text-muted)' }}>to</span>
+                      <span className="text-muted-xs">to</span>
                       <input
                         type="number"
                         className="input mono"
-                        style={{ width: '58px', padding: '1px 4px', fontSize: '10.5px' }}
+                        style={{ width: '58px', padding: '2px 5px' }}
                         placeholder="Max"
                         value={active.yMax ?? ''}
                         onChange={(e) => {
@@ -1268,7 +1272,6 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          style={{ padding: '1px 4px', fontSize: '10px' }}
                           onClick={() => onChangeYBounds(item.key, null, null)}
                           title="Clear manual Y bounds"
                         >
@@ -1360,7 +1363,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                   gap: '12px',
                 }}
               >
-                <div className="mono" style={{ fontSize: '12px', display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <div className="mono text-sm" style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
                   <span>
                     Cursor A:{' '}
                     <strong style={{ color: settings.cursorAColor }}>
@@ -1379,13 +1382,13 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                       {cursorMetrics.dt.toFixed(3)} s ({(cursorMetrics.dt * 1000).toFixed(1)} ms)
                     </strong>
                   </span>
-                  <span style={{ fontSize: '10.5px', color: 'var(--text-muted)', fontFamily: 'var(--font-sans)' }}>
+                  <span className="text-muted-xs" style={{ fontFamily: 'var(--font-sans)' }}>
                     Drag A / B handles on graph · Shift+Click for B
                   </span>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                  <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                  <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
                     <span style={{ color: settings.cursorAColor, fontWeight: 700 }}>A</span> (%):
                     <input
                       id="inp-cursor-a-pos"
@@ -1403,7 +1406,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                       }
                     />
                   </label>
-                  <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                  <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
                     <span style={{ color: settings.cursorBColor, fontWeight: 700 }}>B</span> (%):
                     <input
                       id="inp-cursor-b-pos"

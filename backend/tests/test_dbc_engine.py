@@ -99,3 +99,35 @@ def test_signal_edit_overlap_validation_and_export() -> None:
 
     exported = engine.export_dbc_string(ev.dbc_id)
     assert "SG_ DriverSteeringAngle" in exported
+
+
+def test_remove_database_and_decode_frame_unbound_channel() -> None:
+    engine = DbcEngine()
+    ev = engine.load_dbc_file(SAMPLE_DIR / "powertrain_ev.dbc", dbc_id="ev")
+    raw, _ = engine.encode_frame(
+        dbc_id=ev.dbc_id,
+        arbitration_id=0x100,
+        signal_values={"GearSelector": 3, "AccelPedalPos": 25.0, "TorqueRequestNm": 100.0},
+    )
+
+    # Explicit empty list (channel with all DBCs unbound) must NOT fall back to all loaded DBCs
+    msg_name, sender, signals = engine.decode_frame([], 0x100, raw, is_extended=False)
+    assert msg_name is None
+    assert sender is None
+    assert signals == {}
+
+    # None searches all loaded databases
+    msg_name_all, sender_all, signals_all = engine.decode_frame(None, 0x100, raw, is_extended=False)
+    assert msg_name_all == "VCU_DriveCommand"
+    assert sender_all == "VCU"
+    assert signals_all["GearSelector"].label == "Drive"
+
+    # Removing an existing database returns True and unloads it; removing non-existent returns False
+    assert engine.remove_database("nonexistent_dbc") is False
+    assert engine.remove_database(ev.dbc_id) is True
+    assert engine.get_loaded(ev.dbc_id) is None
+    assert engine.remove_database(ev.dbc_id) is False
+
+    # After removal, searching all databases no longer matches
+    assert engine.decode_frame(None, 0x100, raw, is_extended=False) == (None, None, {})
+

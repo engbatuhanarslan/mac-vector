@@ -270,6 +270,13 @@ class WorkspaceSessionCoordinator:
             self._counters[cfg.id] = _WindowCounter()
         return cfg
 
+    def remove_dbc(self, dbc_id: str) -> bool:
+        removed = self.dbc_engine.remove_database(dbc_id)
+        if removed:
+            for ch in self.channels.values():
+                ch.dbc_ids = [d for d in ch.dbc_ids if d != dbc_id]
+        return removed
+
     async def start_measurement(self) -> dict[str, Any]:
         if self.running:
             return self.get_status_snapshot()

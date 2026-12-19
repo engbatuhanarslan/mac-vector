@@ -40,6 +40,8 @@ export const App: React.FC = () => {
   const [interfaces, setInterfaces] = useState<HardwareInterfaceInfo[]>([]);
   const [dbcs, setDbcs] = useState<DbcSummary[]>([]);
   const [dbcDetails, setDbcDetails] = useState<Record<string, DbcDetail>>({});
+  const [focusedDbcId, setFocusedDbcId] = useState<string | null>(null);
+  const shortcutDbcInputRef = useRef<HTMLInputElement | null>(null);
 
   const [scrollFrames, setScrollFrames] = useState<CanFrameRecord[]>([]);
   const [overwriteMap, setOverwriteMap] = useState<Map<string, OverwriteEntry>>(new Map());
@@ -310,17 +312,63 @@ export const App: React.FC = () => {
   }, [status.running, handleClearBuffers]);
 
   const handleUploadDbc = useCallback(
-    async (filename: string, content: string) => {
-      const bindCh = filename.toLowerCase().includes('j1939') ? 'CAN2' : 'CAN1';
+    async (filename: string, content: string, targetChannel?: string): Promise<string> => {
+      const channelIds = Object.keys(channels);
+      const fallbackChannel =
+        filename.toLowerCase().includes('j1939') && channels['CAN2']
+          ? 'CAN2'
+          : channels['CAN1']
+          ? 'CAN1'
+          : channelIds[0] || 'CAN1';
+      const bindCh = targetChannel || fallbackChannel;
       const detail = await api.uploadDbcText(filename, content, bindCh);
       setDbcDetails((prev) => ({ ...prev, [detail.dbc_id]: detail }));
+      setFocusedDbcId(detail.dbc_id);
       const [list, chRes] = await Promise.all([api.listDbcs(), api.getChannels()]);
       setDbcs(list);
       setChannels(chRes.configs);
-      setActiveTab('candb');
+      setActiveTab((curr) => (curr === 'bus_config' || curr === 'candb' ? curr : 'candb'));
+      return detail.dbc_id;
     },
-    []
+    [channels]
   );
+
+  const handleDeleteDbc = useCallback(async (dbcId: string) => {
+    const res = await api.deleteDbc(dbcId);
+    setDbcs((prev) => prev.filter((d) => d.dbc_id !== dbcId));
+    setDbcDetails((prev) => {
+      const next = { ...prev };
+      delete next[dbcId];
+      return next;
+    });
+    setFocusedDbcId((prev) => (prev === dbcId ? null : prev));
+    if (res.channels) {
+      const nextChannels: Record<string, ChannelConfig> = {};
+      for (const ch of res.channels) {
+        nextChannels[ch.id] = ch;
+      }
+      setChannels(nextChannels);
+    } else {
+      const chRes = await api.getChannels();
+      setChannels(chRes.configs);
+    }
+  }, []);
+
+  const handleInspectDbc = useCallback((dbcId: string) => {
+    setFocusedDbcId(dbcId);
+    setActiveTab('candb');
+  }, []);
+
+  const handleOpenDbcShortcut = useCallback(async () => {
+    if (window.macvectorDesktop?.openDbcDialog) {
+      const picked = await window.macvectorDesktop.openDbcDialog();
+      if (picked) {
+        await handleUploadDbc(picked.filename, picked.content);
+      }
+      return;
+    }
+    shortcutDbcInputRef.current?.click();
+  }, [handleUploadDbc]);
 
   const handleTogglePlotSignal = useCallback((key: string, unit = '') => {
     setPlottedSignals((prev) => {
@@ -407,6 +455,9 @@ export const App: React.FC = () => {
       } else if (meta && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         handleClearBuffers();
+      } else if (meta && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        void handleOpenDbcShortcut();
       } else if (meta && e.key === '1') {
         e.preventDefault();
         setActiveTab('trace');
@@ -429,6 +480,7 @@ export const App: React.FC = () => {
     const unsubscribeMenu = window.macvectorDesktop?.onMenuCommand?.((cmd) => {
       if (cmd === 'toggle-measurement') handleToggleMeasurement();
       else if (cmd === 'clear-trace') handleClearBuffers();
+      else if (cmd === 'open-dbc') void handleOpenDbcShortcut();
       else if (cmd.startsWith('tab:')) setActiveTab(cmd.slice(4) as WorkspaceTab);
     });
 
@@ -436,10 +488,25 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       unsubscribeMenu?.();
     };
-  }, [handleToggleMeasurement, handleClearBuffers]);
+  }, [handleToggleMeasurement, handleClearBuffers, handleOpenDbcShortcut]);
 
   return (
     <div className="app-shell">
+      <input
+        ref={shortcutDbcInputRef}
+        id="input-shortcut-dbc-file"
+        type="file"
+        accept=".dbc"
+        style={{ display: 'none' }}
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          const text = await file.text();
+          await handleUploadDbc(file.name, text);
+          e.target.value = '';
+        }}
+      />
+
       <TopToolbar
         status={status}
         channels={channels}
@@ -470,6 +537,7 @@ export const App: React.FC = () => {
             signalBuffersRef={signalBuffersRef}
             availableSignals={observedSignals}
             dbcDetails={dbcDetails}
+            channels={channels}
             selectedSignals={plottedSignals}
             onToggleSignal={handleTogglePlotSignal}
             onChangeAxis={handleChangePlotAxis}
@@ -499,6 +567,7 @@ export const App: React.FC = () => {
                 signalBuffersRef={signalBuffersRef}
                 availableSignals={observedSignals}
                 dbcDetails={dbcDetails}
+                channels={channels}
                 selectedSignals={plottedSignals}
                 onToggleSignal={handleTogglePlotSignal}
                 onChangeAxis={handleChangePlotAxis}
@@ -514,7 +583,10 @@ export const App: React.FC = () => {
           <CanDbStudio
             dbcs={dbcs}
             dbcDetails={dbcDetails}
+            channels={channels}
+            focusedDbcId={focusedDbcId}
             onUploadDbc={handleUploadDbc}
+            onDeleteDbc={handleDeleteDbc}
             onDbcUpdated={async (detail) => {
               setDbcDetails((prev) => ({ ...prev, [detail.dbc_id]: detail }));
               setDbcs(await api.listDbcs());
@@ -548,10 +620,14 @@ export const App: React.FC = () => {
             onLoadSampleDbc={async (sample, bindCh) => {
               const detail = await api.loadSampleDbc(sample, bindCh);
               setDbcDetails((prev) => ({ ...prev, [detail.dbc_id]: detail }));
+              setFocusedDbcId(detail.dbc_id);
               const [list, chRes] = await Promise.all([api.listDbcs(), api.getChannels()]);
               setDbcs(list);
               setChannels(chRes.configs);
             }}
+            onUploadDbc={handleUploadDbc}
+            onDeleteDbc={handleDeleteDbc}
+            onInspectDbc={handleInspectDbc}
             onRefreshHardware={async () => {
               setInterfaces(await api.getHardwareInterfaces());
             }}
@@ -566,6 +642,7 @@ export const App: React.FC = () => {
         </div>
         <div>
           Shortcuts: <span className="mono">⌘R / F9</span> Start/Stop ·{' '}
+          <span className="mono">⌘O</span> Load DBC ·{' '}
           <span className="mono">⌘1..⌘5</span> Views · <span className="mono">⌘K</span> Clear
         </div>
       </footer>

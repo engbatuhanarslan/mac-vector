@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type {
   ChannelConfig,
   DbcSummary,
@@ -13,6 +13,9 @@ interface BusConfigPanelProps {
   dbcs: DbcSummary[];
   onSaveChannel: (cfg: ChannelConfig) => Promise<void>;
   onLoadSampleDbc: (sample: 'powertrain_ev' | 'j1939_heavy_duty', bindChannel?: string) => Promise<void>;
+  onUploadDbc: (filename: string, content: string, targetChannel?: string) => Promise<string | void>;
+  onDeleteDbc: (dbcId: string) => Promise<void>;
+  onInspectDbc: (dbcId: string) => void;
   onRefreshHardware: () => Promise<void>;
 }
 
@@ -26,10 +29,18 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
   dbcs,
   onSaveChannel,
   onLoadSampleDbc,
+  onUploadDbc,
+  onDeleteDbc,
+  onInspectDbc,
   onRefreshHardware,
 }) => {
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [deletingDbcId, setDeletingDbcId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string>('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingTargetChannelRef = useRef<string | undefined>(undefined);
+
+  const channelList = Object.values(channels);
 
   const handleFieldChange = async (cfg: ChannelConfig, patch: Partial<ChannelConfig>) => {
     const updated: ChannelConfig = { ...cfg, ...patch };
@@ -45,10 +56,95 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
   };
 
   const handleToggleDbc = async (cfg: ChannelConfig, dbcId: string) => {
-    const nextIds = cfg.dbc_ids.includes(dbcId)
+    const wasBound = cfg.dbc_ids.includes(dbcId);
+    const nextIds = wasBound
       ? cfg.dbc_ids.filter((id) => id !== dbcId)
       : [...cfg.dbc_ids, dbcId];
-    await handleFieldChange(cfg, { dbc_ids: nextIds });
+    const dbcName = dbcs.find((d) => d.dbc_id === dbcId)?.filename || dbcId;
+    setSavingId(cfg.id);
+    try {
+      await onSaveChannel({ ...cfg, dbc_ids: nextIds });
+      setFeedback(
+        wasBound
+          ? `Unbound ${dbcName} from ${cfg.id}`
+          : `Bound ${dbcName} to ${cfg.id}`
+      );
+    } catch (err) {
+      setFeedback(`Error updating ${cfg.id} bindings: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handlePickDbcFile = async (targetChannel?: string) => {
+    if (window.macvectorDesktop?.openDbcDialog) {
+      const picked = await window.macvectorDesktop.openDbcDialog();
+      if (!picked) return;
+      try {
+        await onUploadDbc(picked.filename, picked.content, targetChannel);
+        setFeedback(
+          targetChannel
+            ? `Imported ${picked.filename} and bound to ${targetChannel}`
+            : `Imported ${picked.filename}`
+        );
+      } catch (err) {
+        setFeedback(`Error importing ${picked.filename}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
+    pendingTargetChannelRef.current = targetChannel;
+    fileInputRef.current?.click();
+  };
+
+  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const targetChannel = pendingTargetChannelRef.current;
+    pendingTargetChannelRef.current = undefined;
+    try {
+      const content = await file.text();
+      await onUploadDbc(file.name, content, targetChannel);
+      setFeedback(
+        targetChannel
+          ? `Imported ${file.name} and bound to ${targetChannel}`
+          : `Imported ${file.name}`
+      );
+    } catch (err) {
+      setFeedback(`Error importing ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleReloadSample = async (sample: 'powertrain_ev' | 'j1939_heavy_duty', bindChannel: string) => {
+    const label = sample === 'powertrain_ev' ? 'EV Powertrain DBC' : 'J1939 Fleet DBC';
+    try {
+      await onLoadSampleDbc(sample, bindChannel);
+      setFeedback(`Reloaded ${label} and bound to ${bindChannel}`);
+    } catch (err) {
+      setFeedback(`Error loading ${label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDeleteDbcClick = async (dbc: DbcSummary) => {
+    setDeletingDbcId(dbc.dbc_id);
+    try {
+      await onDeleteDbc(dbc.dbc_id);
+      setFeedback(`Removed ${dbc.filename} from workspace and unbound it from all channels`);
+    } catch (err) {
+      setFeedback(`Error removing ${dbc.filename}: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDeletingDbcId(null);
+    }
+  };
+
+  const handleRescanHardware = async () => {
+    try {
+      await onRefreshHardware();
+      setFeedback('Rescanned USB / Serial CAN hardware interfaces');
+    } catch (err) {
+      setFeedback(`Error scanning hardware: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleAddChannel = async () => {
@@ -78,10 +174,26 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
         </div>
         <div className="panel-toolbar">
           <button
+            id="btn-bus-import-dbc"
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => handlePickDbcFile()}
+          >
+            Import .dbc
+          </button>
+          <input
+            ref={fileInputRef}
+            id="inp-bus-dbc-file"
+            type="file"
+            accept=".dbc"
+            style={{ display: 'none' }}
+            onChange={handleFileInputChange}
+          />
+          <button
             id="btn-refresh-hardware"
             type="button"
             className="btn btn-xs"
-            onClick={onRefreshHardware}
+            onClick={handleRescanHardware}
           >
             Rescan USB / Serial Hardware
           </button>
@@ -89,7 +201,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
             id="btn-load-sample-ev"
             type="button"
             className="btn btn-xs"
-            onClick={() => onLoadSampleDbc('powertrain_ev', 'CAN1')}
+            onClick={() => handleReloadSample('powertrain_ev', 'CAN1')}
           >
             Reload EV Powertrain DBC
           </button>
@@ -97,14 +209,14 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
             id="btn-load-sample-j1939"
             type="button"
             className="btn btn-xs"
-            onClick={() => onLoadSampleDbc('j1939_heavy_duty', 'CAN2')}
+            onClick={() => handleReloadSample('j1939_heavy_duty', 'CAN2')}
           >
             Reload J1939 Fleet DBC
           </button>
           <button
             id="btn-add-can-channel"
             type="button"
-            className="btn btn-primary btn-xs"
+            className="btn btn-xs"
             onClick={handleAddChannel}
           >
             + Add CAN Channel
@@ -114,25 +226,130 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
 
       <div className="panel-body" style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {feedback && (
-          <div
-            role="status"
-            style={{
-              padding: '8px 12px',
-              background: 'var(--accent-sky-dim)',
-              border: '1px solid hsla(199, 88%, 54%, 0.35)',
-              borderRadius: 'var(--radius-sm)',
-              color: 'var(--accent-sky)',
-              fontSize: '12px',
-            }}
-          >
+          <div role="status" className="notice-banner">
             {feedback}
           </div>
         )}
 
+        {/* Dedicated Loaded DBC Databases Inventory */}
+        <div className="dbc-inventory-card" aria-label="Loaded DBC Databases">
+          <div className="dbc-inventory-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <h3 className="section-heading">Loaded DBC Databases</h3>
+              <span className="badge badge-sky mono">{dbcs.length} loaded</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span className="text-muted-xs">
+                Click channel chips to attach or detach a DBC across buses
+              </span>
+              <button
+                id="btn-inventory-import-dbc"
+                type="button"
+                className="btn btn-xs"
+                onClick={() => handlePickDbcFile()}
+              >
+                + Import .dbc
+              </button>
+            </div>
+          </div>
+
+          {dbcs.length === 0 ? (
+            <div className="empty-state-box">
+              <div style={{ marginBottom: '10px' }}>
+                No DBC databases are currently loaded. Import a <code>.dbc</code> file or load a built-in sample database to decode CAN signals.
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  onClick={() => handlePickDbcFile()}
+                >
+                  Import .dbc File
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => handleReloadSample('powertrain_ev', 'CAN1')}
+                >
+                  Load EV Powertrain DBC
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => handleReloadSample('j1939_heavy_duty', 'CAN2')}
+                >
+                  Load J1939 Fleet DBC
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="dbc-inventory-list">
+              {dbcs.map((dbc) => (
+                <div key={dbc.dbc_id} className="dbc-inventory-row" id={`dbc-row-${dbc.dbc_id}`}>
+                  <div className="dbc-inventory-meta">
+                    <strong className="mono">{dbc.filename}</strong>
+                    <span className="text-muted-xs mono">
+                      {dbc.message_count} messages · {dbc.signal_count} signals · {dbc.node_count} ECUs
+                    </span>
+                  </div>
+
+                  <div className="dbc-binding-group" aria-label={`Channel bindings for ${dbc.filename}`}>
+                    {channelList.map((ch) => {
+                      const bound = ch.dbc_ids.includes(dbc.dbc_id);
+                      return (
+                        <button
+                          key={ch.id}
+                          id={`btn-inv-bind-${dbc.dbc_id}-${ch.id}`}
+                          type="button"
+                          className={`dbc-chip ${bound ? 'dbc-chip-active' : 'dbc-chip-inactive'}`}
+                          onClick={() => handleToggleDbc(ch, dbc.dbc_id)}
+                          title={
+                            bound
+                              ? `Unbind ${dbc.filename} from ${ch.id}`
+                              : `Bind ${dbc.filename} to ${ch.id}`
+                          }
+                        >
+                          {bound ? '✓' : '+'} {ch.id}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <button
+                      id={`btn-inspect-dbc-${dbc.dbc_id}`}
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => onInspectDbc(dbc.dbc_id)}
+                      title={`Inspect ${dbc.filename} in CANdb++ Studio`}
+                    >
+                      Inspect
+                    </button>
+                    <button
+                      id={`btn-remove-dbc-${dbc.dbc_id}`}
+                      type="button"
+                      className="btn btn-xs btn-danger-ghost"
+                      disabled={deletingDbcId === dbc.dbc_id}
+                      onClick={() => handleDeleteDbcClick(dbc)}
+                      title={`Remove ${dbc.filename} from workspace`}
+                    >
+                      {deletingDbcId === dbc.dbc_id ? 'Removing...' : 'Remove'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Per-Channel Hardware & DBC Configuration Cards */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: '14px' }}>
-          {Object.values(channels).map((cfg) => {
+          {channelList.map((cfg) => {
             const st = status.channels[cfg.id];
             const selectedHw = interfaces.find((i) => i.interface === cfg.interface);
+            const boundDbcs = dbcs.filter((d) => cfg.dbc_ids.includes(d.dbc_id));
+            const unboundDbcs = dbcs.filter((d) => !cfg.dbc_ids.includes(d.dbc_id));
+
             return (
               <div
                 key={cfg.id}
@@ -148,9 +365,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <strong className="mono" style={{ fontSize: '15px' }}>
-                      {cfg.id}
-                    </strong>
+                    <strong className="card-title mono">{cfg.id}</strong>
                     <span
                       className={`badge ${
                         st?.status === 'connected' ? 'badge-emerald' : st?.status === 'error' ? 'badge-coral' : ''
@@ -160,7 +375,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                     </span>
                     {savingId === cfg.id && <span className="badge badge-amber">Applying...</span>}
                   </div>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                  <label className="text-sm" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <input
                       id={`chk-enable-${cfg.id}`}
                       type="checkbox"
@@ -296,36 +511,77 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                   )}
                 </div>
 
-                <div>
-                  <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '6px', fontWeight: 600 }}>
-                    Channel-to-DBC Database Bindings
+                {/* Per-Channel DBC Bindings */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                    <span className="text-xs" style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
+                      Channel-to-DBC Database Bindings
+                    </span>
+                    <button
+                      id={`btn-import-dbc-${cfg.id}`}
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => handlePickDbcFile(cfg.id)}
+                    >
+                      + Import .dbc for {cfg.id}
+                    </button>
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                    {dbcs.map((dbc) => {
-                      const bound = cfg.dbc_ids.includes(dbc.dbc_id);
-                      return (
+
+                  {/* Bound DBCs */}
+                  <div className="dbc-binding-group">
+                    {boundDbcs.length === 0 ? (
+                      <span className="text-muted-xs">No DBC bound — raw hex frames only</span>
+                    ) : (
+                      boundDbcs.map((dbc) => (
+                        <span
+                          key={dbc.dbc_id}
+                          id={`chip-bound-${cfg.id}-${dbc.dbc_id}`}
+                          className="dbc-chip dbc-chip-active"
+                          title={`${dbc.filename} (${dbc.message_count} messages, ${dbc.signal_count} signals)`}
+                        >
+                          <span>
+                            {dbc.filename} ({dbc.message_count})
+                          </span>
+                          <button
+                            id={`btn-unbind-${cfg.id}-${dbc.dbc_id}`}
+                            type="button"
+                            className="dbc-chip-remove"
+                            aria-label={`Unbind ${dbc.filename} from ${cfg.id}`}
+                            title={`Unbind ${dbc.filename} from ${cfg.id}`}
+                            onClick={() => handleToggleDbc(cfg, dbc.dbc_id)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+
+                  {/* Available Unbound DBCs */}
+                  {unboundDbcs.length > 0 && (
+                    <div className="dbc-binding-group">
+                      <span className="text-muted-xs">Available:</span>
+                      {unboundDbcs.map((dbc) => (
                         <button
                           key={dbc.dbc_id}
                           id={`btn-bind-${cfg.id}-${dbc.dbc_id}`}
                           type="button"
-                          className={`btn btn-xs ${bound ? 'btn-active' : ''}`}
+                          className="dbc-chip dbc-chip-inactive"
                           onClick={() => handleToggleDbc(cfg, dbc.dbc_id)}
+                          title={`Attach ${dbc.filename} (${dbc.message_count} msgs) to ${cfg.id}`}
                         >
-                          {bound ? '✓ ' : '+ '}
-                          {dbc.filename} ({dbc.message_count} msgs)
+                          + {dbc.filename}
                         </button>
-                      );
-                    })}
-                  </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div
-                  className="mono"
+                  className="mono text-muted-xs"
                   style={{
                     display: 'flex',
                     justifyContent: 'space-between',
-                    fontSize: '11px',
-                    color: 'var(--text-muted)',
                     paddingTop: '8px',
                     borderTop: '1px solid var(--border-subtle)',
                   }}
@@ -342,7 +598,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
 
         {/* Detected macOS Hardware Matrix */}
         <div>
-          <h3 style={{ fontSize: '12.5px', margin: '4px 0 8px 0', color: 'var(--text-secondary)' }}>
+          <h3 className="section-heading" style={{ margin: '4px 0 8px 0', color: 'var(--text-secondary)' }}>
             macOS Hardware & Driver Readiness Matrix (Apple Silicon & Intel — Zero Vector XL DLL Dependency)
           </h3>
           <table className="data-table">

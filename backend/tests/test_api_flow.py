@@ -81,3 +81,52 @@ def test_full_api_and_websocket_virtual_bus_flow(tmp_path: Path) -> None:
         client.delete(f"/api/transmit/jobs/{job_id}")
         stop_res = client.post("/api/measurement/stop").json()
         assert stop_res["running"] is False
+
+
+def test_dbc_upload_bind_and_delete_flow(tmp_path: Path) -> None:
+    app = create_app(sample_dbc_dir=SAMPLE_DIR, recordings_dir=tmp_path)
+    custom_dbc = """VERSION ""
+NS_ :
+BS_:
+BU_: ECU_TEST
+BO_ 512 Test_Frame: 8 ECU_TEST
+ SG_ TestSignal : 0|16@1+ (1,0) [0|65535] "rpm" Vector__XXX
+"""
+    with TestClient(app) as client:
+        # Upload DBC via text and bind to CAN1
+        upload_res = client.post(
+            "/api/dbc/upload-text",
+            json={
+                "filename": "custom_test.dbc",
+                "content": custom_dbc,
+                "bind_channel": "CAN1",
+            },
+        )
+        assert upload_res.status_code == 200
+        uploaded_id = upload_res.json()["dbc_id"]
+
+        # Verify present in GET /api/dbc and bound to CAN1
+        dbc_ids = [d["dbc_id"] for d in client.get("/api/dbc").json()]
+        assert uploaded_id in dbc_ids
+        channels_before = client.get("/api/channels").json()["configs"]
+        assert uploaded_id in channels_before["CAN1"]["dbc_ids"]
+
+        # Delete via DELETE /api/dbc/{dbc_id}
+        del_res = client.delete(f"/api/dbc/{uploaded_id}")
+        assert del_res.status_code == 200
+        del_body = del_res.json()
+        assert del_body["status"] == "deleted"
+        assert del_body["dbc_id"] == uploaded_id
+        can1_in_resp = next(c for c in del_body["channels"] if c["id"] == "CAN1")
+        assert uploaded_id not in can1_in_resp["dbc_ids"]
+
+        # Verify removed from GET /api/dbc and from CAN1's dbc_ids
+        dbc_ids_after = [d["dbc_id"] for d in client.get("/api/dbc").json()]
+        assert uploaded_id not in dbc_ids_after
+        channels_after = client.get("/api/channels").json()["configs"]
+        assert uploaded_id not in channels_after["CAN1"]["dbc_ids"]
+
+        # Deleting a non-existent DBC returns 404
+        not_found_res = client.delete("/api/dbc/dbc_does_not_exist")
+        assert not_found_res.status_code == 404
+

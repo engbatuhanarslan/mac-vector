@@ -151,7 +151,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={() => onSelectTab('trace')}
             title="Trace Monitor (Cmd+1)"
           >
-            Trace Monitor <span className="mono" style={{ opacity: 0.65, fontSize: '11px' }}>⌘1</span>
+            Trace Monitor <span className="kbd-hint">⌘1</span>
           </button>
           <button
             id="tab-graphics"
@@ -160,7 +160,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={() => onSelectTab('graphics')}
             title="Graphics Plotter (Cmd+2)"
           >
-            Graphics Plotter <span className="mono" style={{ opacity: 0.65, fontSize: '11px' }}>⌘2</span>
+            Graphics Plotter <span className="kbd-hint">⌘2</span>
           </button>
           <button
             id="tab-split-trace-graphics"
@@ -169,7 +169,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={() => onSelectTab('split_trace_graphics')}
             title="Split Trace and Graphics View (Cmd+3)"
           >
-            Split: Trace + Graphics <span className="mono" style={{ opacity: 0.65, fontSize: '11px' }}>⌘3</span>
+            Split: Trace + Graphics <span className="kbd-hint">⌘3</span>
           </button>
           <button
             id="tab-candb"
@@ -178,7 +178,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={() => onSelectTab('candb')}
             title="CANdb++ Studio (Cmd+4)"
           >
-            CANdb++ Studio <span className="mono" style={{ opacity: 0.65, fontSize: '11px' }}>⌘4</span>
+            CANdb++ Studio <span className="kbd-hint">⌘4</span>
           </button>
           <button
             id="tab-transmit"
@@ -187,7 +187,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={() => onSelectTab('transmit')}
             title="Transmit and Logging (Cmd+5)"
           >
-            Transmit & Logging <span className="mono" style={{ opacity: 0.65, fontSize: '11px' }}>⌘5</span>
+            Transmit & Logging <span className="kbd-hint">⌘5</span>
           </button>
           <button
             id="tab-bus-config"

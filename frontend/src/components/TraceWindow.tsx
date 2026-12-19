@@ -313,6 +313,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
 
       {/* UXAgent Polish: One-Click J1939 PGN & Protocol Quick-Filter Presets */}
       <div
+        className="text-xs"
         style={{
           display: 'flex',
           alignItems: 'center',
@@ -321,7 +322,6 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
           background: 'var(--bg-canvas)',
           borderBottom: '1px solid var(--border-subtle)',
           flexWrap: 'wrap',
-          fontSize: '11px',
         }}
       >
         <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>Quick Filter Presets:</span>
@@ -496,7 +496,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
                       <span className="badge badge-teal" title={frame.j1939.pgn_label}>
                         PGN {frame.j1939.pgn} ({frame.j1939.pgn_hex})
                       </span>
-                      <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
+                      <span className="text-muted-xs">
                         P{frame.j1939.priority} {frame.j1939.sa_hex}→{frame.j1939.da_hex}
                       </span>
                       {frame.j1939.is_tp_reassembled && (
@@ -525,7 +525,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
                           </span>
                         ))}
                         {signalEntries.length > 3 && (
-                          <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
+                          <span className="text-muted-xs">
                             +{signalEntries.length - 3} more
                           </span>
                         )}
@@ -631,7 +631,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
                                   border: '1px solid var(--border-subtle)',
                                 }}
                               >
-                                <span style={{ fontSize: '11.5px' }}>
+                                <span className="text-sm">
                                   <span style={{ color: 'var(--text-secondary)' }}>{sName}: </span>
                                   <strong style={{ color: 'var(--accent-sky)' }}>{sVal.value}</strong>
                                   {sVal.unit ? ` ${sVal.unit}` : ''}

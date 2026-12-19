@@ -187,6 +187,17 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.delete("/api/dbc/{dbc_id}")
+    async def delete_dbc(dbc_id: str) -> dict[str, Any]:
+        removed = coordinator.remove_dbc(dbc_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"DBC '{dbc_id}' not found")
+        return {
+            "status": "deleted",
+            "dbc_id": dbc_id,
+            "channels": [c.model_dump() for c in coordinator.channels.values()],
+        }
+
     @app.put("/api/dbc/{dbc_id}/messages/{frame_id}/signals/{signal_name}")
     async def update_dbc_signal(
         dbc_id: str,

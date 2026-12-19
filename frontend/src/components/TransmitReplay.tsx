@@ -180,17 +180,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
         <div className="panel-body" style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
           {txNotice && (
-            <div
-              role="status"
-              style={{
-                padding: '7px 10px',
-                background: 'var(--accent-sky-dim)',
-                color: 'var(--accent-sky)',
-                border: '1px solid hsla(199, 88%, 54%, 0.35)',
-                borderRadius: 'var(--radius-sm)',
-                fontSize: '12px',
-              }}
-            >
+            <div role="status" className="notice-banner">
               {txNotice}
             </div>
           )}
@@ -216,7 +206,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             <div className="form-field">
               <label htmlFor="inp-tx-period-ms">Cycle Period (ms)</label>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}>
+                <label className="text-sm" style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                   <input
                     id="chk-tx-periodic"
                     type="checkbox"
@@ -409,9 +399,9 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
           {/* Active Cyclic Jobs Table */}
           <div>
-            <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+            <h3 className="section-heading" style={{ marginBottom: '6px' }}>
               Active Periodic Transmit Jobs
-            </div>
+            </h3>
             <table className="data-table">
               <thead>
                 <tr>
@@ -479,7 +469,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               gap: '10px',
             }}
           >
-            <strong style={{ fontSize: '12.5px' }}>Record Live Bus Traffic</strong>
+            <h3 className="section-heading">Record Live Bus Traffic</h3>
             <div className="form-grid">
               <div className="form-field">
                 <label htmlFor="sel-log-format">Automotive Log Format</label>
@@ -532,9 +522,9 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <strong style={{ fontSize: '12.5px' }}>Recorded Log Files & Offline Replay</strong>
+            <h3 className="section-heading">Recorded Log Files & Offline Replay</h3>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <label htmlFor="sel-replay-speed" style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
+              <label htmlFor="sel-replay-speed" className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                 Replay Speed:
               </label>
               <select

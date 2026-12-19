@@ -77,6 +77,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ filename, content, bind_channel: bindChannel || null }),
     }),
+  deleteDbc: (dbcId: string) =>
+    apiJson<{ status: string; dbc_id: string; channels: ChannelConfig[] }>(
+      `/api/dbc/${encodeURIComponent(dbcId)}`,
+      { method: 'DELETE' }
+    ),
   updateSignal: (dbcId: string, frameId: number, existingName: string, payload: DbcSignalSchema) =>
     apiJson<DbcDetail>(
       `/api/dbc/${dbcId}/messages/${frameId}/signals/${encodeURIComponent(existingName)}`,

@@ -1,11 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { DbcDetail, DbcMessageSchema, DbcSignalSchema, DbcSummary } from '../types';
+import type {
+  ChannelConfig,
+  DbcDetail,
+  DbcMessageSchema,
+  DbcSignalSchema,
+  DbcSummary,
+} from '../types';
 
 interface CanDbStudioProps {
   dbcs: DbcSummary[];
   dbcDetails: Record<string, DbcDetail>;
-  onUploadDbc: (filename: string, content: string) => Promise<void>;
+  channels?: Record<string, ChannelConfig>;
+  focusedDbcId?: string | null;
+  onUploadDbc: (filename: string, content: string, targetChannel?: string) => Promise<string | void>;
+  onDeleteDbc?: (dbcId: string) => Promise<void>;
   onDbcUpdated: (detail: DbcDetail) => void;
 }
 
@@ -32,26 +41,55 @@ const EMPTY_SIGNAL: DbcSignalSchema = {
 export const CanDbStudio: React.FC<CanDbStudioProps> = ({
   dbcs,
   dbcDetails,
+  channels,
+  focusedDbcId,
   onUploadDbc,
+  onDeleteDbc,
   onDbcUpdated,
 }) => {
-  const [selectedDbcId, setSelectedDbcId] = useState<string>(dbcs[0]?.dbc_id || 'dbc_powertrain_ev');
+  const [selectedDbcId, setSelectedDbcId] = useState<string>(
+    focusedDbcId || dbcs[0]?.dbc_id || ''
+  );
   const [sectionTab, setSectionTab] = useState<'messages' | 'nodes' | 'valuetables' | 'attributes'>('messages');
   const [selectedFrameId, setSelectedFrameId] = useState<number | null>(null);
   const [selectedSignalName, setSelectedSignalName] = useState<string | null>(null);
   const [isCreatingNew, setIsCreatingNew] = useState<boolean>(false);
+  const [deleting, setDeleting] = useState<boolean>(false);
   const [draft, setDraft] = useState<DbcSignalSchema>(EMPTY_SIGNAL);
   const [muxInput, setMuxInput] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    if (focusedDbcId && dbcs.some((d) => d.dbc_id === focusedDbcId)) {
+      setSelectedDbcId(focusedDbcId);
+      setSelectedFrameId(null);
+      setIsCreatingNew(false);
+      setStatusMsg(null);
+    }
+  }, [focusedDbcId, dbcs]);
+
+  useEffect(() => {
+    if (dbcs.length === 0) {
+      if (selectedDbcId !== '') {
+        setSelectedDbcId('');
+        setSelectedFrameId(null);
+      }
+      return;
+    }
     if (!dbcDetails[selectedDbcId] && dbcs.length > 0) {
       setSelectedDbcId(dbcs[0].dbc_id);
     }
   }, [dbcs, dbcDetails, selectedDbcId]);
 
   const currentDbc = dbcDetails[selectedDbcId];
+
+  const boundChannels = useMemo(() => {
+    if (!currentDbc || !channels) return [];
+    return Object.values(channels)
+      .filter((ch) => ch.dbc_ids.includes(currentDbc.dbc_id))
+      .map((ch) => ch.id);
+  }, [currentDbc, channels]);
 
   const activeMessage: DbcMessageSchema | null = useMemo(() => {
     if (!currentDbc || currentDbc.messages.length === 0) return null;
@@ -180,12 +218,56 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
     }
   };
 
+  const handleImportClick = async () => {
+    if (window.macvectorDesktop?.openDbcDialog) {
+      const picked = await window.macvectorDesktop.openDbcDialog();
+      if (!picked) return;
+      try {
+        await onUploadDbc(picked.filename, picked.content);
+        setStatusMsg({ kind: 'ok', text: `Imported ${picked.filename}` });
+      } catch (err) {
+        setStatusMsg({
+          kind: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+    fileRef.current?.click();
+  };
+
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const content = await file.text();
-    await onUploadDbc(file.name, content);
-    e.target.value = '';
+    try {
+      const content = await file.text();
+      await onUploadDbc(file.name, content);
+      setStatusMsg({ kind: 'ok', text: `Imported ${file.name}` });
+    } catch (err) {
+      setStatusMsg({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleRemoveDbc = async () => {
+    if (!currentDbc || !onDeleteDbc) return;
+    const filename = currentDbc.filename;
+    setDeleting(true);
+    try {
+      await onDeleteDbc(currentDbc.dbc_id);
+      setStatusMsg({ kind: 'ok', text: `Removed ${filename} from workspace` });
+    } catch (err) {
+      setStatusMsg({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -198,6 +280,11 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
               {currentDbc.messages.length} Messages · {currentDbc.nodes.length} ECUs
             </span>
           )}
+          {currentDbc && (
+            <span className={`badge mono ${boundChannels.length > 0 ? 'badge-sky' : ''}`}>
+              {boundChannels.length > 0 ? `Bound: ${boundChannels.join(', ')}` : 'Unbound'}
+            </span>
+          )}
         </div>
 
         <div className="panel-toolbar">
@@ -206,24 +293,29 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
             name="candb_database"
             className="select"
             value={selectedDbcId}
+            disabled={dbcs.length === 0}
             onChange={(e) => {
               setSelectedDbcId(e.target.value);
               setSelectedFrameId(null);
               setStatusMsg(null);
             }}
           >
-            {dbcs.map((d) => (
-              <option key={d.dbc_id} value={d.dbc_id}>
-                {d.filename} ({d.message_count} msgs, {d.signal_count} sigs)
-              </option>
-            ))}
+            {dbcs.length === 0 ? (
+              <option value="">No DBC loaded</option>
+            ) : (
+              dbcs.map((d) => (
+                <option key={d.dbc_id} value={d.dbc_id}>
+                  {d.filename} ({d.message_count} msgs, {d.signal_count} sigs)
+                </option>
+              ))
+            )}
           </select>
 
           <button
             id="btn-candb-import"
             type="button"
             className="btn btn-xs"
-            onClick={() => fileRef.current?.click()}
+            onClick={handleImportClick}
           >
             Import .dbc
           </button>
@@ -240,13 +332,44 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
             id="btn-candb-export"
             type="button"
             className="btn btn-primary btn-xs"
+            disabled={!currentDbc}
             onClick={handleExportDbc}
           >
             Export / Save .dbc
           </button>
+
+          {onDeleteDbc && (
+            <button
+              id="btn-candb-remove"
+              type="button"
+              className="btn btn-xs btn-danger-ghost"
+              disabled={!currentDbc || deleting}
+              onClick={handleRemoveDbc}
+              title="Remove currently selected DBC from workspace"
+            >
+              {deleting ? 'Removing...' : 'Remove DBC'}
+            </button>
+          )}
         </div>
       </div>
 
+      {dbcs.length === 0 ? (
+        <div className="panel-body" style={{ padding: '24px' }}>
+          <div className="empty-state-box">
+            <div style={{ marginBottom: '12px' }}>
+              No DBC database is loaded. Import a <code>.dbc</code> file to inspect messages, edit signal definitions, and view the 8×8 bit-layout matrix.
+            </div>
+            <button
+              id="btn-candb-empty-import"
+              type="button"
+              className="btn btn-primary btn-xs"
+              onClick={handleImportClick}
+            >
+              Import .dbc File
+            </button>
+          </div>
+        </div>
+      ) : (
       <div className="candb-layout">
         {/* Left Tree: ECUs / Messages / Value Tables / Attributes */}
         <aside className="candb-tree" aria-label="DBC Object Tree">
@@ -310,8 +433,8 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       <strong>{msg.name}</strong>
                       <span
-                        className="mono"
-                        style={{ display: 'block', fontSize: '10.5px', opacity: 0.85 }}
+                        className="mono text-xs"
+                        style={{ display: 'block', opacity: 0.85 }}
                       >
                         {msg.id_hex} {msg.pgn ? `· PGN ${msg.pgn}` : ''} · {msg.dlc}B
                       </span>
@@ -338,7 +461,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                   <strong className="mono" style={{ color: 'var(--accent-sky)' }}>
                     ECU: {node.name}
                   </strong>
-                  <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginTop: '3px' }}>
+                  <div className="text-xs" style={{ color: 'var(--text-secondary)', marginTop: '3px' }}>
                     {node.comment || 'Network ECU Node'}
                   </div>
                 </div>
@@ -358,10 +481,10 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                     borderRadius: 'var(--radius-sm)',
                   }}
                 >
-                  <strong className="mono" style={{ color: 'var(--accent-amber)', fontSize: '11.5px' }}>
+                  <strong className="mono text-xs" style={{ color: 'var(--accent-amber)' }}>
                     {vt.name}
                   </strong>
-                  <div className="mono" style={{ fontSize: '10.5px', marginTop: '4px', color: 'var(--text-secondary)' }}>
+                  <div className="mono text-xs" style={{ marginTop: '4px', color: 'var(--text-secondary)' }}>
                     {Object.entries(vt.choices).map(([val, label]) => (
                       <div key={val}>
                         {val} → "{label}"
@@ -374,7 +497,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
           )}
 
           {currentDbc && sectionTab === 'attributes' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '11.5px' }}>
+            <div className="text-xs" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               <div
                 style={{
                   padding: '8px',
@@ -411,10 +534,10 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
           {statusMsg && (
             <div
               role="status"
+              className="text-sm"
               style={{
                 padding: '8px 12px',
                 borderRadius: 'var(--radius-sm)',
-                fontSize: '12px',
                 background:
                   statusMsg.kind === 'ok' ? 'var(--accent-emerald-dim)' : 'var(--accent-coral-dim)',
                 color: statusMsg.kind === 'ok' ? 'var(--accent-emerald)' : 'var(--accent-coral)',
@@ -433,13 +556,13 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                 <div>
-                  <h3 style={{ margin: 0, fontSize: '14px' }}>
+                  <h3 className="card-title">
                     {activeMessage.name}{' '}
                     <span className="mono" style={{ color: 'var(--accent-sky)' }}>
                       ({activeMessage.id_hex})
                     </span>
                   </h3>
-                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                  <div className="text-xs" style={{ color: 'var(--text-secondary)', marginTop: '2px' }}>
                     DLC: {activeMessage.dlc} Bytes · Sender:{' '}
                     {activeMessage.senders.join(', ') || 'Vector__XXX'}
                     {activeMessage.cycle_time ? ` · Cycle: ${activeMessage.cycle_time} ms` : ''}
@@ -460,7 +583,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
 
               {/* 8x8 Byte/Bit Layout Matrix */}
               <div>
-                <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                <div className="text-xs" style={{ fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
                   Bit-Layout Matrix ({activeMessage.bit_matrix.num_bytes} × 8 Byte/Bit Grid — Click any signal cell to inspect/edit)
                 </div>
                 <table className="bit-matrix-table" aria-label="CANdb++ 8x8 Bit Layout Matrix">
@@ -497,7 +620,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                                   <span className="bit-num">{bitNum}</span>
                                   {primary && (primary.is_msb || primary.is_lsb) && (
-                                    <span style={{ fontSize: '9px', color: primary.color, fontWeight: 700 }}>
+                                    <span className="bit-cell-edge" style={{ color: primary.color }}>
                                       {primary.is_msb ? 'MSB' : 'LSB'}
                                     </span>
                                   )}
@@ -506,22 +629,14 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                                   <button
                                     id={`btn-bitcell-${byteIdx}-${bitInByte}`}
                                     type="button"
+                                    className="bit-cell-btn"
                                     onClick={() => {
                                       const target = activeMessage.signals.find(
                                         (s) => s.name === primary.signal
                                       );
                                       if (target) handleSelectSignal(target);
                                     }}
-                                    style={{
-                                      all: 'unset',
-                                      cursor: 'pointer',
-                                      color: primary.color,
-                                      fontWeight: 600,
-                                      fontSize: '9.5px',
-                                      whiteSpace: 'nowrap',
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                    }}
+                                    style={{ color: primary.color }}
                                     title={`${primary.signal} ${
                                       occupants.length > 1
                                         ? `(Mux shared with ${occupants.map((o) => o.signal).join(', ')})`
@@ -544,7 +659,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
 
               {/* Signals Table */}
               <div>
-                <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                <div className="text-xs" style={{ fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
                   Signal Definitions ({activeMessage.signals.length})
                 </div>
                 <table className="data-table">
@@ -618,7 +733,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
 
         {/* Right Inspector: Signal Editor Form */}
         <aside className="candb-inspector" aria-label="Signal Definition Editor">
-          <h3 style={{ margin: '0 0 10px 0', fontSize: '13px' }}>
+          <h3 className="section-heading" style={{ marginBottom: '10px' }}>
             {isCreatingNew ? 'Create New Signal' : `Edit Signal: ${selectedSignalName || ''}`}
           </h3>
 
@@ -790,9 +905,8 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
 
             {draft.choices && (
               <div
-                className="mono"
+                className="mono text-xs"
                 style={{
-                  fontSize: '11px',
                   padding: '7px',
                   background: 'var(--bg-panel)',
                   border: '1px solid var(--border-subtle)',
@@ -816,6 +930,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
           </form>
         </aside>
       </div>
+      )}
     </section>
   );
 };
