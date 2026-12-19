@@ -8,6 +8,7 @@ import {
   pickSignalColor,
 } from './components/GraphicsWindow';
 import { TopToolbar, type WorkspaceTab } from './components/TopToolbar';
+import { ResizableSplitPane } from './components/ResizableSplitPane';
 import { TraceWindow, type OverwriteEntry } from './components/TraceWindow';
 import { TransmitReplay } from './components/TransmitReplay';
 import type {
@@ -362,21 +363,25 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === 'split_trace_graphics' && (
-          <div className="split-grid">
-            <TraceWindow
-              scrollFrames={scrollFrames}
-              overwriteMap={overwriteMap}
-              onPlotSignal={handlePlotFromTrace}
-            />
-            <GraphicsWindow
-              signalBuffersRef={signalBuffersRef}
-              availableSignals={observedSignals}
-              dbcDetails={dbcDetails}
-              selectedSignals={plottedSignals}
-              onToggleSignal={handleTogglePlotSignal}
-              onChangeAxis={handleChangePlotAxis}
-            />
-          </div>
+          <ResizableSplitPane
+            left={
+              <TraceWindow
+                scrollFrames={scrollFrames}
+                overwriteMap={overwriteMap}
+                onPlotSignal={handlePlotFromTrace}
+              />
+            }
+            right={
+              <GraphicsWindow
+                signalBuffersRef={signalBuffersRef}
+                availableSignals={observedSignals}
+                dbcDetails={dbcDetails}
+                selectedSignals={plottedSignals}
+                onToggleSignal={handleTogglePlotSignal}
+                onChangeAxis={handleChangePlotAxis}
+              />
+            }
+          />
         )}
 
         {activeTab === 'candb' && (

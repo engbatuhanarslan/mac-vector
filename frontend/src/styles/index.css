@@ -356,17 +356,135 @@ body,
   overflow: hidden;
 }
 
-.split-grid {
+/* Resizable Split Trace + Graphics Workspace */
+.split-pane-container {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 1.2fr 1fr;
-  gap: 10px;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
-@media (max-width: 1100px) {
-  .split-grid {
-    grid-template-columns: 1fr;
-    grid-template-rows: 1fr 1fr;
+
+.split-pane-left {
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.split-pane-right {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.split-resizer {
+  position: relative;
+  flex: 0 0 12px;
+  width: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+  z-index: 4;
+}
+
+.split-resizer-rail {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 2px;
+  background: var(--border-default);
+  transition: background-color 140ms ease, width 140ms ease, box-shadow 140ms ease;
+}
+
+.split-resizer-grip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 8px;
+  height: 36px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.split-resizer-grip span {
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  transition: background-color 140ms ease;
+}
+
+.split-resizer:hover .split-resizer-rail,
+.split-resizer:focus-visible .split-resizer-rail {
+  background: var(--accent-sky);
+  width: 2px;
+}
+
+.split-resizer:hover .split-resizer-grip,
+.split-resizer:focus-visible .split-resizer-grip {
+  background: hsl(214, 18%, 19%);
+  border-color: var(--accent-sky);
+  box-shadow: 0 0 0 2px var(--accent-sky-dim);
+}
+
+.split-resizer:hover .split-resizer-grip span,
+.split-resizer:focus-visible .split-resizer-grip span {
+  background: var(--accent-sky);
+}
+
+.split-resizer.active .split-resizer-rail {
+  width: 3px;
+  background: var(--accent-sky);
+  box-shadow: 0 0 10px hsla(199, 88%, 54%, 0.55);
+}
+
+.split-resizer.active .split-resizer-grip {
+  background: var(--accent-sky-dim);
+  border-color: var(--accent-sky);
+  box-shadow: 0 0 12px hsla(199, 88%, 54%, 0.45);
+}
+
+.split-resizer.active .split-resizer-grip span {
+  background: var(--accent-sky);
+}
+
+.split-pane-container.is-dragging .split-pane-left,
+.split-pane-container.is-dragging .split-pane-right {
+  pointer-events: none;
+}
+
+@media (max-width: 780px) {
+  .split-pane-container {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .split-pane-left {
+    flex: 1 1 50% !important;
+  }
+  .split-resizer {
+    display: none;
   }
 }
 
@@ -375,6 +493,7 @@ body,
   display: flex;
   flex-direction: column;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
@@ -530,8 +649,9 @@ body,
 /* Graphics Oscilloscope Layout */
 .graphics-layout {
   display: grid;
-  grid-template-columns: 270px 1fr;
+  grid-template-columns: minmax(175px, 240px) minmax(0, 1fr);
   flex: 1;
+  min-width: 0;
   min-height: 0;
 }
 @media (max-width: 960px) {
@@ -544,6 +664,7 @@ body,
   border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   padding: 10px;
@@ -554,6 +675,7 @@ body,
 .canvas-stage {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   padding: 10px;
   gap: 8px;
