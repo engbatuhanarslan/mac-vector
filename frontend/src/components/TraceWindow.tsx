@@ -5,15 +5,56 @@ export interface OverwriteEntry {
   key: string;
   frame: CanFrameRecord;
   count: number;
+  firstRelTime: number;
+  lastCycleMs: number | null;
+  avgCycleMs: number | null;
+  minCycleMs: number | null;
+  maxCycleMs: number | null;
+  changedByteMask: boolean[];
 }
 
 interface TraceWindowProps {
   scrollFrames: CanFrameRecord[];
   overwriteMap: Map<string, OverwriteEntry>;
+  displayMode?: 'overwrite' | 'scroll';
+  onChangeDisplayMode?: (mode: 'overwrite' | 'scroll') => void;
+  filterText?: string;
+  onChangeFilterText?: (text: string) => void;
+  channelFilter?: string;
+  onChangeChannelFilter?: (channel: string) => void;
   onPlotSignal?: (signalKey: string) => void;
 }
 
 const ROW_HEIGHT = 31;
+
+function formatCycleTime(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  if (ms >= 100) return `${ms.toFixed(0)} ms`;
+  return `${ms.toFixed(1)} ms`;
+}
+
+function getCycleTierClass(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return 'cycle-pill';
+  if (ms < 50) return 'cycle-pill cycle-fast';
+  if (ms <= 260) return 'cycle-pill cycle-medium';
+  return 'cycle-pill cycle-slow';
+}
+
+function buildCycleTooltip(entry: OverwriteEntry): string {
+  if (entry.avgCycleMs === null) {
+    return 'Waiting for second frame to measure cycle time';
+  }
+  const hz = entry.avgCycleMs > 0 ? (1000 / entry.avgCycleMs).toFixed(1) : '—';
+  const parts = [
+    `Avg: ${entry.avgCycleMs.toFixed(1)} ms (${hz} Hz)`,
+    entry.lastCycleMs !== null ? `Last: ${entry.lastCycleMs.toFixed(1)} ms` : null,
+    entry.minCycleMs !== null ? `Min: ${entry.minCycleMs.toFixed(1)} ms` : null,
+    entry.maxCycleMs !== null ? `Max: ${entry.maxCycleMs.toFixed(1)} ms` : null,
+    `First seen: ${entry.firstRelTime.toFixed(3)} s`,
+  ].filter(Boolean);
+  return parts.join(' · ');
+}
 
 function matchesFilter(f: CanFrameRecord, query: string, channelFilter: string): boolean {
   if (channelFilter !== 'ALL' && f.channel !== channelFilter) return false;
@@ -60,14 +101,28 @@ function matchesFilter(f: CanFrameRecord, query: string, channelFilter: string):
 export const TraceWindow: React.FC<TraceWindowProps> = ({
   scrollFrames,
   overwriteMap,
+  displayMode: controlledDisplayMode,
+  onChangeDisplayMode,
+  filterText: controlledFilterText,
+  onChangeFilterText,
+  channelFilter: controlledChannelFilter,
+  onChangeChannelFilter,
   onPlotSignal,
 }) => {
-  const [displayMode, setDisplayMode] = useState<'scroll' | 'overwrite'>('scroll');
+  const [internalDisplayMode, setInternalDisplayMode] = useState<'overwrite' | 'scroll'>('overwrite');
+  const [internalFilterText, setInternalFilterText] = useState('');
+  const [internalChannelFilter, setInternalChannelFilter] = useState('ALL');
+
+  const displayMode = controlledDisplayMode ?? internalDisplayMode;
+  const setDisplayMode = onChangeDisplayMode ?? setInternalDisplayMode;
+  const filterText = controlledFilterText ?? internalFilterText;
+  const setFilterText = onChangeFilterText ?? setInternalFilterText;
+  const channelFilter = controlledChannelFilter ?? internalChannelFilter;
+  const setChannelFilter = onChangeChannelFilter ?? setInternalChannelFilter;
+
   const [paused, setPaused] = useState(false);
   const [frozenScroll, setFrozenScroll] = useState<CanFrameRecord[]>([]);
   const [frozenOverwrite, setFrozenOverwrite] = useState<OverwriteEntry[]>([]);
-  const [filterText, setFilterText] = useState('');
-  const [channelFilter, setChannelFilter] = useState('ALL');
   const [idFormat, setIdFormat] = useState<'hex' | 'dec'>('hex');
   const [timeFormat, setTimeFormat] = useState<'rel' | 'abs' | 'dt'>('rel');
   const [showAscii, setShowAscii] = useState(false);
@@ -99,7 +154,12 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
       const list = paused ? frozenOverwrite : Array.from(overwriteMap.values());
       return list
         .filter((entry) => matchesFilter(entry.frame, filterText, channelFilter))
-        .sort((a, b) => a.frame.channel.localeCompare(b.frame.channel) || a.frame.arbitration_id - b.frame.arbitration_id);
+        .sort(
+          (a, b) =>
+            a.frame.channel.localeCompare(b.frame.channel) ||
+            a.frame.arbitration_id - b.frame.arbitration_id ||
+            a.frame.direction.localeCompare(b.frame.direction)
+        );
     } else {
       const list = paused ? frozenScroll : scrollFrames;
       // Show newest frames at top so real-time monitoring & DOM inspection never have to chase bottom scroll
@@ -107,7 +167,18 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
       for (let i = list.length - 1; i >= 0; i--) {
         const f = list[i];
         if (matchesFilter(f, filterText, channelFilter)) {
-          filtered.push({ key: `seq_${f.seq}`, frame: f, count: 1 });
+          const dtMs = f.dt > 0 ? f.dt * 1000 : null;
+          filtered.push({
+            key: `seq_${f.seq}`,
+            frame: f,
+            count: 1,
+            firstRelTime: f.rel_time,
+            lastCycleMs: dtMs,
+            avgCycleMs: dtMs,
+            minCycleMs: dtMs,
+            maxCycleMs: dtMs,
+            changedByteMask: [],
+          });
         }
       }
       return filtered;
@@ -126,34 +197,44 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   const visibleRows = activeRows.slice(startIndex, endIndex);
   const topSpacerHeight = useVirtual ? startIndex * ROW_HEIGHT : 0;
   const bottomSpacerHeight = useVirtual ? Math.max(0, (activeRows.length - endIndex) * ROW_HEIGHT) : 0;
+  const colCount = displayMode === 'overwrite' ? 12 : 11;
 
   return (
     <section className="panel" aria-label="CAN Trace Monitor">
       <div className="panel-header">
         <div className="panel-title-group">
           <h2 className="panel-title">Trace Window</h2>
-          <span className="badge badge-sky mono">{activeRows.length} rows</span>
+          <span className="badge badge-sky mono">
+            {displayMode === 'overwrite'
+              ? `${activeRows.length} unique IDs`
+              : `${activeRows.length} frames`}
+          </span>
+          {displayMode === 'overwrite' && (
+            <span className="badge badge-teal" title="Fixed in-place rows updated per CAN ID / PGN with live cycle time">
+              FIXED · IN-PLACE
+            </span>
+          )}
           {paused && <span className="badge badge-amber">FROZEN BUFFER</span>}
         </div>
 
         <div className="panel-toolbar">
           <button
-            id="btn-trace-mode-scroll"
-            type="button"
-            className={`btn btn-xs ${displayMode === 'scroll' ? 'btn-primary' : ''}`}
-            onClick={() => setDisplayMode('scroll')}
-            title="Chronological Scroll Mode"
-          >
-            Chronological Mode
-          </button>
-          <button
             id="btn-trace-mode-overwrite"
             type="button"
             className={`btn btn-xs ${displayMode === 'overwrite' ? 'btn-primary' : ''}`}
             onClick={() => setDisplayMode('overwrite')}
-            title="Fixed Overwrite Mode grouped by CAN ID / J1939 PGN"
+            title="Fixed Overwrite Mode: one row per CAN ID / J1939 PGN with live Cycle Time, Count, and byte diff"
           >
             Overwrite Mode
+          </button>
+          <button
+            id="btn-trace-mode-scroll"
+            type="button"
+            className={`btn btn-xs ${displayMode === 'scroll' ? 'btn-primary' : ''}`}
+            onClick={() => setDisplayMode('scroll')}
+            title="Chronological Scroll Mode: append every frame in arrival order"
+          >
+            Chronological Mode
           </button>
 
           <select
@@ -300,31 +381,49 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
       >
         <table className="data-table" aria-label="CAN Frame Trace Table">
           <thead>
-            <tr>
-              <th style={{ width: '36px' }}>Sig</th>
-              <th>Time</th>
-              <th>Δt (ms)</th>
-              <th>Ch</th>
-              <th>Dir</th>
-              <th>CAN ID</th>
-              <th>Type</th>
-              <th>J1939 PGN / SA→DA</th>
-              <th>DLC</th>
-              {displayMode === 'overwrite' && <th>Count</th>}
-              <th>Data ({showAscii ? 'Hex + ASCII' : 'Hex'})</th>
-              <th>Message & Decoded Signals</th>
-            </tr>
+            {displayMode === 'overwrite' ? (
+              <tr>
+                <th style={{ width: '34px' }}>Sig</th>
+                <th>Ch</th>
+                <th>Dir</th>
+                <th>CAN ID</th>
+                <th title="Measured per-ID update cycle time (EMA). Hover a value for Last / Min / Max / Hz.">
+                  Cycle
+                </th>
+                <th>Time</th>
+                <th>Count</th>
+                <th>DLC</th>
+                <th>Data ({showAscii ? 'Hex + ASCII' : 'Hex'})</th>
+                <th>Message &amp; Decoded Signals</th>
+                <th>J1939 PGN / SA→DA</th>
+                <th>Type</th>
+              </tr>
+            ) : (
+              <tr>
+                <th style={{ width: '34px' }}>Sig</th>
+                <th>Time</th>
+                <th>Δt (ms)</th>
+                <th>Ch</th>
+                <th>Dir</th>
+                <th>CAN ID</th>
+                <th>Type</th>
+                <th>J1939 PGN / SA→DA</th>
+                <th>DLC</th>
+                <th>Data ({showAscii ? 'Hex + ASCII' : 'Hex'})</th>
+                <th>Message &amp; Decoded Signals</th>
+              </tr>
+            )}
           </thead>
           <tbody>
             {topSpacerHeight > 0 && (
               <tr style={{ height: `${topSpacerHeight}px` }}>
-                <td colSpan={12} />
+                <td colSpan={colCount} />
               </tr>
             )}
 
             {visibleRows.length === 0 && (
               <tr>
-                <td colSpan={12} style={{ textAlign: 'center', padding: '32px', color: 'var(--text-muted)' }}>
+                <td colSpan={colCount} style={{ textAlign: 'center', padding: '32px', color: 'var(--text-muted)' }}>
                   {scrollFrames.length === 0
                     ? 'No frames captured yet. Click "▶ Start Measurement" in the toolbar to stream live CAN & SAE J1939 traffic.'
                     : `No frames match filter "${filterText}".`}
@@ -332,110 +431,188 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
               </tr>
             )}
 
-            {visibleRows.map(({ key, frame, count }) => {
+            {visibleRows.map((entry) => {
+              const { key, frame, count, avgCycleMs, changedByteMask } = entry;
               const signalEntries = Object.entries(frame.signals);
               const isExpanded = expandedKeys.has(key);
               const timeText =
                 timeFormat === 'rel'
-                  ? frame.rel_time.toFixed(4)
+                  ? `${frame.rel_time.toFixed(3)}s`
                   : timeFormat === 'dt'
-                  ? (frame.dt * 1000).toFixed(2)
+                  ? `${(frame.dt * 1000).toFixed(1)} ms`
                   : new Date(frame.timestamp * 1000).toISOString().slice(11, 23);
+
+              const dataBytes = frame.data_hex.trim() ? frame.data_hex.trim().split(/\s+/) : [];
+
+              const expandCell = (
+                <td>
+                  {signalEntries.length > 0 ? (
+                    <button
+                      id={`btn-expand-${key}`}
+                      type="button"
+                      className="btn btn-xs"
+                      style={{ padding: '1px 6px' }}
+                      onClick={() => toggleExpand(key)}
+                      title={`Inspect ${signalEntries.length} decoded signals`}
+                    >
+                      {isExpanded ? '▾' : '▸'}
+                    </button>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)', paddingLeft: '6px' }}>·</span>
+                  )}
+                </td>
+              );
+
+              const dataCell = (
+                <td className="mono">
+                  {displayMode === 'overwrite' && dataBytes.length > 0 ? (
+                    <span className="trace-bytes">
+                      {dataBytes.map((b, idx) => (
+                        <span
+                          key={idx}
+                          className={
+                            changedByteMask[idx] ? 'trace-byte trace-byte-changed' : 'trace-byte'
+                          }
+                        >
+                          {b}
+                        </span>
+                      ))}
+                    </span>
+                  ) : (
+                    <span>{frame.data_hex}</span>
+                  )}
+                  {showAscii && (
+                    <span style={{ marginLeft: '8px', color: 'var(--accent-amber)' }}>
+                      |{frame.data_ascii}|
+                    </span>
+                  )}
+                </td>
+              );
+
+              const j1939Cell = (
+                <td className="mono">
+                  {frame.j1939 ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                      <span className="badge badge-teal" title={frame.j1939.pgn_label}>
+                        PGN {frame.j1939.pgn} ({frame.j1939.pgn_hex})
+                      </span>
+                      <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
+                        P{frame.j1939.priority} {frame.j1939.sa_hex}→{frame.j1939.da_hex}
+                      </span>
+                      {frame.j1939.is_tp_reassembled && (
+                        <span className="badge badge-amber">
+                          TP {frame.j1939.tp_protocol} {frame.j1939.tp_total_bytes}B
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)' }}>—</span>
+                  )}
+                </td>
+              );
+
+              const messageCell = (
+                <td>
+                  {frame.message_name ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                      <strong style={{ color: 'var(--text-primary)' }}>{frame.message_name}</strong>
+                      <span className="signal-inline-list">
+                        {signalEntries.slice(0, 3).map(([sName, sVal]) => (
+                          <span key={sName} className="signal-chip">
+                            {sName}=<strong>{sVal.value}</strong>
+                            {sVal.unit ? ` ${sVal.unit}` : ''}
+                            {sVal.label ? <em> ({sVal.label})</em> : ''}
+                          </span>
+                        ))}
+                        {signalEntries.length > 3 && (
+                          <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
+                            +{signalEntries.length - 3} more
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)' }}>Raw Frame</span>
+                  )}
+                </td>
+              );
 
               return (
                 <React.Fragment key={key}>
-                  <tr className={isExpanded ? 'row-selected' : ''}>
-                    <td>
-                      {signalEntries.length > 0 ? (
-                        <button
-                          id={`btn-expand-${key}`}
-                          type="button"
-                          className="btn btn-xs"
-                          style={{ padding: '1px 6px' }}
-                          onClick={() => toggleExpand(key)}
-                          title={`Inspect ${signalEntries.length} decoded signals`}
-                        >
-                          {isExpanded ? '▾' : '▸'}
-                        </button>
-                      ) : (
-                        <span style={{ color: 'var(--text-muted)', paddingLeft: '6px' }}>·</span>
-                      )}
-                    </td>
-                    <td className="mono">{timeText}</td>
-                    <td className="mono" style={{ color: 'var(--text-secondary)' }}>
-                      {(frame.dt * 1000).toFixed(1)}
-                    </td>
-                    <td className="mono">
-                      <strong>{frame.channel}</strong>
-                    </td>
-                    <td>
-                      <span className={`badge ${frame.direction === 'Tx' ? 'badge-amber' : 'badge-emerald'}`}>
-                        {frame.direction}
-                      </span>
-                    </td>
-                    <td className="mono" style={{ color: 'var(--accent-sky)', fontWeight: 600 }}>
-                      {idFormat === 'hex' ? frame.id_hex : frame.arbitration_id}
-                    </td>
-                    <td>
-                      <span className="badge">{frame.frame_type}</span>
-                    </td>
-                    <td className="mono">
-                      {frame.j1939 ? (
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                          <span className="badge badge-teal" title={frame.j1939.pgn_label}>
-                            PGN {frame.j1939.pgn} ({frame.j1939.pgn_hex})
+                  <tr
+                    className={isExpanded ? 'row-selected' : ''}
+                    onDoubleClick={() => {
+                      if (signalEntries.length > 0) toggleExpand(key);
+                    }}
+                  >
+                    {displayMode === 'overwrite' ? (
+                      <>
+                        {expandCell}
+                        <td className="mono">
+                          <strong>{frame.channel}</strong>
+                        </td>
+                        <td>
+                          <span className={`badge ${frame.direction === 'Tx' ? 'badge-amber' : 'badge-emerald'}`}>
+                            {frame.direction}
                           </span>
-                          <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
-                            P{frame.j1939.priority} {frame.j1939.sa_hex}→{frame.j1939.da_hex}
+                        </td>
+                        <td className="mono" style={{ color: 'var(--accent-sky)', fontWeight: 600 }}>
+                          {idFormat === 'hex' ? frame.id_hex : frame.arbitration_id}
+                        </td>
+                        <td className="mono">
+                          <span
+                            className={getCycleTierClass(avgCycleMs)}
+                            title={buildCycleTooltip(entry)}
+                          >
+                            {formatCycleTime(avgCycleMs)}
                           </span>
-                          {frame.j1939.is_tp_reassembled && (
-                            <span className="badge badge-amber">
-                              TP {frame.j1939.tp_protocol} {frame.j1939.tp_total_bytes}B
-                            </span>
-                          )}
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--text-muted)' }}>—</span>
-                      )}
-                    </td>
-                    <td className="mono">{frame.dlc}</td>
-                    {displayMode === 'overwrite' && <td className="mono">{count}</td>}
-                    <td className="mono">
-                      <span>{frame.data_hex}</span>
-                      {showAscii && (
-                        <span style={{ marginLeft: '8px', color: 'var(--accent-amber)' }}>
-                          |{frame.data_ascii}|
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      {frame.message_name ? (
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                          <strong style={{ color: 'var(--text-primary)' }}>{frame.message_name}</strong>
-                          <span className="signal-inline-list">
-                            {signalEntries.slice(0, 3).map(([sName, sVal]) => (
-                              <span key={sName} className="signal-chip">
-                                {sName}=<strong>{sVal.value}</strong>
-                                {sVal.unit ? ` ${sVal.unit}` : ''}
-                                {sVal.label ? <em> ({sVal.label})</em> : ''}
-                              </span>
-                            ))}
-                            {signalEntries.length > 3 && (
-                              <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
-                                +{signalEntries.length - 3} more
-                              </span>
-                            )}
+                        </td>
+                        <td className="mono" style={{ color: 'var(--text-secondary)' }}>
+                          {timeText}
+                        </td>
+                        <td className="mono" style={{ color: 'var(--text-secondary)' }}>
+                          {count}
+                        </td>
+                        <td className="mono">{frame.dlc}</td>
+                        {dataCell}
+                        {messageCell}
+                        {j1939Cell}
+                        <td>
+                          <span className="badge">{frame.frame_type}</span>
+                        </td>
+                      </>
+                    ) : (
+                      <>
+                        {expandCell}
+                        <td className="mono">{timeText}</td>
+                        <td className="mono" style={{ color: 'var(--text-secondary)' }}>
+                          {(frame.dt * 1000).toFixed(1)}
+                        </td>
+                        <td className="mono">
+                          <strong>{frame.channel}</strong>
+                        </td>
+                        <td>
+                          <span className={`badge ${frame.direction === 'Tx' ? 'badge-amber' : 'badge-emerald'}`}>
+                            {frame.direction}
                           </span>
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--text-muted)' }}>Raw Frame</span>
-                      )}
-                    </td>
+                        </td>
+                        <td className="mono" style={{ color: 'var(--accent-sky)', fontWeight: 600 }}>
+                          {idFormat === 'hex' ? frame.id_hex : frame.arbitration_id}
+                        </td>
+                        <td>
+                          <span className="badge">{frame.frame_type}</span>
+                        </td>
+                        {j1939Cell}
+                        <td className="mono">{frame.dlc}</td>
+                        {dataCell}
+                        {messageCell}
+                      </>
+                    )}
                   </tr>
 
                   {isExpanded && signalEntries.length > 0 && (
                     <tr>
-                      <td colSpan={displayMode === 'overwrite' ? 12 : 11} style={{ padding: 0 }}>
+                      <td colSpan={colCount} style={{ padding: 0 }}>
                         <div className="expanded-signals-box">
                           {signalEntries.map(([sName, sVal]) => {
                             const fullSignalKey = `${frame.channel}.${frame.message_name || frame.id_hex}.${sName}`;
@@ -489,7 +666,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
 
             {bottomSpacerHeight > 0 && (
               <tr style={{ height: `${bottomSpacerHeight}px` }}>
-                <td colSpan={12} />
+                <td colSpan={colCount} />
               </tr>
             )}
           </tbody>

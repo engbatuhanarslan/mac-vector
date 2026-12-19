@@ -39,6 +39,17 @@ export const App: React.FC = () => {
 
   const [scrollFrames, setScrollFrames] = useState<CanFrameRecord[]>([]);
   const [overwriteMap, setOverwriteMap] = useState<Map<string, OverwriteEntry>>(new Map());
+  const [traceDisplayMode, setTraceDisplayMode] = useState<'overwrite' | 'scroll'>(() => {
+    try {
+      const saved = window.localStorage.getItem('macvector.traceDisplayMode');
+      if (saved === 'scroll' || saved === 'overwrite') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'overwrite';
+  });
+  const [traceFilterText, setTraceFilterText] = useState('');
+  const [traceChannelFilter, setTraceChannelFilter] = useState('ALL');
   const signalBuffersRef = useRef<Map<string, SignalSamplePoint[]>>(new Map());
   const [observedSignals, setObservedSignals] = useState<
     { key: string; channel: string; message: string; signal: string; unit: string }[]
@@ -63,6 +74,15 @@ export const App: React.FC = () => {
   ]);
 
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+
+  const handleChangeTraceDisplayMode = useCallback((mode: 'overwrite' | 'scroll') => {
+    setTraceDisplayMode(mode);
+    try {
+      window.localStorage.setItem('macvector.traceDisplayMode', mode);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const loadInitialMetadata = useCallback(async () => {
     try {
@@ -108,12 +128,63 @@ export const App: React.FC = () => {
       const next = new Map(prev);
       for (const f of incoming) {
         const groupId = f.j1939 ? `PGN_${f.j1939.pgn}_SA_${f.j1939.sa}` : f.id_hex;
-        const key = `${f.channel}:${groupId}`;
+        const key = `${f.channel}:${f.direction}:${groupId}`;
         const existing = next.get(key);
+
+        if (!existing) {
+          next.set(key, {
+            key,
+            frame: f,
+            count: 1,
+            firstRelTime: f.rel_time,
+            lastCycleMs: null,
+            avgCycleMs: null,
+            minCycleMs: null,
+            maxCycleMs: null,
+            changedByteMask: [],
+          });
+          continue;
+        }
+
+        const rawDeltaMs = (f.timestamp - existing.frame.timestamp) * 1000;
+        const cycleMs =
+          rawDeltaMs > 0.05 ? rawDeltaMs : f.dt > 0 ? f.dt * 1000 : null;
+
+        const avgCycleMs =
+          cycleMs !== null
+            ? existing.avgCycleMs !== null
+              ? existing.avgCycleMs * 0.75 + cycleMs * 0.25
+              : cycleMs
+            : existing.avgCycleMs;
+        const minCycleMs =
+          cycleMs !== null
+            ? existing.minCycleMs !== null
+              ? Math.min(existing.minCycleMs, cycleMs)
+              : cycleMs
+            : existing.minCycleMs;
+        const maxCycleMs =
+          cycleMs !== null
+            ? existing.maxCycleMs !== null
+              ? Math.max(existing.maxCycleMs, cycleMs)
+              : cycleMs
+            : existing.maxCycleMs;
+
+        const prevBytes = existing.frame.data_hex.trim()
+          ? existing.frame.data_hex.trim().split(/\s+/)
+          : [];
+        const currBytes = f.data_hex.trim() ? f.data_hex.trim().split(/\s+/) : [];
+        const changedByteMask = currBytes.map((b, idx) => prevBytes[idx] !== b);
+
         next.set(key, {
           key,
           frame: f,
-          count: (existing?.count ?? 0) + 1,
+          count: existing.count + 1,
+          firstRelTime: existing.firstRelTime,
+          lastCycleMs: cycleMs ?? existing.lastCycleMs,
+          avgCycleMs,
+          minCycleMs,
+          maxCycleMs,
+          changedByteMask,
         });
       }
       return next;
@@ -347,6 +418,12 @@ export const App: React.FC = () => {
           <TraceWindow
             scrollFrames={scrollFrames}
             overwriteMap={overwriteMap}
+            displayMode={traceDisplayMode}
+            onChangeDisplayMode={handleChangeTraceDisplayMode}
+            filterText={traceFilterText}
+            onChangeFilterText={setTraceFilterText}
+            channelFilter={traceChannelFilter}
+            onChangeChannelFilter={setTraceChannelFilter}
             onPlotSignal={handlePlotFromTrace}
           />
         )}
@@ -368,6 +445,12 @@ export const App: React.FC = () => {
               <TraceWindow
                 scrollFrames={scrollFrames}
                 overwriteMap={overwriteMap}
+                displayMode={traceDisplayMode}
+                onChangeDisplayMode={handleChangeTraceDisplayMode}
+                filterText={traceFilterText}
+                onChangeFilterText={setTraceFilterText}
+                channelFilter={traceChannelFilter}
+                onChangeChannelFilter={setTraceChannelFilter}
                 onPlotSignal={handlePlotFromTrace}
               />
             }

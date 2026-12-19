@@ -644,6 +644,59 @@ body,
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 6px 14px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Overwrite Mode Cycle Time Pills & Byte-Diff Highlights */
+.cycle-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 62px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+  cursor: help;
+}
+.cycle-pill.cycle-fast {
+  background: var(--accent-sky-dim);
+  color: var(--accent-sky);
+  border-color: hsla(199, 88%, 54%, 0.32);
+}
+.cycle-pill.cycle-medium {
+  background: var(--accent-teal-dim);
+  color: var(--accent-teal);
+  border-color: hsla(174, 72%, 46%, 0.32);
+}
+.cycle-pill.cycle-slow {
+  background: var(--accent-amber-dim);
+  color: var(--accent-amber);
+  border-color: hsla(38, 92%, 55%, 0.32);
+}
+
+.trace-bytes {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  max-width: 225px;
+  gap: 3px 4px;
+}
+.trace-byte {
+  display: inline-block;
+  padding: 0 2px;
+  border-radius: 3px;
+  color: var(--text-primary);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.trace-byte-changed {
+  background: var(--accent-amber-dim);
+  color: var(--accent-amber);
+  font-weight: 600;
 }
 
 /* Graphics Oscilloscope Layout */
