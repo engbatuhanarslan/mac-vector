@@ -1,0 +1,362 @@
+"""FastAPI REST + Real-Time Batched WebSocket Engine for MacVector."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+
+from ..can_bus.hardware import discover_hardware_interfaces
+from ..can_bus.manager import WorkspaceSessionCoordinator
+from ..models import (
+    ChannelConfig,
+    DbcTextUploadRequest,
+    LoggingStartRequest,
+    ReplayStartRequest,
+    SampleDbcLoadRequest,
+    SignalUpdatePayload,
+    TransmitRequest,
+)
+
+
+def _resolve_default_paths() -> tuple[Path, Path, Path | None]:
+    repo_root = Path(__file__).resolve().parents[3]
+    env_sample = os.environ.get("MACVECTOR_SAMPLE_DBC_DIR")
+    env_rec = os.environ.get("MACVECTOR_RECORDINGS_DIR")
+    env_static = os.environ.get("MACVECTOR_STATIC_DIR")
+
+    sample_dir = Path(env_sample) if env_sample else (repo_root / "sample_dbc")
+    rec_dir = Path(env_rec) if env_rec else (repo_root / "recordings")
+    static_dir = Path(env_static) if env_static else (repo_root / "frontend" / "dist")
+    return sample_dir, rec_dir, (static_dir if static_dir.exists() else None)
+
+
+def create_app(
+    sample_dbc_dir: Path | None = None,
+    recordings_dir: Path | None = None,
+    static_dir: Path | None = None,
+    auto_start_measurement: bool = False,
+) -> FastAPI:
+    def_sample, def_rec, def_static = _resolve_default_paths()
+    coordinator = WorkspaceSessionCoordinator(
+        sample_dbc_dir=sample_dbc_dir or def_sample,
+        recordings_dir=recordings_dir or def_rec,
+    )
+    resolved_static = static_dir if static_dir is not None else def_static
+    started_at = time.time()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if auto_start_measurement or os.environ.get("MACVECTOR_AUTOSTART") == "1":
+            await coordinator.start_measurement()
+        try:
+            yield
+        finally:
+            await coordinator.replayer.stop()
+            coordinator.logger.stop()
+            await coordinator.stop_measurement()
+
+    app = FastAPI(
+        title="MacVector Automotive CAN & SAE J1939 Engine",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    app.state.coordinator = coordinator
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "uptime_s": round(time.time() - started_at, 2),
+            **coordinator.get_status_snapshot(),
+        }
+
+    @app.get("/api/hardware/interfaces")
+    async def list_hardware_interfaces() -> list[dict[str, Any]]:
+        return [item.model_dump() for item in discover_hardware_interfaces()]
+
+    @app.get("/api/channels")
+    async def get_channels() -> dict[str, Any]:
+        return {
+            "configs": {k: v.model_dump() for k, v in coordinator.channels.items()},
+            "status": coordinator.get_status_snapshot(),
+        }
+
+    @app.post("/api/channels")
+    async def upsert_channel(cfg: ChannelConfig) -> dict[str, Any]:
+        was_running = coordinator.running
+        if was_running:
+            await coordinator.stop_measurement()
+        coordinator.upsert_channel(cfg)
+        if was_running:
+            await coordinator.start_measurement()
+        return {
+            "config": cfg.model_dump(),
+            "status": coordinator.get_status_snapshot(),
+        }
+
+    @app.post("/api/measurement/start")
+    async def start_measurement() -> dict[str, Any]:
+        return await coordinator.start_measurement()
+
+    @app.post("/api/measurement/stop")
+    async def stop_measurement() -> dict[str, Any]:
+        return await coordinator.stop_measurement()
+
+    @app.get("/api/frames/recent")
+    async def get_recent_frames(limit: int = 300) -> list[dict[str, Any]]:
+        return [f.model_dump() for f in coordinator.get_recent_frames(limit=min(limit, 2000))]
+
+    # ---------------- CANdb++ DBC Endpoints ----------------
+
+    @app.get("/api/dbc")
+    async def list_dbcs() -> list[dict[str, Any]]:
+        return coordinator.dbc_engine.list_databases()
+
+    @app.post("/api/dbc/upload")
+    async def upload_dbc_file(
+        file: UploadFile = File(...),
+        bind_channel: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        content = raw.decode("utf-8", errors="replace")
+        try:
+            loaded = coordinator.dbc_engine.load_dbc_string(
+                content=content,
+                filename=file.filename or "uploaded.dbc",
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to parse DBC: {exc}") from exc
+
+        if bind_channel and bind_channel in coordinator.channels:
+            ch = coordinator.channels[bind_channel]
+            if loaded.dbc_id not in ch.dbc_ids:
+                ch.dbc_ids.append(loaded.dbc_id)
+        return coordinator.dbc_engine.serialize_database_detail(loaded.dbc_id)
+
+    @app.post("/api/dbc/upload-text")
+    async def upload_dbc_text(req: DbcTextUploadRequest) -> dict[str, Any]:
+        try:
+            loaded = coordinator.dbc_engine.load_dbc_string(
+                content=req.content,
+                filename=req.filename,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to parse DBC: {exc}") from exc
+
+        if req.bind_channel and req.bind_channel in coordinator.channels:
+            ch = coordinator.channels[req.bind_channel]
+            if loaded.dbc_id not in ch.dbc_ids:
+                ch.dbc_ids.append(loaded.dbc_id)
+        return coordinator.dbc_engine.serialize_database_detail(loaded.dbc_id)
+
+    @app.post("/api/dbc/load-sample")
+    async def load_sample_dbc(req: SampleDbcLoadRequest) -> dict[str, Any]:
+        fname = f"{req.sample_name}.dbc"
+        fpath = coordinator.sample_dbc_dir / fname
+        if not fpath.exists():
+            raise HTTPException(status_code=404, detail=f"Sample DBC {fname} not found")
+        dbc_id = f"dbc_{req.sample_name}"
+        loaded = coordinator.dbc_engine.load_dbc_file(fpath, dbc_id=dbc_id)
+        if req.bind_channel and req.bind_channel in coordinator.channels:
+            ch = coordinator.channels[req.bind_channel]
+            if loaded.dbc_id not in ch.dbc_ids:
+                ch.dbc_ids.append(loaded.dbc_id)
+        return coordinator.dbc_engine.serialize_database_detail(loaded.dbc_id)
+
+    @app.get("/api/dbc/{dbc_id}")
+    async def get_dbc_detail(dbc_id: str) -> dict[str, Any]:
+        try:
+            return coordinator.dbc_engine.serialize_database_detail(dbc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/dbc/{dbc_id}")
+    async def delete_dbc(dbc_id: str) -> dict[str, Any]:
+        removed = coordinator.remove_dbc(dbc_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"DBC '{dbc_id}' not found")
+        return {
+            "status": "deleted",
+            "dbc_id": dbc_id,
+            "channels": [c.model_dump() for c in coordinator.channels.values()],
+        }
+
+    @app.put("/api/dbc/{dbc_id}/messages/{frame_id}/signals/{signal_name}")
+    async def update_dbc_signal(
+        dbc_id: str,
+        frame_id: int,
+        signal_name: str,
+        payload: SignalUpdatePayload,
+    ) -> dict[str, Any]:
+        try:
+            return coordinator.dbc_engine.upsert_signal(
+                dbc_id=dbc_id,
+                frame_id=frame_id,
+                existing_signal_name=signal_name,
+                payload=payload,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/dbc/{dbc_id}/messages/{frame_id}/signals")
+    async def create_dbc_signal(
+        dbc_id: str,
+        frame_id: int,
+        payload: SignalUpdatePayload,
+    ) -> dict[str, Any]:
+        try:
+            return coordinator.dbc_engine.upsert_signal(
+                dbc_id=dbc_id,
+                frame_id=frame_id,
+                existing_signal_name=None,
+                payload=payload,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/dbc/{dbc_id}/export")
+    async def export_dbc(dbc_id: str) -> PlainTextResponse:
+        loaded = coordinator.dbc_engine.get_loaded(dbc_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Unknown DBC ID: {dbc_id}")
+        dbc_text = coordinator.dbc_engine.export_dbc_string(dbc_id)
+        return PlainTextResponse(
+            content=dbc_text,
+            headers={
+                "Content-Disposition": f'attachment; filename="{loaded.filename}"',
+            },
+        )
+
+    # ---------------- Transmit Endpoints ----------------
+
+    @app.get("/api/transmit/jobs")
+    async def list_tx_jobs() -> list[dict[str, Any]]:
+        return [j.model_dump() for j in coordinator.list_transmit_jobs()]
+
+    @app.post("/api/transmit/send")
+    async def send_transmit(req: TransmitRequest) -> dict[str, Any]:
+        try:
+            info = await coordinator.transmit(req)
+            return info.model_dump()
+        except (ValueError, KeyError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/transmit/jobs/{job_id}")
+    async def stop_tx_job(job_id: str) -> dict[str, Any]:
+        removed = await coordinator.stop_transmit_job(job_id)
+        return {"stopped": removed, "job_id": job_id}
+
+    # ---------------- Logging & Replay Endpoints ----------------
+
+    @app.post("/api/logging/start")
+    async def start_logging(req: LoggingStartRequest) -> dict[str, Any]:
+        st = coordinator.logger.start(fmt=req.format, filename=req.filename)
+        return st.__dict__
+
+    @app.post("/api/logging/stop")
+    async def stop_logging() -> dict[str, Any]:
+        st = coordinator.logger.stop()
+        return st.__dict__
+
+    @app.get("/api/logging/files")
+    async def list_log_files() -> list[dict[str, Any]]:
+        return coordinator.logger.list_files()
+
+    @app.post("/api/logging/upload")
+    async def upload_log_file(file: UploadFile = File(...)) -> dict[str, Any]:
+        fname = Path(file.filename or "uploaded_capture.asc").name
+        dest = coordinator.logger.recordings_dir / fname
+        dest.write_bytes(await file.read())
+        return {"filename": dest.name, "size_bytes": dest.stat().st_size}
+
+    @app.get("/api/logging/download/{filename}")
+    async def download_log_file(filename: str) -> FileResponse:
+        target = coordinator.logger.recordings_dir / Path(filename).name
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Log file not found")
+        return FileResponse(path=str(target), filename=target.name)
+
+    @app.post("/api/replay/start")
+    async def start_replay(req: ReplayStartRequest) -> dict[str, Any]:
+        target = coordinator.logger.recordings_dir / Path(req.filename).name
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"Recording '{req.filename}' not found")
+        st = await coordinator.replayer.start(
+            filepath=target,
+            speed=req.speed,
+            channel_override=req.channel_override,
+        )
+        return st.__dict__
+
+    @app.post("/api/replay/stop")
+    async def stop_replay() -> dict[str, Any]:
+        st = await coordinator.replayer.stop()
+        return st.__dict__
+
+    # ---------------- Real-Time Batched WebSocket Stream ----------------
+
+    @app.websocket("/ws/stream")
+    async def websocket_stream(ws: WebSocket) -> None:
+        await ws.accept()
+        queue = coordinator.subscribe()
+        try:
+            # Send initial snapshot immediately
+            await ws.send_json(
+                {
+                    "type": "snapshot",
+                    "server_time": time.time(),
+                    "stats": coordinator.get_status_snapshot(),
+                    "frames": [f.model_dump() for f in coordinator.get_recent_frames(limit=150)],
+                }
+            )
+            while True:
+                await asyncio.sleep(0.030)  # ~33 Hz batched push for silky 60 FPS UI
+                batch = []
+                while not queue.empty() and len(batch) < 250:
+                    try:
+                        batch.append(queue.get_nowait().model_dump())
+                    except asyncio.QueueEmpty:
+                        break
+                await ws.send_json(
+                    {
+                        "type": "frame_batch",
+                        "server_time": time.time(),
+                        "stats": coordinator.get_status_snapshot(),
+                        "frames": batch,
+                    }
+                )
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            coordinator.unsubscribe(queue)
+
+    if resolved_static is not None and resolved_static.exists():
+        app.mount("/", StaticFiles(directory=str(resolved_static), html=True), name="static")
+
+    return app
+
+
+app = create_app()

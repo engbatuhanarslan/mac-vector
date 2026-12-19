@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "macvector-backend"
+version = "1.0.0"
+description = "Automotive CAN, CANdb++, and SAE J1939 analysis engine for macOS powered by python-can and cantools"
+requires-python = ">=3.10"
+dependencies = [
+    "python-can>=4.4.0",
+    "cantools>=39.4.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.8.0",
+    "python-multipart>=0.0.9",
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.27.0",
+    "pyinstaller>=6.10.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["macvector*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

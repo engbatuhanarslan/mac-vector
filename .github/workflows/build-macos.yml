@@ -1,0 +1,58 @@
+name: Build macOS .app & .dmg (Apple Silicon & Intel)
+
+on:
+  push:
+    branches: [main, "feat/**", "feature/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            label: apple-silicon-arm64
+          - runner: macos-15-intel
+            arch: x64
+            label: intel-x86_64
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Backend pytest Suite
+        run: |
+          python3 -m venv backend/.venv
+          backend/.venv/bin/pip install -e "backend[dev]"
+          backend/.venv/bin/pytest backend/tests -v
+
+      - name: Build Standalone MacVector.app and .dmg (${{ matrix.arch }})
+        env:
+          MACVECTOR_ARCH: ${{ matrix.arch }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          chmod +x scripts/build_macos_app.sh
+          ./scripts/build_macos_app.sh
+
+      - name: Upload macOS Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacVector-macOS-${{ matrix.label }}
+          path: |
+            release/*.dmg
+            release/*.zip

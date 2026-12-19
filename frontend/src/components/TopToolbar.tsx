@@ -1,0 +1,221 @@
+import React, { useRef } from 'react';
+import type { ChannelConfig, EngineStatusSnapshot } from '../types';
+
+export type WorkspaceTab =
+  | 'trace'
+  | 'graphics'
+  | 'candb'
+  | 'transmit'
+  | 'bus_config'
+  | 'split_trace_graphics';
+
+interface TopToolbarProps {
+  status: EngineStatusSnapshot;
+  channels: Record<string, ChannelConfig>;
+  activeTab: WorkspaceTab;
+  onSelectTab: (tab: WorkspaceTab) => void;
+  onToggleMeasurement: () => void;
+  onClearBuffers: () => void;
+  onUploadDbc: (filename: string, content: string) => void;
+}
+
+export const TopToolbar: React.FC<TopToolbarProps> = ({
+  status,
+  channels,
+  activeTab,
+  onSelectTab,
+  onToggleMeasurement,
+  onClearBuffers,
+  onUploadDbc,
+}) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleOpenDbc = async () => {
+    if (window.macvectorDesktop?.openDbcDialog) {
+      const picked = await window.macvectorDesktop.openDbcDialog();
+      if (picked) {
+        onUploadDbc(picked.filename, picked.content);
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    onUploadDbc(file.name, text);
+    e.target.value = '';
+  };
+
+  return (
+    <>
+      <header className="top-toolbar" role="banner">
+        <div className="brand-cluster">
+          <span className="brand-mark" aria-hidden="true">
+            MV
+          </span>
+          <div>
+            <h1 className="brand-title">MacVector</h1>
+            <span className="brand-subtitle">
+              CAN · CAN FD · SAE J1939 · CANdb++ Studio
+            </span>
+          </div>
+        </div>
+
+        <div className="channel-strip" aria-label="CAN Bus Live Telemetry">
+          {Object.values(channels).map((cfg) => {
+            const st = status.channels[cfg.id];
+            const isConnected = st?.status === 'connected' && status.running;
+            const load = st?.bus_load_pct ?? 0;
+            const loadClass = load > 75 ? 'high' : load > 40 ? 'warn' : '';
+            return (
+              <div key={cfg.id} className="channel-pill" id={`telemetry-pill-${cfg.id}`}>
+                <span
+                  className={`status-dot ${isConnected ? 'live' : st?.status === 'error' ? 'error' : ''}`}
+                />
+                <strong className="mono">{cfg.id}</strong>
+                <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                  {Math.round(cfg.bitrate / 1000)}k
+                </span>
+                <div className="load-meter" title={`Bus Load: ${load.toFixed(1)}%`}>
+                  <div
+                    className={`load-meter-fill ${loadClass}`}
+                    style={{ width: `${Math.min(100, load)}%` }}
+                  />
+                </div>
+                <span className="mono">{load.toFixed(1)}%</span>
+                <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                  {st?.fps ?? 0} fps
+                </span>
+                <span
+                  className="mono"
+                  style={{ color: (st?.error_count ?? 0) > 0 ? 'var(--accent-coral)' : 'var(--text-muted)' }}
+                >
+                  Err {st?.error_count ?? 0}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="toolbar-controls">
+          <button
+            id="btn-toggle-measurement"
+            type="button"
+            className={`btn ${status.running ? 'btn-stop' : 'btn-start'}`}
+            onClick={onToggleMeasurement}
+            title="Start or Stop CAN Bus Measurement (Cmd+R / F9)"
+          >
+            {status.running ? '■ Stop Measurement (⌘R)' : '▶ Start Measurement (⌘R)'}
+          </button>
+
+          <button
+            id="btn-global-load-dbc"
+            type="button"
+            className="btn"
+            onClick={handleOpenDbc}
+            title="Load a .dbc Database File (Cmd+O)"
+          >
+            Load .dbc File (⌘O)
+          </button>
+          <input
+            ref={fileInputRef}
+            id="input-global-dbc-file"
+            type="file"
+            accept=".dbc"
+            title="Select .dbc file to upload"
+            style={{ display: 'none' }}
+            onChange={handleFileInput}
+          />
+
+          <button
+            id="btn-clear-buffers"
+            type="button"
+            className="btn"
+            onClick={onClearBuffers}
+            title="Clear Trace and Graphics Signal Buffers (Cmd+K)"
+          >
+            Clear Trace (⌘K)
+          </button>
+        </div>
+      </header>
+
+      <nav className="workspace-nav" aria-label="Workspace Windows">
+        <div className="nav-tabs">
+          <button
+            id="tab-trace"
+            type="button"
+            className={`nav-tab ${activeTab === 'trace' ? 'active' : ''}`}
+            onClick={() => onSelectTab('trace')}
+            title="Trace Monitor (Cmd+1)"
+          >
+            Trace Monitor <span className="kbd-hint">⌘1</span>
+          </button>
+          <button
+            id="tab-graphics"
+            type="button"
+            className={`nav-tab ${activeTab === 'graphics' ? 'active' : ''}`}
+            onClick={() => onSelectTab('graphics')}
+            title="Graphics Plotter (Cmd+2)"
+          >
+            Graphics Plotter <span className="kbd-hint">⌘2</span>
+          </button>
+          <button
+            id="tab-split-trace-graphics"
+            type="button"
+            className={`nav-tab ${activeTab === 'split_trace_graphics' ? 'active' : ''}`}
+            onClick={() => onSelectTab('split_trace_graphics')}
+            title="Split Trace and Graphics View (Cmd+3)"
+          >
+            Split: Trace + Graphics <span className="kbd-hint">⌘3</span>
+          </button>
+          <button
+            id="tab-candb"
+            type="button"
+            className={`nav-tab ${activeTab === 'candb' ? 'active' : ''}`}
+            onClick={() => onSelectTab('candb')}
+            title="CANdb++ Studio (Cmd+4)"
+          >
+            CANdb++ Studio <span className="kbd-hint">⌘4</span>
+          </button>
+          <button
+            id="tab-transmit"
+            type="button"
+            className={`nav-tab ${activeTab === 'transmit' ? 'active' : ''}`}
+            onClick={() => onSelectTab('transmit')}
+            title="Transmit and Logging (Cmd+5)"
+          >
+            Transmit & Logging <span className="kbd-hint">⌘5</span>
+          </button>
+          <button
+            id="tab-bus-config"
+            type="button"
+            className={`nav-tab ${activeTab === 'bus_config' ? 'active' : ''}`}
+            onClick={() => onSelectTab('bus_config')}
+            title="Bus and Hardware Configuration"
+          >
+            Bus & Hardware Config
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {status.recording && (
+            <span className="badge badge-coral">
+              ● REC {status.recording_file} ({status.recording_frames ?? 0})
+            </span>
+          )}
+          {status.replaying && (
+            <span className="badge badge-amber">
+              ▶ REPLAY {status.replay_file} ({status.replay_progress})
+            </span>
+          )}
+          <span className="badge badge-teal">
+            {status.running ? 'ONLINE · LIVE' : 'OFFLINE · READY'}
+          </span>
+        </div>
+      </nav>
+    </>
+  );
+};

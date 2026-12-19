@@ -1,0 +1,200 @@
+export interface HardwareInterfaceInfo {
+  interface: string;
+  title: string;
+  macos_supported: boolean;
+  driver_available: boolean;
+  detected_channels: string[];
+  notes: string;
+}
+
+export interface ChannelConfig {
+  id: string;
+  enabled: boolean;
+  interface: string;
+  hardware_channel: string;
+  bitrate: number;
+  fd: boolean;
+  data_bitrate: number;
+  protocol_hint: 'can' | 'j1939';
+  dbc_ids: string[];
+  simulator_profile: 'none' | 'ev_powertrain' | 'j1939_fleet' | 'mixed';
+}
+
+export interface ChannelStats {
+  id: string;
+  status: 'disconnected' | 'connected' | 'error';
+  error_message?: string | null;
+  bus_load_pct: number;
+  fps: number;
+  rx_count: number;
+  tx_count: number;
+  error_count: number;
+}
+
+export interface EngineStatusSnapshot {
+  running: boolean;
+  recording: boolean;
+  recording_file?: string | null;
+  recording_frames?: number;
+  replaying: boolean;
+  replay_file?: string | null;
+  replay_progress?: string;
+  channels: Record<string, ChannelStats>;
+}
+
+export interface DecodedSignalValue {
+  raw: number | string;
+  value: number | string;
+  unit: string;
+  label?: string | null;
+  spn?: number | null;
+}
+
+export interface J1939FrameInfo {
+  priority: number;
+  edp: number;
+  dp: number;
+  pf: number;
+  ps: number;
+  pdu_format: 'PDU1' | 'PDU2';
+  pgn: number;
+  pgn_hex: string;
+  pgn_label: string;
+  sa: number;
+  sa_hex: string;
+  da: number;
+  da_hex: string;
+  is_tp_control: boolean;
+  is_tp_data: boolean;
+  is_tp_reassembled: boolean;
+  tp_protocol?: 'BAM' | 'RTS/CTS' | null;
+  tp_total_bytes?: number | null;
+  tp_packets?: number | null;
+}
+
+export interface CanFrameRecord {
+  seq: number;
+  timestamp: number;
+  rel_time: number;
+  dt: number;
+  channel: string;
+  direction: 'Rx' | 'Tx';
+  arbitration_id: number;
+  id_hex: string;
+  frame_type: 'Std' | 'Ext' | 'FD Std' | 'FD Ext' | 'RTR' | 'ERR';
+  is_extended: boolean;
+  is_fd: boolean;
+  is_remote: boolean;
+  is_error: boolean;
+  dlc: number;
+  data_hex: string;
+  data_ascii: string;
+  message_name?: string | null;
+  sender?: string | null;
+  signals: Record<string, DecodedSignalValue>;
+  j1939?: J1939FrameInfo | null;
+}
+
+export interface DbcSummary {
+  dbc_id: string;
+  filename: string;
+  version: string;
+  node_count: number;
+  message_count: number;
+  signal_count: number;
+  comment: string;
+}
+
+export interface DbcSignalSchema {
+  name: string;
+  start_bit: number;
+  length: number;
+  byte_order: 'little_endian' | 'big_endian';
+  value_type: 'unsigned' | 'signed' | 'float';
+  scale: number;
+  offset: number;
+  minimum: number | null;
+  maximum: number | null;
+  unit: string;
+  receivers: string[];
+  is_multiplexer: boolean;
+  multiplexer_ids: number[] | null;
+  multiplexer_signal: string | null;
+  spn: number | null;
+  choices: Record<number, string> | null;
+  comment: string;
+}
+
+export interface BitCellOccupant {
+  signal: string;
+  color: string;
+  is_msb: boolean;
+  is_lsb: boolean;
+  mux?: string | null;
+}
+
+export interface BitMatrixData {
+  num_bytes: number;
+  total_bytes: number;
+  cells: BitCellOccupant[][][];
+  signals: {
+    name: string;
+    color: string;
+    byte_order: string;
+    start_bit: number;
+    length: number;
+    msb: number;
+    lsb: number;
+    bits: number[];
+    mux?: string | null;
+  }[];
+}
+
+export interface DbcMessageSchema {
+  frame_id: number;
+  id_hex: string;
+  name: string;
+  dlc: number;
+  is_extended: boolean;
+  is_fd: boolean;
+  protocol: string;
+  pgn: number | null;
+  pgn_hex: string | null;
+  senders: string[];
+  cycle_time: number | null;
+  comment: string;
+  attributes: Record<string, string>;
+  signals: DbcSignalSchema[];
+  bit_matrix: BitMatrixData;
+}
+
+export interface DbcDetail {
+  dbc_id: string;
+  filename: string;
+  version: string;
+  comment: string;
+  attributes: Record<string, string>;
+  nodes: { name: string; comment: string; attributes: Record<string, string> }[];
+  value_tables: { name: string; choices: Record<number, string> }[];
+  messages: DbcMessageSchema[];
+}
+
+export interface TransmitJobInfo {
+  job_id: string;
+  channel: string;
+  arbitration_id: number;
+  id_hex: string;
+  message_name?: string | null;
+  is_extended: boolean;
+  is_fd: boolean;
+  periodic: boolean;
+  period_ms: number;
+  data_hex: string;
+  active: boolean;
+  sent_count: number;
+}
+
+export interface SignalSamplePoint {
+  t: number;
+  v: number;
+}

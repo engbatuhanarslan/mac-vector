@@ -1,0 +1,112 @@
+# Configuration for UXAgent.
+# Override any setting from the command line:
+#   python -m src.simulated_web_agent.main environment.browser.headless=true environment.proxy.enabled=false
+
+# ============================================================================
+# ENVIRONMENT CONFIGURATION
+# ============================================================================
+# Web environment including browser, proxy, and script paths
+environment:
+  # Recording configuration
+  recording:
+    enabled: false                     # Enable screen recording using QuickRecorder
+
+  # Site configurations - mapping of site names to their hostnames
+  # These hostnames will be rewritten to actual IP addresses by the proxy
+  sites:
+    shopping: "${oc.env:MACVECTOR_UI_URL,http://127.0.0.1:8765/}"
+
+  init_script_path: "src/simulated_web_agent/executor/parser/initscript.js"   # Path to JavaScript init script
+  parser_script_path: "src/simulated_web_agent/executor/parser/parser.js"     # Path to JavaScript parser script
+
+  # Browser configuration
+  browser:
+    launch_options:
+      headless: ${oc.decode:${oc.env:HEADLESS,true}}
+      args:
+        - "--no-sandbox"
+        - "--disable-dev-shm-usage"
+        - "--disable-autofill"
+        - "--disable-extensions"
+        - "--disable-background-networking"
+        - "--no-first-run"
+        - "--no-default-browser-check"
+
+    context_options:
+      viewport:
+        width: 1440
+        height: 900
+      device_scale_factor: 1
+      user_agent: null
+      extra_http_headers: null
+      bypass_csp: true
+
+    cache_dir: "./browser_cache"
+    user_data_dir: null
+
+    timeouts:
+      default: 6000
+      page_load_domcontent: 8000
+      page_load_networkidle: 1000
+      element_wait: 1500
+      custom_network_idle: 400
+      container_health_check: 2000
+
+    sleep_after_action: 0.35
+
+  tracing:
+    enabled: false
+    output_path: "trace.zip"
+    screenshots: true
+    snapshots: true
+    sources: true
+
+survey:
+  questionnaire: src/simulated_web_agent/surveys/questionnaire.json
+  memory_dir: src/simulated_web_agent/surveys/memory_trace
+  out_dir: src/simulated_web_agent/surveys/out
+
+llm_provider: "${oc.env:UXAGENT_LLM_PROVIDER,local_automotive}"
+
+# ============================================================================
+# GENERAL SETTINGS
+# ============================================================================
+debug: false           # Enable debug logging and detailed output
+log_level: DEBUG        # Logging level: DEBUG, INFO, WARNING, ERROR
+
+# ============================================================================
+# HYDRA SETTINGS
+# ============================================================================
+# Controls output directory and job behavior
+hydra:
+  run:
+    dir: ./outputs/${now:%Y-%m-%d_%H-%M-%S}  # Timestamped output directory
+  job:
+    chdir: false       # Don't change working directory during execution
+
+
+example_persona: |
+  Persona: Clara
+  Background:
+  Clara is a PhD student in Computer Science at a prestigious university. She is deeply engaged in research focusing on artificial intelligence and machine learning, aiming to contribute to advancements in technology that can benefit society.
+
+  Demographics:
+
+  Age: 28
+  Gender: Female
+  Education: Pursuing a PhD in Computer Science
+  Profession: PhD student
+  Income: $50,000
+
+  Financial Situation:
+  Clara lives on her stipend as a PhD student and is careful with her spending. She prefers to save money for research-related expenses and invest in her academic pursuits.
+
+  Shopping Habits:
+  Clara dislikes shopping and avoids spending much time browsing through products. She prefers straightforward, efficient shopping experiences and often shops online for convenience. When she does shop, she looks for practicality and affordability over style or trendiness.
+  So Clara wants to shop QUICKLY and EFFICIENTLY.
+
+  Professional Life:
+  Clara spends most of her time in academia, attending conferences, working in the lab, and writing papers. Her commitment to her research is her main priority, and she manages her time around her academic responsibilities.
+
+  Personal Style:
+  Clara prefers comfortable, functional clothing, often choosing items that are easy to wear for long hours spent at her desk or in the lab. She wears medium-sized clothing and likes colors that reflect her personality—mostly red, which she finds uplifting and energizing.
