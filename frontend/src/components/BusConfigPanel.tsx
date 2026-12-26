@@ -1,10 +1,18 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
   ChannelConfig,
   DbcSummary,
   EngineStatusSnapshot,
   HardwareInterfaceInfo,
 } from '../types';
+import {
+  getHardwareChannelPlaceholder,
+  getInterfaceModeLabel,
+  getInterfaceShortBadge,
+  isPhysicalHardwareInterface,
+  isStaleVirtualChannelName,
+  summarizeChannelConnection,
+} from '../utils/hardwareDiagnostics';
 
 interface BusConfigPanelProps {
   channels: Record<string, ChannelConfig>;
@@ -36,23 +44,85 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
 }) => {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [deletingDbcId, setDeletingDbcId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string>('');
+  const [rescanning, setRescanning] = useState<boolean>(false);
+  const [feedback, setFeedback] = useState<{ text: string; kind: 'info' | 'ok' | 'warn' | 'error' } | null>(null);
+  const [hwDrafts, setHwDrafts] = useState<Record<string, string>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingTargetChannelRef = useRef<string | undefined>(undefined);
 
   const channelList = Object.values(channels);
+
+  useEffect(() => {
+    setHwDrafts((prev) => {
+      const next = { ...prev };
+      for (const ch of Object.values(channels)) {
+        next[ch.id] = ch.hardware_channel;
+      }
+      return next;
+    });
+  }, [channels]);
 
   const handleFieldChange = async (cfg: ChannelConfig, patch: Partial<ChannelConfig>) => {
     const updated: ChannelConfig = { ...cfg, ...patch };
     setSavingId(cfg.id);
     try {
       await onSaveChannel(updated);
-      setFeedback(`Saved ${cfg.id} configuration (${updated.interface} @ ${updated.bitrate / 1000} kbps)`);
+      const targetDesc = updated.hardware_channel.trim()
+        ? `${updated.interface}:${updated.hardware_channel}`
+        : `${updated.interface} (no device channel selected)`;
+      setFeedback({
+        text: `Saved ${cfg.id}: ${targetDesc} @ ${updated.bitrate / 1000} kbps`,
+        kind: updated.hardware_channel.trim() ? 'ok' : 'warn',
+      });
     } catch (err) {
-      setFeedback(`Error updating ${cfg.id}: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedback({
+        text: `Error updating ${cfg.id}: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
     } finally {
       setSavingId(null);
     }
+  };
+
+  const commitHardwareChannelDraft = async (cfg: ChannelConfig, rawValue?: string) => {
+    const nextVal = (rawValue ?? hwDrafts[cfg.id] ?? cfg.hardware_channel).trim();
+    setHwDrafts((prev) => ({ ...prev, [cfg.id]: nextVal }));
+    if (nextVal === cfg.hardware_channel) return;
+    await handleFieldChange(cfg, { hardware_channel: nextVal });
+  };
+
+  const handleInterfaceSwitch = async (cfg: ChannelConfig, nextIface: string) => {
+    const hwInfo = interfaces.find((x) => x.interface === nextIface);
+    const detected = hwInfo?.detected_channels ?? [];
+
+    let nextHwChannel = '';
+    if (nextIface === 'virtual') {
+      nextHwChannel = isStaleVirtualChannelName(cfg.hardware_channel)
+        ? cfg.hardware_channel
+        : detected[0] || `vcan_bus_${cfg.id.replace(/\D+/g, '') || '1'}`;
+    } else if (detected.length > 0) {
+      // Only keep current channel if it is actually among detected channels for the selected interface;
+      // never carry over vcan_* or another adapter's channel string when switching to physical hardware.
+      nextHwChannel = detected.includes(cfg.hardware_channel) ? cfg.hardware_channel : detected[0];
+    } else {
+      // No channels detected (e.g. PCAN selected when PCBUSB missing or no adapter enumerated):
+      // explicitly clear hardware_channel instead of inheriting vcan_bus_1 or inventing placeholders.
+      nextHwChannel = '';
+    }
+
+    const nextSimProfile: ChannelConfig['simulator_profile'] =
+      nextIface === 'virtual'
+        ? cfg.simulator_profile === 'none'
+          ? 'ev_powertrain'
+          : cfg.simulator_profile
+        : 'none';
+
+    setHwDrafts((prev) => ({ ...prev, [cfg.id]: nextHwChannel }));
+    await handleFieldChange(cfg, {
+      interface: nextIface,
+      hardware_channel: nextHwChannel,
+      simulator_profile: nextSimProfile,
+    });
   };
 
   const handleToggleDbc = async (cfg: ChannelConfig, dbcId: string) => {
@@ -64,13 +134,15 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
     setSavingId(cfg.id);
     try {
       await onSaveChannel({ ...cfg, dbc_ids: nextIds });
-      setFeedback(
-        wasBound
-          ? `Unbound ${dbcName} from ${cfg.id}`
-          : `Bound ${dbcName} to ${cfg.id}`
-      );
+      setFeedback({
+        text: wasBound ? `Unbound ${dbcName} from ${cfg.id}` : `Bound ${dbcName} to ${cfg.id}`,
+        kind: 'info',
+      });
     } catch (err) {
-      setFeedback(`Error updating ${cfg.id} bindings: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedback({
+        text: `Error updating ${cfg.id} bindings: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
     } finally {
       setSavingId(null);
     }
@@ -82,13 +154,17 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
       if (!picked) return;
       try {
         await onUploadDbc(picked.filename, picked.content, targetChannel);
-        setFeedback(
-          targetChannel
+        setFeedback({
+          text: targetChannel
             ? `Imported ${picked.filename} and bound to ${targetChannel}`
-            : `Imported ${picked.filename}`
-        );
+            : `Imported ${picked.filename}`,
+          kind: 'ok',
+        });
       } catch (err) {
-        setFeedback(`Error importing ${picked.filename}: ${err instanceof Error ? err.message : String(err)}`);
+        setFeedback({
+          text: `Error importing ${picked.filename}: ${err instanceof Error ? err.message : String(err)}`,
+          kind: 'error',
+        });
       }
       return;
     }
@@ -104,13 +180,17 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
     try {
       const content = await file.text();
       await onUploadDbc(file.name, content, targetChannel);
-      setFeedback(
-        targetChannel
+      setFeedback({
+        text: targetChannel
           ? `Imported ${file.name} and bound to ${targetChannel}`
-          : `Imported ${file.name}`
-      );
+          : `Imported ${file.name}`,
+        kind: 'ok',
+      });
     } catch (err) {
-      setFeedback(`Error importing ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedback({
+        text: `Error importing ${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
     } finally {
       e.target.value = '';
     }
@@ -120,9 +200,15 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
     const label = sample === 'powertrain_ev' ? 'EV Powertrain DBC' : 'J1939 Fleet DBC';
     try {
       await onLoadSampleDbc(sample, bindChannel);
-      setFeedback(`Reloaded ${label} and bound to ${bindChannel}`);
+      setFeedback({
+        text: `Reloaded ${label} and bound to ${bindChannel}`,
+        kind: 'ok',
+      });
     } catch (err) {
-      setFeedback(`Error loading ${label}: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedback({
+        text: `Error loading ${label}: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
     }
   };
 
@@ -130,20 +216,35 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
     setDeletingDbcId(dbc.dbc_id);
     try {
       await onDeleteDbc(dbc.dbc_id);
-      setFeedback(`Removed ${dbc.filename} from workspace and unbound it from all channels`);
+      setFeedback({
+        text: `Removed ${dbc.filename} from workspace and unbound it from all channels`,
+        kind: 'info',
+      });
     } catch (err) {
-      setFeedback(`Error removing ${dbc.filename}: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedback({
+        text: `Error removing ${dbc.filename}: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
     } finally {
       setDeletingDbcId(null);
     }
   };
 
   const handleRescanHardware = async () => {
+    setRescanning(true);
     try {
       await onRefreshHardware();
-      setFeedback('Rescanned USB / Serial CAN hardware interfaces');
+      setFeedback({
+        text: 'Rescanned macOS python-can drivers and detected adapter channels.',
+        kind: 'ok',
+      });
     } catch (err) {
-      setFeedback(`Error scanning hardware: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedback({
+        text: `Error scanning hardware: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    } finally {
+      setRescanning(false);
     }
   };
 
@@ -162,15 +263,34 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
       dbc_ids: [],
       simulator_profile: 'mixed',
     });
-    setFeedback(`Added channel ${newId}`);
+    setFeedback({ text: `Added virtual channel ${newId}`, kind: 'ok' });
   };
 
+  const pcanInfo = interfaces.find((i) => i.interface === 'pcan');
+  const activePhysicalChannels = channelList.filter(
+    (c) => c.enabled && isPhysicalHardwareInterface(c.interface)
+  );
+  const activeVirtualChannels = channelList.filter(
+    (c) => c.enabled && !isPhysicalHardwareInterface(c.interface)
+  );
+
   return (
-    <section className="panel" aria-label="Bus and Hardware Configuration">
+    <section className="panel bus-config" aria-label="Bus and Hardware Configuration">
       <div className="panel-header">
         <div className="panel-title-group">
           <h2 className="panel-title">Bus & Hardware Configuration Manager</h2>
           <span className="badge badge-sky">macOS python-can Drivers</span>
+          {activePhysicalChannels.length > 0 ? (
+            <span className="badge badge-teal">
+              {activePhysicalChannels.length} Physical Bus Configured
+            </span>
+          ) : (
+            <span className="badge badge-amber">
+              {activeVirtualChannels.some((c) => c.interface === 'udp_multicast')
+                ? 'Network bridge enabled'
+                : activeVirtualChannels.length ? 'Virtual only' : 'All channels disabled'}
+            </span>
+          )}
         </div>
         <div className="panel-toolbar">
           <button
@@ -193,9 +313,10 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
             id="btn-refresh-hardware"
             type="button"
             className="btn btn-xs"
+            disabled={rescanning}
             onClick={handleRescanHardware}
           >
-            Rescan USB / Serial Hardware
+            {rescanning ? 'Scanning...' : 'Rescan USB / Serial Hardware'}
           </button>
           <button
             id="btn-load-sample-ev"
@@ -226,10 +347,83 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
 
       <div className="panel-body" style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {feedback && (
-          <div role="status" className="notice-banner">
-            {feedback}
+          <div
+            role="status"
+            className={`notice-banner ${
+              feedback.kind === 'error'
+                ? 'notice-banner-error'
+                : feedback.kind === 'warn'
+                ? 'notice-banner-warn'
+                : feedback.kind === 'ok'
+                ? 'notice-banner-ok'
+                : ''
+            }`}
+          >
+            {feedback.text}
           </div>
         )}
+
+        {/* Quick Hardware vs Simulation Readiness Summary (including PEAK PCAN-USB / PCBUSB diagnostics) */}
+        <div
+          className="dbc-inventory-card"
+          aria-label="Hardware and Bus Mode Diagnostics"
+          style={{ gap: '8px' }}
+        >
+          <div className="dbc-inventory-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <h3 className="section-heading">Bus Mode & Adapter Diagnostics</h3>
+              <span className={`badge ${status.running ? 'badge-emerald' : 'badge-amber'}`}>
+                {status.running ? 'ENGINE RUNNING' : 'ENGINE STOPPED'}
+              </span>
+              <span className="text-muted-xs">
+                Enabled buses: {activePhysicalChannels.length} physical · {activeVirtualChannels.length} virtual/bridge
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={rescanning}
+              onClick={handleRescanHardware}
+            >
+              {rescanning ? 'Scanning...' : '↻ Refresh Adapter Detection'}
+            </button>
+          </div>
+
+          {pcanInfo && (
+            <div
+              className={`diag-callout ${
+                !pcanInfo.driver_available
+                  ? 'diag-callout-error'
+                  : pcanInfo.detected_channels.length === 0
+                  ? 'diag-callout-warn'
+                  : 'diag-callout-ok'
+              }`}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <strong className="mono">PEAK PCAN-USB (pcan)</strong>
+                <span className={`badge ${pcanInfo.driver_available ? 'badge-emerald' : 'badge-coral'}`}>
+                  {pcanInfo.driver_available ? 'PCBUSB Driver Library Loaded' : 'PCBUSB Unavailable'}
+                </span>
+                <span
+                  className={`badge ${
+                    pcanInfo.detected_channels.length > 0 ? 'badge-sky' : 'badge-amber'
+                  }`}
+                >
+                  {pcanInfo.detected_channels.length > 0
+                    ? `Detected: ${pcanInfo.detected_channels.join(', ')}`
+                    : '0 PCAN Channels Detected'}
+                </span>
+              </div>
+              <div>
+                {!pcanInfo.driver_available
+                  ? 'USB detection alone is insufficient. Install or repair MacCAN PCBUSB, then rescan.'
+                  : pcanInfo.detected_channels.length === 0
+                  ? pcanInfo.notes
+                  : 'Select a channel and verify its bitrate before starting measurement. Check Rx for incoming frames.'}
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* Dedicated Loaded DBC Databases Inventory */}
         <div className="dbc-inventory-card" aria-label="Loaded DBC Databases">
@@ -343,19 +537,34 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
         </div>
 
         {/* Per-Channel Hardware & DBC Configuration Cards */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: '14px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 430px), 1fr))', gap: '14px' }}>
           {channelList.map((cfg) => {
             const st = status.channels[cfg.id];
             const selectedHw = interfaces.find((i) => i.interface === cfg.interface);
+            const detectedChannels = selectedHw?.detected_channels ?? [];
             const boundDbcs = dbcs.filter((d) => cfg.dbc_ids.includes(d.dbc_id));
             const unboundDbcs = dbcs.filter((d) => !cfg.dbc_ids.includes(d.dbc_id));
+            const modeBadge = getInterfaceShortBadge(cfg);
+            const connSummary = summarizeChannelConnection(cfg, status, st);
+            const isPhysical = isPhysicalHardwareInterface(cfg.interface);
+            const hasStaleVirtualName =
+              cfg.interface !== 'virtual' && isStaleVirtualChannelName(cfg.hardware_channel);
+            const draftValue = hwDrafts[cfg.id] ?? cfg.hardware_channel;
+            const isCurrentDetected =
+              Boolean(cfg.hardware_channel.trim()) && detectedChannels.includes(cfg.hardware_channel);
 
             return (
               <div
                 key={cfg.id}
                 style={{
                   background: 'var(--bg-canvas)',
-                  border: '1px solid var(--border-default)',
+                  border: `1px solid ${
+                    st?.status === 'error' || hasStaleVirtualName
+                      ? 'hsla(4, 80%, 58%, 0.45)'
+                      : isPhysical && cfg.enabled
+                      ? 'hsla(174, 72%, 46%, 0.4)'
+                      : 'var(--border-default)'
+                  }`,
                   borderRadius: 'var(--radius-md)',
                   padding: '14px',
                   display: 'flex',
@@ -363,15 +572,14 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                   gap: '12px',
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                     <strong className="card-title mono">{cfg.id}</strong>
-                    <span
-                      className={`badge ${
-                        st?.status === 'connected' ? 'badge-emerald' : st?.status === 'error' ? 'badge-coral' : ''
-                      }`}
-                    >
-                      {st?.status?.toUpperCase() || 'DISCONNECTED'}
+                    <span className={`badge ${modeBadge.badgeClass}`} title={getInterfaceModeLabel(cfg)}>
+                      {getInterfaceModeLabel(cfg)}
+                    </span>
+                    <span className={`badge ${connSummary.badgeClass}`}>
+                      {connSummary.stateLabel}
                     </span>
                     {savingId === cfg.id && <span className="badge badge-amber">Applying...</span>}
                   </div>
@@ -379,12 +587,55 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                     <input
                       id={`chk-enable-${cfg.id}`}
                       type="checkbox"
+                      disabled={status.running && isPhysical && !cfg.enabled}
                       checked={cfg.enabled}
                       onChange={(e) => handleFieldChange(cfg, { enabled: e.target.checked })}
                     />
                     Channel Enabled
                   </label>
                 </div>
+
+                {/* Clear diagnostic callouts for driver / detection / connection errors */}
+                {st?.status === 'error' && (
+                  <div className="diag-callout diag-callout-error" role="alert">
+                    <strong>Connection Error on {cfg.id} ({cfg.interface}):</strong>
+                    <span className="mono">{st.error_message || 'Failed to open python-can transport.'}</span>
+                    {selectedHw && !selectedHw.driver_available && (
+                      <span>Driver missing: {selectedHw.notes}</span>
+                    )}
+                  </div>
+                )}
+
+                {selectedHw && !selectedHw.driver_available && st?.status !== 'error' && (
+                  <div className="diag-callout diag-callout-error" role="status">
+                    <strong>Driver Unavailable for {selectedHw.interface}:</strong>
+                    <span>{selectedHw.notes || 'Required native driver library is not installed on this Mac.'}</span>
+                  </div>
+                )}
+
+                {selectedHw &&
+                  selectedHw.driver_available &&
+                  st?.status !== 'connected' &&
+                  isPhysical &&
+                  detectedChannels.length === 0 && (
+                    <div className="diag-callout diag-callout-warn" role="status">
+                      <strong>No {selectedHw.interface} Adapter Channels Detected:</strong>
+                      <span>
+                        Driver library is available, but 0 device channels were enumerated. Plug in the adapter and click{' '}
+                        <strong>Rescan USB / Serial Hardware</strong>, or enter a manual channel identifier below.
+                      </span>
+                    </div>
+                  )}
+
+                {hasStaleVirtualName && (
+                  <div className="diag-callout diag-callout-error" role="alert">
+                    <strong>Invalid Virtual Channel Name on Physical Interface:</strong>
+                    <span>
+                      <code className="mono">{cfg.hardware_channel}</code> is a virtual simulator channel name and cannot
+                      open <code className="mono">{cfg.interface}</code>. Clear or select a real device channel.
+                    </span>
+                  </div>
+                )}
 
                 <div className="form-grid">
                   <div className="form-field">
@@ -393,40 +644,101 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       id={`sel-interface-${cfg.id}`}
                       name={`${cfg.id}_interface`}
                       className="select"
+                      disabled={status.running || savingId === cfg.id}
+                      aria-describedby={status.running ? 'interface-help-' + cfg.id : undefined}
                       value={cfg.interface}
-                      onChange={(e) => {
-                        const nextIface = e.target.value;
-                        const hwInfo = interfaces.find((x) => x.interface === nextIface);
-                        handleFieldChange(cfg, {
-                          interface: nextIface,
-                          hardware_channel: hwInfo?.detected_channels[0] || cfg.hardware_channel,
-                          simulator_profile: nextIface === 'virtual' ? cfg.simulator_profile : 'none',
-                        });
-                      }}
+                      onChange={(e) => handleInterfaceSwitch(cfg, e.target.value)}
                     >
-                      {interfaces.map((hw) => (
-                        <option key={hw.interface} value={hw.interface}>
-                          {hw.interface} — {hw.title}
-                        </option>
-                      ))}
+                      {interfaces.map((hw) => {
+                        const detLabel =
+                          hw.interface === 'virtual'
+                            ? 'Sim / Loopback'
+                            : !hw.driver_available
+                            ? 'Driver missing'
+                            : hw.detected_channels.length > 0
+                            ? `${hw.detected_channels.length} detected`
+                            : '0 detected';
+                        return (
+                          <option key={hw.interface} value={hw.interface}>
+                            {hw.interface} — {hw.title} [{detLabel}]
+                          </option>
+                        );
+                      })}
                     </select>
+                    {status.running && <span className="text-muted-xs" id={`interface-help-${cfg.id}`}>Stop measurement to change the interface.</span>}
                   </div>
 
                   <div className="form-field">
-                    <label htmlFor={`inp-hw-chan-${cfg.id}`}>Adapter / Device Channel</label>
-                    <input
-                      id={`inp-hw-chan-${cfg.id}`}
-                      name={`${cfg.id}_hardware_channel`}
-                      className="input mono"
-                      list={`list-hw-${cfg.id}`}
-                      value={cfg.hardware_channel}
-                      onChange={(e) => handleFieldChange(cfg, { hardware_channel: e.target.value })}
-                    />
+                    <label htmlFor={`inp-hw-chan-${cfg.id}`}>
+                      Adapter / Device Channel{' '}
+                      {cfg.interface !== 'virtual' && (
+                        <span className="mono" style={{ color: isCurrentDetected ? 'var(--accent-emerald)' : 'var(--accent-amber)' }}>
+                          ({detectedChannels.length > 0 ? `${detectedChannels.length} detected` : 'none detected'})
+                        </span>
+                      )}
+                    </label>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <input
+                        id={`inp-hw-chan-${cfg.id}`}
+                        name={`${cfg.id}_hardware_channel`}
+                        className="input mono"
+                        style={{ flex: 1 }}
+                        disabled={savingId === cfg.id || (status.running && isPhysical)}
+                        list={`list-hw-${cfg.id}`}
+                        placeholder={getHardwareChannelPlaceholder(cfg.interface)}
+                        value={draftValue}
+                        onChange={(e) =>
+                          setHwDrafts((prev) => ({ ...prev, [cfg.id]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            void commitHardwareChannelDraft(cfg);
+                          }
+                        }}
+                      />
+                      {draftValue.trim() !== cfg.hardware_channel && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-xs"
+                          disabled={savingId === cfg.id || (status.running && isPhysical)}
+                          onClick={() => void commitHardwareChannelDraft(cfg)}
+                        >
+                          Apply
+                        </button>
+                      )}
+                    </div>
                     <datalist id={`list-hw-${cfg.id}`}>
-                      {(selectedHw?.detected_channels || []).map((ch) => (
+                      {detectedChannels.map((ch) => (
                         <option key={ch} value={ch} />
                       ))}
                     </datalist>
+                    {detectedChannels.length > 0 ? (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', marginTop: '2px' }}>
+                        <span className="text-muted-xs">Detected:</span>
+                        {detectedChannels.map((ch) => (
+                          <button
+                            key={ch}
+                            disabled={savingId === cfg.id || (status.running && isPhysical)}
+                            type="button"
+                            className={`dbc-chip ${cfg.hardware_channel === ch ? 'dbc-chip-active' : 'dbc-chip-inactive'}`}
+                            style={{ padding: '1px 6px' }}
+                            onClick={() => {
+                              setHwDrafts((prev) => ({ ...prev, [cfg.id]: ch }));
+                              void handleFieldChange(cfg, { hardware_channel: ch });
+                            }}
+                            title={`Use detected channel ${ch} on ${cfg.id}`}
+                          >
+                            {ch}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted-xs">
+                        {selectedHw && !selectedHw.driver_available
+                          ? 'No channels detected (driver library missing).'
+                          : 'No hardware channels detected for this interface.'}
+                      </span>
+                    )}
                   </div>
 
                   <div className="form-field">
@@ -435,6 +747,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       id={`sel-bitrate-${cfg.id}`}
                       name={`${cfg.id}_bitrate`}
                       className="select mono"
+                      disabled={status.running && isPhysical}
                       value={cfg.bitrate}
                       onChange={(e) => handleFieldChange(cfg, { bitrate: Number(e.target.value) })}
                     >
@@ -468,6 +781,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       <input
                         id={`chk-fd-${cfg.id}`}
                         type="checkbox"
+                        disabled={status.running && isPhysical}
                         checked={cfg.fd}
                         onChange={(e) => handleFieldChange(cfg, { fd: e.target.checked })}
                       />
@@ -475,7 +789,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                         id={`sel-fd-bitrate-${cfg.id}`}
                         name={`${cfg.id}_fd_bitrate`}
                         className="select mono"
-                        disabled={!cfg.fd}
+                        disabled={!cfg.fd || (status.running && isPhysical)}
                         value={cfg.data_bitrate}
                         onChange={(e) => handleFieldChange(cfg, { data_bitrate: Number(e.target.value) })}
                       >
@@ -488,7 +802,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                     </div>
                   </div>
 
-                  {cfg.interface === 'virtual' && (
+                  {cfg.interface === 'virtual' ? (
                     <div className="form-field">
                       <label htmlFor={`sel-sim-${cfg.id}`}>Built-in Virtual Traffic Simulator</label>
                       <select
@@ -507,6 +821,25 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                         <option value="mixed">Mixed EV + SAE J1939 Traffic</option>
                         <option value="none">Silent Virtual Bus (Manual Transmit Only)</option>
                       </select>
+                    </div>
+                  ) : (
+                    <div className="form-field">
+                      <label>Traffic Source</label>
+                      <div
+                        className="mono text-xs"
+                        style={{
+                          height: '29px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          padding: '0 9px',
+                          borderRadius: 'var(--radius-sm)',
+                          background: 'var(--bg-input)',
+                          border: '1px solid var(--border-subtle)',
+                          color: 'var(--accent-teal)',
+                        }}
+                      >
+                        Simulator OFF · Live {cfg.interface} Bus Only
+                      </div>
                     </div>
                   )}
                 </div>
@@ -577,19 +910,43 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                   )}
                 </div>
 
+                {/* Per-Channel Live Telemetry Counters (Rx vs Tx vs Errors) */}
                 <div
-                  className="mono text-muted-xs"
+                  className="diag-grid mono"
                   style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
                     paddingTop: '8px',
                     borderTop: '1px solid var(--border-subtle)',
                   }}
                 >
-                  <span>Rx: {st?.rx_count ?? 0}</span>
-                  <span>Tx: {st?.tx_count ?? 0}</span>
-                  <span>Bus Load: {(st?.bus_load_pct ?? 0).toFixed(2)}%</span>
-                  <span>Errors: {st?.error_count ?? 0}</span>
+                  <div className="diag-kv">
+                    <span className="diag-kv-label">Rx Frames (In)</span>
+                    <span className="diag-kv-val" style={{ color: 'var(--accent-sky)' }}>
+                      {st?.rx_count ?? 0}
+                    </span>
+                  </div>
+                  <div className="diag-kv" title="Frames handed to python-can send() during this measurement">
+                    <span className="diag-kv-label">Tx Dispatched</span>
+                    <span className="diag-kv-val" style={{ color: 'var(--accent-amber)' }}>
+                      {st?.tx_count ?? 0}
+                    </span>
+                  </div>
+                  <div className="diag-kv">
+                    <span className="diag-kv-label">Rate / Bus Load</span>
+                    <span className="diag-kv-val">
+                      {st?.fps ?? 0} fps · {(st?.bus_load_pct ?? 0).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="diag-kv">
+                    <span className="diag-kv-label">Error Frames</span>
+                    <span
+                      className="diag-kv-val"
+                      style={{
+                        color: (st?.error_count ?? 0) > 0 ? 'var(--accent-coral)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {st?.error_count ?? 0}
+                    </span>
+                  </div>
                 </div>
               </div>
             );
@@ -599,40 +956,70 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
         {/* Detected macOS Hardware Matrix */}
         <div>
           <h3 className="section-heading" style={{ margin: '4px 0 8px 0', color: 'var(--text-secondary)' }}>
-            macOS Hardware & Driver Readiness Matrix (Apple Silicon & Intel — Zero Vector XL DLL Dependency)
+            Hardware and driver status
           </h3>
-          <table className="data-table">
+          <table className="data-table hardware-table">
             <thead>
               <tr>
                 <th>Interface</th>
+                <th>Bus Type</th>
                 <th>Adapter Family</th>
                 <th>macOS Native</th>
-                <th>Driver Status</th>
+                <th>Driver Library</th>
                 <th>Detected Channels</th>
-                <th>Notes</th>
+                <th>Diagnostic Notes</th>
               </tr>
             </thead>
             <tbody>
-              {interfaces.map((hw) => (
-                <tr key={hw.interface}>
-                  <td className="mono">
-                    <strong>{hw.interface}</strong>
-                  </td>
-                  <td>{hw.title}</td>
-                  <td>
-                    <span className={`badge ${hw.macos_supported ? 'badge-emerald' : ''}`}>
-                      {hw.macos_supported ? 'macOS Native' : 'Bridge / VM'}
-                    </span>
-                  </td>
-                  <td>
-                    <span className={`badge ${hw.driver_available ? 'badge-sky' : 'badge-amber'}`}>
-                      {hw.driver_available ? 'Ready' : 'Optional Driver'}
-                    </span>
-                  </td>
-                  <td className="mono">{hw.detected_channels.join(', ')}</td>
-                  <td style={{ color: 'var(--text-muted)' }}>{hw.notes}</td>
-                </tr>
-              ))}
+              {interfaces.map((hw) => {
+                const isVirtual = hw.interface === 'virtual';
+                const isBridge = hw.interface === 'udp_multicast';
+                const hasDetected = hw.detected_channels.length > 0;
+
+                return (
+                  <tr key={hw.interface}>
+                    <td className="mono">
+                      <strong>{hw.interface}</strong>
+                    </td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          isVirtual ? 'badge-sky' : isBridge ? 'badge-amber' : 'badge-teal'
+                        }`}
+                      >
+                        {isVirtual ? 'Simulation' : isBridge ? 'UDP Bridge' : 'Physical HW'}
+                      </span>
+                    </td>
+                    <td>{hw.title}</td>
+                    <td>
+                      <span className={`badge ${hw.macos_supported ? 'badge-emerald' : ''}`}>
+                        {hw.macos_supported ? 'macOS Native' : 'Bridge / VM'}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={`badge ${hw.driver_available ? 'badge-emerald' : 'badge-coral'}`}>
+                        {hw.driver_available ? 'Loaded / Ready' : 'Missing Driver'}
+                      </span>
+                    </td>
+                    <td className="mono">
+                      {isVirtual ? (
+                        <span style={{ color: 'var(--accent-sky)' }}>
+                          {hw.detected_channels.join(', ') || 'virtual loopback'}
+                        </span>
+                      ) : hasDetected ? (
+                        <span style={{ color: 'var(--accent-emerald)' }}>
+                          {hw.detected_channels.join(', ')}
+                        </span>
+                      ) : (
+                        <span style={{ color: 'var(--text-muted)' }}>None detected (0)</span>
+                      )}
+                    </td>
+                    <td style={{ color: hw.driver_available ? 'var(--text-secondary)' : 'var(--accent-amber)', whiteSpace: 'normal' }}>
+                      {hw.notes || '—'}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

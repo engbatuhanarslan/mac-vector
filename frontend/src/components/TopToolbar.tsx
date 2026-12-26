@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
+import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
 
 export type WorkspaceTab =
   | 'trace'
@@ -70,12 +71,31 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             const isConnected = st?.status === 'connected' && status.running;
             const load = st?.bus_load_pct ?? 0;
             const loadClass = load > 75 ? 'high' : load > 40 ? 'warn' : '';
+            const modeBadge = getInterfaceShortBadge(cfg);
+            const pillTitle = [
+              `${cfg.id}: ${cfg.interface} (${cfg.hardware_channel || 'no device channel'})`,
+              !cfg.enabled
+                ? 'Disabled'
+                : !status.running
+                ? 'Measurement stopped'
+                : st?.status === 'error'
+                ? `Error: ${st.error_message || 'Connection failed'}`
+                : st?.status || 'disconnected',
+              `Rx ${st?.rx_count ?? 0} · Tx ${st?.tx_count ?? 0}`,
+            ].join(' — ');
             return (
-              <div key={cfg.id} className="channel-pill" id={`telemetry-pill-${cfg.id}`}>
+              <div
+                key={cfg.id}
+                className="channel-pill"
+                id={`telemetry-pill-${cfg.id}`}
+                title={pillTitle}
+                style={{ opacity: cfg.enabled ? 1 : 0.58 }}
+              >
                 <span
                   className={`status-dot ${isConnected ? 'live' : st?.status === 'error' ? 'error' : ''}`}
                 />
                 <strong className="mono">{cfg.id}</strong>
+                <span className={`badge ${modeBadge.badgeClass}`}>{modeBadge.label}</span>
                 <span className="mono" style={{ color: 'var(--text-muted)' }}>
                   {Math.round(cfg.bitrate / 1000)}k
                 </span>
@@ -87,7 +107,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 </div>
                 <span className="mono">{load.toFixed(1)}%</span>
                 <span className="mono" style={{ color: 'var(--text-secondary)' }}>
-                  {st?.fps ?? 0} fps
+                  Rx {st?.rx_count ?? 0} / Tx {st?.tx_count ?? 0}
                 </span>
                 <span
                   className="mono"

@@ -6,12 +6,109 @@ import type {
   EngineStatusSnapshot,
   TransmitJobInfo,
 } from '../types';
+import {
+  getInterfaceModeLabel,
+  getInterfaceShortBadge,
+  isPhysicalHardwareInterface,
+  summarizeChannelConnection,
+} from '../utils/hardwareDiagnostics';
 
 interface TransmitReplayProps {
   channels: Record<string, ChannelConfig>;
   dbcDetails: Record<string, DbcDetail>;
   status: EngineStatusSnapshot;
   onStatusChange: () => Promise<void>;
+  onOpenBusConfig?: () => void;
+}
+
+interface ParsedRawFrameValidation {
+  valid: boolean;
+  arbitrationId: number | null;
+  normalizedHexPayload: string;
+  byteCount: number;
+  idError: string | null;
+  payloadError: string | null;
+}
+
+function validateRawFrameInputs(
+  rawIdText: string,
+  isExtended: boolean,
+  isFd: boolean,
+  channelAllowsFd: boolean,
+  rawHexText: string
+): ParsedRawFrameValidation {
+  const trimmedId = rawIdText.trim();
+  let arbitrationId: number | null = null;
+  let idError: string | null = null;
+
+  if (!trimmedId) {
+    idError = 'Enter a CAN Arbitration ID (e.g. 0x123 or 291).';
+  } else if (/^0x[0-9a-f]+$/i.test(trimmedId)) {
+    arbitrationId = Number.parseInt(trimmedId.slice(2), 16);
+  } else if (/^\d+$/.test(trimmedId)) {
+    arbitrationId = Number.parseInt(trimmedId, 10);
+  } else {
+    idError = `Invalid CAN ID "${trimmedId}". Use hex with 0x prefix (e.g. 0x123) or decimal digits (e.g. 291).`;
+  }
+
+  if (arbitrationId !== null) {
+    const maxId = isExtended ? 0x1fffffff : 0x7ff;
+    if (!Number.isSafeInteger(arbitrationId) || arbitrationId < 0) {
+      idError = 'CAN ID must be a non-negative integer.';
+      arbitrationId = null;
+    } else if (arbitrationId > maxId) {
+      idError = isExtended
+        ? `Extended 29-bit CAN ID cannot exceed 0x1FFFFFFF (got 0x${arbitrationId.toString(16).toUpperCase()}).`
+        : `Standard 11-bit CAN ID cannot exceed 0x7FF (got 0x${arbitrationId.toString(16).toUpperCase()}). Enable "29-bit Ext" for extended IDs.`;
+      arbitrationId = null;
+    }
+  }
+
+  const trimmedPayload = rawHexText.trim();
+  let payloadError: string | null = null;
+  let normalizedHexPayload = '';
+  let byteCount = 0;
+
+  if (isFd && !channelAllowsFd) {
+    payloadError = 'Target channel has CAN FD disabled. Enable CAN FD on the channel in Bus & Hardware Config or uncheck CAN FD.';
+  }
+
+  if (trimmedPayload.length > 0) {
+    const tokens = trimmedPayload
+      .replace(/,/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((tok) => (tok.toLowerCase().startsWith('0x') ? tok.slice(2) : tok));
+
+    const joined = tokens.join('');
+    if (!tokens.length || tokens.some((token) => !/^[0-9a-fA-F]+$/.test(token))) {
+      payloadError = 'Payload must contain valid hexadecimal characters (0-9, A-F) separated by spaces.';
+    } else if (tokens.some((token) => token.length % 2 !== 0)) {
+      payloadError = 'Hex payload must have an even number of hex digits (2 hex digits per byte).';
+    } else {
+      const bytes: string[] = [];
+      for (let i = 0; i < joined.length; i += 2) {
+        bytes.push(joined.slice(i, i + 2).toUpperCase());
+      }
+      byteCount = bytes.length;
+      normalizedHexPayload = bytes.join(' ');
+      const maxBytes = isFd ? 64 : 8;
+      if (byteCount > maxBytes) {
+        payloadError = isFd
+          ? `CAN FD payload cannot exceed 64 bytes (currently ${byteCount} bytes).`
+          : `Classic CAN payload cannot exceed 8 bytes (currently ${byteCount} bytes). Enable "CAN FD" for up to 64 bytes.`;
+      }
+    }
+  }
+
+  return {
+    valid: idError === null && payloadError === null && arbitrationId !== null,
+    arbitrationId,
+    normalizedHexPayload,
+    byteCount,
+    idError,
+    payloadError,
+  };
 }
 
 export const TransmitReplay: React.FC<TransmitReplayProps> = ({
@@ -19,6 +116,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   dbcDetails,
   status,
   onStatusChange,
+  onOpenBusConfig,
 }) => {
   const [txChannel, setTxChannel] = useState<string>('CAN1');
   const [txMode, setTxMode] = useState<'signals' | 'raw'>('signals');
@@ -29,10 +127,18 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   const [rawExtended, setRawExtended] = useState<boolean>(false);
   const [rawFd, setRawFd] = useState<boolean>(false);
   const [rawDataHex, setRawDataHex] = useState<string>('11 22 33 44 55 66 77 88');
-  const [periodic, setPeriodic] = useState<boolean>(true);
+
+  // Default to Single-Shot (periodic = false) to prevent unintended cyclic bus flooding
+  const [periodic, setPeriodic] = useState<boolean>(false);
   const [periodMs, setPeriodMs] = useState<number>(100);
+  const [physicalTxConfirmed, setPhysicalTxConfirmed] = useState<boolean>(false);
+  const [sending, setSending] = useState<boolean>(false);
+
   const [jobs, setJobs] = useState<TransmitJobInfo[]>([]);
-  const [txNotice, setTxNotice] = useState<string>('');
+  const [txNotice, setTxNotice] = useState<{
+    text: string;
+    kind: 'info' | 'ok' | 'warn' | 'error';
+  } | null>(null);
 
   // Logging & Replay state
   const [logFormat, setLogFormat] = useState<'asc' | 'blf' | 'csv'>('asc');
@@ -42,13 +148,33 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   >([]);
   const [replaySpeed, setReplaySpeed] = useState<number>(1.0);
 
-  const currentDbc = dbcDetails[selectedDbcId] || Object.values(dbcDetails)[0];
+  // Keep txChannel pointing at an existing channel if channel map changes
+  useEffect(() => {
+    const channelKeys = Object.keys(channels);
+    if (channelKeys.length > 0 && !channels[txChannel]) {
+      setTxChannel(channelKeys[0]);
+    }
+  }, [channels, txChannel]);
+
+  const targetCfg = channels[txChannel];
+  const targetStats = status.channels[txChannel];
+  const targetConn = summarizeChannelConnection(targetCfg, status, targetStats);
+  const isPhysicalTarget = targetCfg ? isPhysicalHardwareInterface(targetCfg.interface) : false;
+
+  const availableDbcs = useMemo(() => Object.values(dbcDetails), [dbcDetails]);
+  const currentDbc = dbcDetails[selectedDbcId] || availableDbcs[0] || null;
+
+  const encodableMessages = useMemo(() => {
+    if (!currentDbc) return [];
+    return currentDbc.messages.filter((m) => m.dlc <= 8 || m.is_fd);
+  }, [currentDbc]);
+
   const selectedMsg = useMemo(() => {
-    if (!currentDbc) return null;
+    if (!currentDbc || encodableMessages.length === 0) return null;
     return (
-      currentDbc.messages.find((m) => m.frame_id === selectedFrameId) || currentDbc.messages[0]
+      encodableMessages.find((m) => m.frame_id === selectedFrameId) || encodableMessages[0]
     );
-  }, [currentDbc, selectedFrameId]);
+  }, [currentDbc, encodableMessages, selectedFrameId]);
 
   useEffect(() => {
     if (!selectedMsg) return;
@@ -78,76 +204,237 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  const handleTransmit = async (forceSingleShot?: boolean) => {
-    const isPeriodic = forceSingleShot ? false : periodic;
+  const rawValidation = useMemo(
+    () =>
+      validateRawFrameInputs(
+        rawIdHex,
+        rawExtended,
+        rawFd,
+        Boolean(targetCfg?.fd),
+        rawDataHex
+      ),
+    [rawIdHex, rawExtended, rawFd, targetCfg?.fd, rawDataHex]
+  );
+
+  // Confirmation applies only to this connection, frame and schedule.
+  useEffect(() => {
+    setPhysicalTxConfirmed(false);
+  }, [
+    txChannel, targetCfg?.interface, targetCfg?.hardware_channel, targetCfg?.bitrate,
+    targetCfg?.fd, targetCfg?.data_bitrate, targetConn.canTransmit, periodic, periodMs,
+    txMode, selectedDbcId, selectedFrameId, signalInputs, rawIdHex, rawExtended, rawFd, rawDataHex,
+  ]);
+
+  const validPeriodMs = Number.isInteger(periodMs) && periodMs >= 10 && periodMs <= 60000;
+
+  const signalsModeError = useMemo(() => {
+    if (txMode !== 'signals') return null;
+    if (!currentDbc) {
+      return 'No DBC database is loaded. Load a .dbc file first or explicitly switch to Raw Hex Mode.';
+    }
+    if (!selectedMsg) {
+      return `Selected DBC (${currentDbc.filename}) has no encodable CAN messages.`;
+    }
+    if (selectedMsg.is_fd && targetCfg && !targetCfg.fd) {
+      return `Message "${selectedMsg.name}" requires CAN FD, which is disabled on ${txChannel}.`;
+    }
+    for (const [sigName, val] of Object.entries(signalInputs)) {
+      if (!Number.isFinite(val)) {
+        return `Signal "${sigName}" has an invalid numeric value.`;
+      }
+    }
+    return null;
+  }, [txMode, currentDbc, selectedMsg, signalInputs, targetCfg, txChannel]);
+
+  const preflightBlocker = useMemo(() => {
+    if (!targetConn.canTransmit) {
+      return targetConn.reasonIfBlocked || 'Target channel is not ready for transmission.';
+    }
+    if (txMode === 'signals' && signalsModeError) {
+      return signalsModeError;
+    }
+    if (txMode === 'raw' && !rawValidation.valid) {
+      return rawValidation.idError || rawValidation.payloadError || 'Invalid raw CAN frame fields.';
+    }
+    if (periodic && !validPeriodMs) {
+      return 'Cycle period must be between 10 ms and 60,000 ms for periodic transmission.';
+    }
+    if (isPhysicalTarget && !physicalTxConfirmed) {
+      return `Confirm physical CAN bus transmission to ${txChannel} (${targetCfg?.interface}:${targetCfg?.hardware_channel}) below before sending.`;
+    }
+    return null;
+  }, [
+    targetConn,
+    txMode,
+    signalsModeError,
+    rawValidation,
+    periodic,
+    validPeriodMs,
+    isPhysicalTarget,
+    physicalTxConfirmed,
+    txChannel,
+    targetCfg,
+  ]);
+
+  const handleTransmit = async (forcePeriodic?: boolean) => {
+    const isPeriodic = forcePeriodic !== undefined ? forcePeriodic : periodic;
+
+    if (sending || preflightBlocker || (isPhysicalTarget && isPeriodic !== periodic)) return;
+
+    const targetLabel = `${txChannel} (${targetCfg.interface}:${targetCfg.hardware_channel})`;
+    const wireDisclaimer = isPhysicalTarget ? 'Delivery on the bus is unconfirmed.' : '';
+
+    setSending(true);
     try {
-      if (txMode === 'signals' && currentDbc && selectedMsg) {
+      if (txMode === 'signals') {
+        // Strict Signal Mode: NEVER silently fall back to raw hex transmission
+        if (!currentDbc || !selectedMsg || signalsModeError) {
+          setTxNotice({
+            text: `Transmit blocked in DBC Signals Mode: ${
+              signalsModeError || 'Select a valid DBC database and message before sending.'
+            }`,
+            kind: 'error',
+          });
+          return;
+        }
+
         const res = await api.sendTransmit({
           channel: txChannel,
           arbitration_id: selectedMsg.frame_id,
           is_extended: selectedMsg.is_extended,
           is_fd: selectedMsg.is_fd,
           periodic: isPeriodic,
-          period_ms: periodMs,
+          period_ms: isPeriodic ? periodMs : 100,
           mode: 'signals',
           dbc_id: currentDbc.dbc_id,
           signal_values: signalInputs,
         });
-        setTxNotice(
-          isPeriodic
-            ? `Started periodic TX: ${selectedMsg.name} (${res.id_hex}) every ${periodMs} ms on ${txChannel}`
-            : `Sent single-shot frame: ${selectedMsg.name} (${res.id_hex}) [${res.data_hex}]`
-        );
+
+        setTxNotice({
+          text: isPeriodic
+            ? `Periodic TX requested on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) every ${periodMs} ms. ${wireDisclaimer}`
+            : `Single-shot TX queued on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
+          kind: 'ok',
+        });
       } else {
-        const parsedId = rawIdHex.trim().toLowerCase().startsWith('0x')
-          ? parseInt(rawIdHex.trim(), 16)
-          : parseInt(rawIdHex.trim(), 10);
+        // Strict Raw Mode: Reject invalid IDs or hex bytes instead of silently sending 0x123
+        if (!rawValidation.valid || rawValidation.arbitrationId === null) {
+          setTxNotice({
+            text: `Transmit blocked in Raw Hex Mode: ${
+              rawValidation.idError || rawValidation.payloadError || 'Invalid CAN ID or payload.'
+            }`,
+            kind: 'error',
+          });
+          return;
+        }
+
         const res = await api.sendTransmit({
           channel: txChannel,
-          arbitration_id: Number.isNaN(parsedId) ? 0x123 : parsedId,
+          arbitration_id: rawValidation.arbitrationId,
           is_extended: rawExtended,
           is_fd: rawFd,
           periodic: isPeriodic,
-          period_ms: periodMs,
+          period_ms: isPeriodic ? periodMs : 100,
           mode: 'raw',
-          data_hex: rawDataHex,
+          data_hex: rawValidation.normalizedHexPayload,
         });
-        setTxNotice(
-          isPeriodic
-            ? `Started periodic raw TX ${res.id_hex} every ${periodMs} ms on ${txChannel}`
-            : `Sent single-shot raw frame ${res.id_hex} [${res.data_hex}]`
-        );
+
+        setTxNotice({
+          text: isPeriodic
+            ? `Periodic raw TX requested on ${targetLabel}: ${res.id_hex} every ${periodMs} ms [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`
+            : `Single-shot raw TX queued on ${targetLabel}: ${res.id_hex} [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
+          kind: 'ok',
+        });
       }
+
       await refreshJobsAndLogs();
-      await onStatusChange();
+      await onStatusChange().catch(() => {
+        setTxNotice({ text: `TX accepted on ${targetLabel}. Status refresh failed. Check the trace before retrying.`, kind: 'warn' });
+      });
     } catch (err) {
-      setTxNotice(`Transmit error: ${err instanceof Error ? err.message : String(err)}`);
+      setTxNotice({
+        text: `Transmit failed on ${targetLabel}: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    } finally {
+      setPhysicalTxConfirmed(false);
+      setSending(false);
     }
   };
 
   const handleStopJob = async (jobId: string) => {
-    await api.stopTxJob(jobId);
-    await refreshJobsAndLogs();
+    try {
+      await api.stopTxJob(jobId);
+      await refreshJobsAndLogs();
+      setTxNotice({ text: `Stopped periodic transmit job ${jobId}.`, kind: 'info' });
+    } catch (err) {
+      setTxNotice({
+        text: `Failed to stop job ${jobId}: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    }
+  };
+
+  const handleStopAllJobs = async () => {
+    try {
+      await Promise.all(jobs.map((j) => api.stopTxJob(j.job_id)));
+      await refreshJobsAndLogs();
+      setTxNotice({ text: 'Stopped all active periodic transmit jobs.', kind: 'info' });
+    } catch (err) {
+      setTxNotice({
+        text: `Failed stopping jobs: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    }
   };
 
   const handleStartLogging = async () => {
-    await api.startLogging(logFormat, logFilename.trim() || undefined);
-    await onStatusChange();
-    await refreshJobsAndLogs();
+    try {
+      await api.startLogging(logFormat, logFilename.trim() || undefined);
+      await onStatusChange();
+      await refreshJobsAndLogs();
+    } catch (err) {
+      setTxNotice({
+        text: `Logging error: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    }
   };
 
   const handleStopLogging = async () => {
-    const res = await api.stopLogging();
-    setTxNotice(`Saved log ${res.filename} (${res.frame_count} frames)`);
-    await onStatusChange();
-    await refreshJobsAndLogs();
+    try {
+      const res = await api.stopLogging();
+      setTxNotice({
+        text: `Saved log ${res.filename} (${res.frame_count} frames)`,
+        kind: 'ok',
+      });
+      await onStatusChange();
+      await refreshJobsAndLogs();
+    } catch (err) {
+      setTxNotice({
+        text: `Stop logging error: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    }
   };
 
   const handleReplay = async (filename: string) => {
-    await api.startReplay(filename, replaySpeed);
-    setTxNotice(`Replaying ${filename} at ${replaySpeed}x speed into Trace & Graphics`);
-    await onStatusChange();
+    try {
+      await api.startReplay(filename, replaySpeed);
+      setTxNotice({
+        text: `Replaying ${filename} at ${replaySpeed}x speed into Trace & Graphics (offline replay, not transmitted on physical wire).`,
+        kind: 'info',
+      });
+      await onStatusChange();
+    } catch (err) {
+      setTxNotice({
+        text: `Replay error: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    }
   };
+
+  const targetModeBadge = targetCfg ? getInterfaceShortBadge(targetCfg) : null;
 
   return (
     <div className="split-grid" style={{ flex: 1 }}>
@@ -156,7 +443,12 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
         <div className="panel-header">
           <div className="panel-title-group">
             <h2 className="panel-title">Interactive Transmit Generator</h2>
-            <span className="badge badge-amber">{jobs.length} cyclic jobs</span>
+            <span className={`badge ${jobs.length > 0 ? 'badge-amber' : ''}`}>
+              {jobs.filter((j) => j.active).length} cyclic {jobs.filter((j) => j.active).length === 1 ? 'job' : 'jobs'}
+            </span>
+            <span className={`badge ${periodic ? 'badge-amber' : 'badge-sky'}`}>
+              {periodic ? `CYCLIC (${periodMs} ms)` : 'SINGLE-SHOT'}
+            </span>
           </div>
           <div className="panel-toolbar">
             <button
@@ -180,10 +472,88 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
         <div className="panel-body" style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
           {txNotice && (
-            <div role="status" className="notice-banner">
-              {txNotice}
+            <div
+              role="status"
+              className={`notice-banner ${
+                txNotice.kind === 'error'
+                  ? 'notice-banner-error'
+                  : txNotice.kind === 'warn'
+                  ? 'notice-banner-warn'
+                  : txNotice.kind === 'ok'
+                  ? 'notice-banner-ok'
+                  : ''
+              }`}
+            >
+              {txNotice.text}
             </div>
           )}
+
+          {/* Target Bus Readiness & Physical vs Simulation Summary */}
+          <div
+            className={`diag-callout ${
+              !targetConn.canTransmit
+                ? 'diag-callout-error'
+                : isPhysicalTarget
+                ? 'diag-callout-warn'
+                : 'diag-callout-ok'
+            }`}
+            aria-label="Transmit Target Readiness"
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <strong className="mono">Target: {txChannel}</strong>
+                {targetCfg && targetModeBadge && (
+                  <span className={`badge ${targetModeBadge.badgeClass}`}>
+                    {getInterfaceModeLabel(targetCfg)}
+                  </span>
+                )}
+                <span className={`badge ${targetConn.badgeClass}`}>{targetConn.stateLabel}</span>
+                {targetCfg && (
+                  <span className="mono text-muted-xs">
+                    {targetCfg.interface}:{targetCfg.hardware_channel || '<none>'} @{' '}
+                    {Math.round(targetCfg.bitrate / 1000)} kbps
+                  </span>
+                )}
+              </div>
+              <div className="mono text-xs" style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                <span>Rx: {targetStats?.rx_count ?? 0}</span>
+                <span>Tx Dispatched: {targetStats?.tx_count ?? 0}</span>
+                <span
+                  style={{
+                    color: (targetStats?.error_count ?? 0) > 0 ? 'var(--accent-coral)' : 'var(--text-muted)',
+                  }}
+                >
+                  Err: {targetStats?.error_count ?? 0}
+                </span>
+                {onOpenBusConfig && (
+                  <button type="button" className="btn btn-xs" onClick={onOpenBusConfig}>
+                    Configure Bus
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!targetConn.canTransmit ? (
+              <div>
+                <strong>TX Disabled:</strong> {targetConn.reasonIfBlocked}
+              </div>
+            ) : targetCfg?.interface === 'udp_multicast' ? (
+              <div>Network bridge enabled. Frames can reach other devices on the network.</div>
+            ) : isPhysicalTarget ? (
+              <div>
+                <strong>Physical CAN Hardware Active:</strong> Frames sent here are passed to the{' '}
+                <code className="mono">{targetCfg?.interface}</code> driver for{' '}
+                <code className="mono">{targetCfg?.hardware_channel}</code>. Software TX count confirms driver
+                submission only — physical wire delivery requires proper 120 Ω termination, matching bitrate, and an
+                ACKing CAN node.
+              </div>
+            ) : (
+              <div>
+                <strong>Simulation / Virtual Bus:</strong> Frames sent here stay inside MacVector&apos;s{' '}
+                <code className="mono">{targetCfg?.interface}</code> transport (no physical vehicle/ECU wire traffic).
+              </div>
+            )}
+          </div>
 
           <div className="form-grid">
             <div className="form-field">
@@ -195,25 +565,38 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 value={txChannel}
                 onChange={(e) => setTxChannel(e.target.value)}
               >
-                {Object.keys(channels).map((ch) => (
-                  <option key={ch} value={ch}>
-                    {ch}
-                  </option>
-                ))}
+                {Object.values(channels).map((ch) => {
+                  const chSt = status.channels[ch.id];
+                  const conn = summarizeChannelConnection(ch, status, chSt);
+                  const mode = isPhysicalHardwareInterface(ch.interface)
+                    ? `HW:${ch.interface}`
+                    : ch.interface === 'virtual'
+                    ? 'SIM'
+                    : ch.interface;
+                  return (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.id} [{mode} · {ch.hardware_channel || 'no-dev'} · {conn.stateLabel}]
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
             <div className="form-field">
-              <label htmlFor="inp-tx-period-ms">Cycle Period (ms)</label>
+              <label htmlFor="inp-tx-period-ms">Transmission Schedule</label>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <label className="text-sm" style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                <label
+                  className="text-sm"
+                  style={{ display: 'flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
+                  title="Leave unchecked for safe single-shot frame transmission"
+                >
                   <input
                     id="chk-tx-periodic"
                     type="checkbox"
                     checked={periodic}
                     onChange={(e) => setPeriodic(e.target.checked)}
                   />
-                  Cyclic
+                  Enable Cyclic TX
                 </label>
                 <input
                   id="inp-tx-period-ms"
@@ -221,111 +604,143 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                   type="number"
                   min={10}
                   max={60000}
+                  disabled={!periodic}
                   className="input mono"
-                  style={{ flex: 1 }}
+                  style={{ flex: 1, opacity: periodic ? 1 : 0.55 }}
                   value={periodMs}
                   onChange={(e) => setPeriodMs(Number(e.target.value))}
+                  title="Periodic transmit interval in milliseconds (10–60000 ms)"
                 />
+                <span className="text-muted-xs mono">ms</span>
               </div>
             </div>
           </div>
 
-          {txMode === 'signals' && currentDbc && (
+          {txMode === 'signals' && (
             <>
-              <div className="form-grid">
-                <div className="form-field">
-                  <label htmlFor="sel-tx-dbc">DBC Database</label>
-                  <select
-                    id="sel-tx-dbc"
-                    name="tx_dbc"
-                    className="select"
-                    value={currentDbc.dbc_id}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      setSelectedDbcId(nextId);
-                      const nextDbc = dbcDetails[nextId];
-                      if (nextDbc?.messages[0]) {
-                        setSelectedFrameId(nextDbc.messages[0].frame_id);
-                      }
-                    }}
-                  >
-                    {Object.values(dbcDetails).map((d) => (
-                      <option key={d.dbc_id} value={d.dbc_id}>
-                        {d.filename}
-                      </option>
-                    ))}
-                  </select>
+              {!currentDbc ? (
+                <div className="diag-callout diag-callout-warn" role="alert">
+                  <strong>No DBC Database Loaded for Signals Mode:</strong>
+                  <span>
+                    DBC Signals Mode never falls back to raw frames. Load a <code>.dbc</code> file in{' '}
+                    <strong>Bus &amp; Hardware Config</strong> (or <code>⌘O</code>), or switch to{' '}
+                    <strong>Raw Hex Mode</strong> above.
+                  </span>
                 </div>
-
-                <div className="form-field">
-                  <label htmlFor="sel-tx-message">DBC Message</label>
-                  <select
-                    id="sel-tx-message"
-                    name="tx_message"
-                    className="select mono"
-                    value={selectedMsg?.frame_id || 0}
-                    onChange={(e) => setSelectedFrameId(Number(e.target.value))}
-                  >
-                    {currentDbc.messages
-                      .filter((m) => m.dlc <= 8)
-                      .map((m) => (
-                        <option key={m.frame_id} value={m.frame_id}>
-                          {m.name} ({m.id_hex})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-              </div>
-
-              {selectedMsg && (
-                <div
-                  style={{
-                    background: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-subtle)',
-                    borderRadius: 'var(--radius-sm)',
-                    padding: '10px',
-                    display: 'grid',
-                    gridTemplateColumns: '1fr 1fr',
-                    gap: '8px',
-                  }}
-                >
-                  {selectedMsg.signals.map((sig) => (
-                    <div key={sig.name} className="form-field">
-                      <label htmlFor={`inp-tx-sig-${sig.name}`}>
-                        {sig.name} {sig.unit ? `(${sig.unit})` : ''}
-                      </label>
-                      {sig.choices ? (
-                        <select
-                          id={`inp-tx-sig-${sig.name}`}
-                          name={`tx_sig_${sig.name}`}
-                          className="select"
-                          value={signalInputs[sig.name] ?? 0}
-                          onChange={(e) =>
-                            setSignalInputs({ ...signalInputs, [sig.name]: Number(e.target.value) })
+              ) : (
+                <>
+                  <div className="form-grid">
+                    <div className="form-field">
+                      <label htmlFor="sel-tx-dbc">DBC Database</label>
+                      <select
+                        id="sel-tx-dbc"
+                        name="tx_dbc"
+                        className="select"
+                        value={currentDbc.dbc_id}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setSelectedDbcId(nextId);
+                          const nextDbc = dbcDetails[nextId];
+                          const firstMsg = nextDbc?.messages.find((m) => m.dlc <= 8 || m.is_fd);
+                          if (firstMsg) {
+                            setSelectedFrameId(firstMsg.frame_id);
                           }
-                        >
-                          {Object.entries(sig.choices).map(([numVal, label]) => (
-                            <option key={numVal} value={numVal}>
-                              {numVal}: {label}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          id={`inp-tx-sig-${sig.name}`}
-                          name={`tx_sig_${sig.name}`}
-                          type="number"
-                          step="any"
-                          className="input mono"
-                          value={signalInputs[sig.name] ?? 0}
-                          onChange={(e) =>
-                            setSignalInputs({ ...signalInputs, [sig.name]: Number(e.target.value) })
-                          }
-                        />
-                      )}
+                        }}
+                      >
+                        {availableDbcs.map((d) => (
+                          <option key={d.dbc_id} value={d.dbc_id}>
+                            {d.filename}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                  ))}
-                </div>
+
+                    <div className="form-field">
+                      <label htmlFor="sel-tx-message">DBC Message</label>
+                      <select
+                        id="sel-tx-message"
+                        name="tx_message"
+                        className="select mono"
+                        value={selectedMsg?.frame_id || 0}
+                        onChange={(e) => setSelectedFrameId(Number(e.target.value))}
+                      >
+                        {encodableMessages.map((m) => (
+                          <option key={m.frame_id} value={m.frame_id}>
+                            {m.name} ({m.id_hex} · {m.dlc}B)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {targetCfg && !targetCfg.dbc_ids.includes(currentDbc.dbc_id) && (
+                    <div className="diag-callout diag-callout-warn">
+                      <span>
+                        Note: <strong className="mono">{currentDbc.filename}</strong> is not bound to{' '}
+                        <strong className="mono">{txChannel}</strong>, so transmitted frames will appear undecoded in
+                        Trace unless bound in Bus &amp; Hardware Config.
+                      </span>
+                    </div>
+                  )}
+
+                  {selectedMsg ? (
+                    <div
+                      style={{
+                        background: 'var(--bg-canvas)',
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: 'var(--radius-sm)',
+                        padding: '10px',
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 1fr',
+                        gap: '8px',
+                      }}
+                    >
+                      {selectedMsg.signals.map((sig) => (
+                        <div key={sig.name} className="form-field">
+                          <label htmlFor={`inp-tx-sig-${sig.name}`}>
+                            {sig.name} {sig.unit ? `(${sig.unit})` : ''}
+                          </label>
+                          {sig.choices ? (
+                            <select
+                              id={`inp-tx-sig-${sig.name}`}
+                              name={`tx_sig_${sig.name}`}
+                              className="select"
+                              value={signalInputs[sig.name] ?? 0}
+                              onChange={(e) =>
+                                setSignalInputs({ ...signalInputs, [sig.name]: Number(e.target.value) })
+                              }
+                            >
+                              {Object.entries(sig.choices).map(([numVal, label]) => (
+                                <option key={numVal} value={numVal}>
+                                  {numVal}: {label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              id={`inp-tx-sig-${sig.name}`}
+                              name={`tx_sig_${sig.name}`}
+                              type="number"
+                              step="any"
+                              className="input mono"
+                              value={signalInputs[sig.name] ?? 0}
+                              onChange={(e) =>
+                                setSignalInputs({
+                                  ...signalInputs,
+                                  [sig.name]: e.target.value === '' ? Number.NaN : Number(e.target.value),
+                                })
+                              }
+                            />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="diag-callout diag-callout-warn">
+                      Selected DBC database contains no encodable single-frame CAN messages.
+                    </div>
+                  )}
+                </>
               )}
             </>
           )}
@@ -333,14 +748,38 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
           {txMode === 'raw' && (
             <div className="form-grid">
               <div className="form-field">
-                <label htmlFor="inp-tx-raw-id">CAN ID (Hex or Dec)</label>
+                <label htmlFor="inp-tx-raw-id">
+                  CAN ID (Hex <code>0x...</code> or Decimal)
+                </label>
                 <input
                   id="inp-tx-raw-id"
                   name="tx_raw_id"
                   className="input mono"
+                  placeholder={rawExtended ? '0x18FEF100' : '0x123'}
+                  style={
+                    rawValidation.idError
+                      ? { borderColor: 'var(--accent-coral)' }
+                      : undefined
+                  }
                   value={rawIdHex}
                   onChange={(e) => setRawIdHex(e.target.value)}
                 />
+                {rawValidation.idError ? (
+                  <span className="text-xs" style={{ color: 'var(--accent-coral)' }}>
+                    {rawValidation.idError}
+                  </span>
+                ) : (
+                  rawValidation.arbitrationId !== null && (
+                    <span className="text-muted-xs mono">
+                      Parsed ID: 0x
+                      {rawValidation.arbitrationId
+                        .toString(16)
+                        .toUpperCase()
+                        .padStart(rawExtended ? 8 : 3, '0')}{' '}
+                      ({rawValidation.arbitrationId})
+                    </span>
+                  )
+                )}
               </div>
               <div className="form-field">
                 <label>Frame Flags</label>
@@ -366,50 +805,133 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 </div>
               </div>
               <div className="form-field full">
-                <label htmlFor="inp-tx-raw-hex">Payload Bytes (Hex)</label>
+                <label htmlFor="inp-tx-raw-hex">
+                  Payload Bytes (Hex, max {rawFd ? 64 : 8} bytes)
+                </label>
                 <input
                   id="inp-tx-raw-hex"
                   name="tx_raw_hex"
                   className="input mono"
+                  placeholder="11 22 33 44 55 66 77 88 (or leave empty for DLC 0)"
+                  style={
+                    rawValidation.payloadError
+                      ? { borderColor: 'var(--accent-coral)' }
+                      : undefined
+                  }
                   value={rawDataHex}
                   onChange={(e) => setRawDataHex(e.target.value)}
                 />
+                {rawValidation.payloadError ? (
+                  <span className="text-xs" style={{ color: 'var(--accent-coral)' }}>
+                    {rawValidation.payloadError}
+                  </span>
+                ) : (
+                  <span className="text-muted-xs mono">
+                    DLC: {rawValidation.byteCount} {rawValidation.byteCount === 1 ? 'byte' : 'bytes'}
+                    {rawValidation.normalizedHexPayload
+                      ? ` · [${rawValidation.normalizedHexPayload}]`
+                      : ' · [empty payload]'}
+                  </span>
+                )}
               </div>
             </div>
           )}
 
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          {/* Explicit Physical Bus Confirmation Guard */}
+          {isPhysicalTarget && targetCfg && (
+            <label
+              htmlFor="chk-confirm-physical-tx"
+              className="diag-callout diag-callout-warn"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: '8px',
+                cursor: 'pointer',
+                userSelect: 'none',
+              }}
+            >
+              <input
+                id="chk-confirm-physical-tx"
+                type="checkbox"
+                disabled={!targetConn.canTransmit || sending}
+                checked={physicalTxConfirmed}
+                onChange={(e) => setPhysicalTxConfirmed(e.target.checked)}
+              />
+              <span>
+                I confirm transmitting {periodic ? `cyclic (${periodMs} ms)` : 'single-shot'} frames onto physical CAN
+                bus <strong className="mono">{txChannel}</strong> (
+                <code className="mono">
+                  {targetCfg.interface}:{targetCfg.hardware_channel || '<none>'}
+                </code>{' '}
+                @ <span className="mono">{Math.round(targetCfg.bitrate / 1000)} kbps</span>).
+              </span>
+            </label>
+          )}
+
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
             <button
               id="btn-tx-send-single"
               type="button"
-              className="btn"
-              onClick={() => handleTransmit(true)}
+              className={`btn ${!periodic ? 'btn-primary' : ''}`}
+              disabled={sending || Boolean(preflightBlocker) || (isPhysicalTarget && periodic)}
+              onClick={() => void handleTransmit(false)}
+              title={
+                preflightBlocker ||
+                `Queue one frame on ${txChannel} (${targetCfg?.interface || 'bus'})`
+              }
             >
-              Send Single Shot
+              {sending && !periodic ? 'Sending...' : `Send Single Shot → ${txChannel}`}
             </button>
-            <button
-              id="btn-tx-start-periodic"
-              type="button"
-              className="btn btn-primary"
-              onClick={() => handleTransmit(false)}
-            >
-              {periodic ? `▶ Start Periodic TX (${periodMs} ms)` : 'Send Frame'}
-            </button>
+
+            {periodic && (
+              <button
+                id="btn-tx-start-periodic"
+                type="button"
+                className="btn btn-primary"
+                disabled={sending || Boolean(preflightBlocker)}
+                onClick={() => void handleTransmit(true)}
+                title={
+                  preflightBlocker ||
+                  `Start cyclic transmission every ${periodMs} ms on ${txChannel}`
+                }
+              >
+                {sending
+                  ? 'Starting...'
+                  : `▶ Start Periodic TX (${periodMs} ms) → ${txChannel}`}
+              </button>
+            )}
+
+            {jobs.length > 0 && (
+              <button
+                id="btn-tx-stop-all"
+                type="button"
+                className="btn btn-stop btn-xs"
+                onClick={() => void handleStopAllJobs()}
+              >
+                ■ Stop All Cyclic ({jobs.length})
+              </button>
+            )}
           </div>
+
+          {preflightBlocker && targetConn.canTransmit && (
+            <div className="text-xs" style={{ color: 'var(--accent-amber)' }}>
+              {preflightBlocker}
+            </div>
+          )}
 
           {/* Active Cyclic Jobs Table */}
           <div>
             <h3 className="section-heading" style={{ marginBottom: '6px' }}>
-              Active Periodic Transmit Jobs
+              Periodic Transmit Jobs
             </h3>
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Ch</th>
+                  <th>Target</th>
                   <th>ID / Message</th>
                   <th>Period</th>
                   <th>Payload</th>
-                  <th>Sent</th>
+                  <th>Dispatched</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -417,31 +939,44 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 {jobs.length === 0 && (
                   <tr>
                     <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '14px' }}>
-                      No cyclic transmit jobs active.
+                      No cyclic transmit jobs active. (Default mode is Single-Shot.)
                     </td>
                   </tr>
                 )}
-                {jobs.map((job) => (
-                  <tr key={job.job_id}>
-                    <td className="mono">{job.channel}</td>
-                    <td className="mono">
-                      <strong>{job.id_hex}</strong> {job.message_name ? `(${job.message_name})` : ''}
-                    </td>
-                    <td className="mono">{job.period_ms} ms</td>
-                    <td className="mono">{job.data_hex}</td>
-                    <td className="mono">{job.sent_count}</td>
-                    <td>
-                      <button
-                        id={`btn-stop-tx-${job.job_id}`}
-                        type="button"
-                        className="btn btn-stop btn-xs"
-                        onClick={() => handleStopJob(job.job_id)}
-                      >
-                        Stop
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {jobs.map((job) => {
+                  const jobCh = channels[job.channel];
+                  const jobPhys = jobCh ? isPhysicalHardwareInterface(jobCh.interface) : false;
+                  return (
+                    <tr key={job.job_id}>
+                      <td className="mono">
+                        <strong>{job.channel}</strong>{' '}
+                        {jobCh && (
+                          <span className={`badge ${jobPhys ? 'badge-teal' : 'badge-sky'}`}>
+                            {jobPhys ? jobCh.interface : 'sim'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="mono">
+                        <strong>{job.id_hex}</strong> {job.message_name ? `(${job.message_name})` : ''}
+                      </td>
+                      <td className="mono">{job.period_ms} ms</td>
+                      <td className="mono">{job.data_hex || '—'}</td>
+                      <td className="mono" title="Frames handed to python-can driver">
+                        {job.sent_count}{!job.active && <span className="badge badge-coral">Stopped</span>}
+                      </td>
+                      <td>
+                        <button
+                          id={`btn-stop-tx-${job.job_id}`}
+                          type="button"
+                          className="btn btn-stop btn-xs"
+                          onClick={() => void handleStopJob(job.job_id)}
+                        >
+                          {job.active ? 'Stop' : 'Remove'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -568,7 +1103,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               {logFiles.length === 0 && (
                 <tr>
                   <td colSpan={4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '18px' }}>
-                    No log files recorded yet. Start a measurement and click "Start Recording" above.
+                    No log files recorded yet. Start a measurement and click &quot;Start Recording&quot; above.
                   </td>
                 </tr>
               )}

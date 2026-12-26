@@ -684,6 +684,7 @@ export const App: React.FC = () => {
               const ch = await api.getChannels();
               setStatus(ch.status);
             }}
+            onOpenBusConfig={() => setActiveTab('bus_config')}
           />
         )}
 
