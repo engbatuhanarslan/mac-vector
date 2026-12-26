@@ -7,8 +7,12 @@ import type {
   TransmitJobInfo,
 } from '../types';
 import {
+  describeBusWarningOrTxError,
+  formatJobDiagReason,
+  getChannelTxCounters,
   getInterfaceModeLabel,
   getInterfaceShortBadge,
+  getJobTxCounters,
   isPhysicalHardwareInterface,
   summarizeChannelConnection,
 } from '../utils/hardwareDiagnostics';
@@ -160,6 +164,11 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   const targetStats = status.channels[txChannel];
   const targetConn = summarizeChannelConnection(targetCfg, status, targetStats);
   const isPhysicalTarget = targetCfg ? isPhysicalHardwareInterface(targetCfg.interface) : false;
+  const targetTxCounters = getChannelTxCounters(targetStats);
+  const targetBusAlert = describeBusWarningOrTxError(
+    targetStats?.bus_warning,
+    targetStats?.last_tx_error
+  );
 
   const availableDbcs = useMemo(() => Object.values(dbcDetails), [dbcDetails]);
   const currentDbc = dbcDetails[selectedDbcId] || availableDbcs[0] || null;
@@ -227,6 +236,47 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
   const validPeriodMs = Number.isInteger(periodMs) && periodMs >= 10 && periodMs <= 60000;
 
+  // Compute current frame signature to detect active duplicate cyclic jobs on the same channel
+  const currentTargetFrameInfo = useMemo(() => {
+    if (txMode === 'signals') {
+      if (!selectedMsg) return null;
+      return {
+        arbitrationId: selectedMsg.frame_id,
+        isExtended: Boolean(selectedMsg.is_extended),
+        isFd: Boolean(selectedMsg.is_fd),
+        label: `${selectedMsg.name} (${selectedMsg.id_hex})`,
+      };
+    }
+    if (rawValidation.arbitrationId === null) return null;
+    const hexLabel =
+      '0x' +
+      rawValidation.arbitrationId
+        .toString(16)
+        .toUpperCase()
+        .padStart(rawExtended ? 8 : 3, '0');
+    return {
+      arbitrationId: rawValidation.arbitrationId,
+      isExtended: rawExtended,
+      isFd: rawFd,
+      label: hexLabel,
+    };
+  }, [txMode, selectedMsg, rawValidation.arbitrationId, rawExtended, rawFd]);
+
+  const matchingActiveJob = useMemo(() => {
+    if (!currentTargetFrameInfo) return null;
+    return (
+      jobs.find(
+        (j) =>
+          j.active &&
+          j.channel === txChannel &&
+          j.arbitration_id === currentTargetFrameInfo.arbitrationId &&
+          Boolean(j.is_extended) === currentTargetFrameInfo.isExtended
+      ) || null
+    );
+  }, [jobs, txChannel, currentTargetFrameInfo]);
+
+  const activeJobsCount = useMemo(() => jobs.filter((j) => j.active).length, [jobs]);
+
   const signalsModeError = useMemo(() => {
     if (txMode !== 'signals') return null;
     if (!currentDbc) {
@@ -257,10 +307,17 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
       return rawValidation.idError || rawValidation.payloadError || 'Invalid raw CAN frame fields.';
     }
     if (periodic && !validPeriodMs) {
-      return 'Cycle period must be between 10 ms and 60,000 ms for periodic transmission.';
+      return 'Cycle period must be between 10 ms and 60,000 ms for cyclic transmission.';
+    }
+    if (periodic && matchingActiveJob) {
+      return `Cyclic job for ${matchingActiveJob.id_hex}${
+        matchingActiveJob.message_name ? ` (${matchingActiveJob.message_name})` : ''
+      } is already active on ${txChannel} (${matchingActiveJob.period_ms} ms). Stop it first to avoid duplicate cyclic transmission.`;
     }
     if (isPhysicalTarget && !physicalTxConfirmed) {
-      return `Confirm physical CAN bus transmission to ${txChannel} (${targetCfg?.interface}:${targetCfg?.hardware_channel}) below before sending.`;
+      return `Confirm physical CAN bus ${
+        periodic ? `cyclic (${periodMs} ms)` : 'single-shot'
+      } transmission to ${txChannel} (${targetCfg?.interface}:${targetCfg?.hardware_channel}) below before sending.`;
     }
     return null;
   }, [
@@ -270,10 +327,12 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     rawValidation,
     periodic,
     validPeriodMs,
+    matchingActiveJob,
     isPhysicalTarget,
     physicalTxConfirmed,
     txChannel,
     targetCfg,
+    periodMs,
   ]);
 
   const handleTransmit = async (forcePeriodic?: boolean) => {
@@ -282,7 +341,9 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     if (sending || preflightBlocker || (isPhysicalTarget && isPeriodic !== periodic)) return;
 
     const targetLabel = `${txChannel} (${targetCfg.interface}:${targetCfg.hardware_channel})`;
-    const wireDisclaimer = isPhysicalTarget ? 'Delivery on the bus is unconfirmed.' : '';
+    const wireDisclaimer = isPhysicalTarget
+      ? 'Driver acceptance only; peer ACK / reception on the wire is not confirmed.'
+      : '';
 
     setSending(true);
     try {
@@ -310,11 +371,20 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
           signal_values: signalInputs,
         });
 
+        const jobReason = formatJobDiagReason(res.last_error, res.active);
+        const resCounters = getJobTxCounters(res);
+        const hasWriteFailure = resCounters.failed > 0 || Boolean(res.last_error);
         setTxNotice({
           text: isPeriodic
-            ? `Periodic TX requested on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) every ${periodMs} ms. ${wireDisclaimer}`
-            : `Single-shot TX queued on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
-          kind: 'ok',
+            ? `Cyclic TX job ${res.active ? 'started' : 'stopped'} on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) every ${periodMs} ms.${
+                jobReason ? ` ${jobReason}.` : ''
+              } ${wireDisclaimer}`
+            : hasWriteFailure
+            ? `Single-shot TX write issue on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) — attempts ${resCounters.attempts}, driver-accepted ${resCounters.accepted}, failed ${resCounters.failed}.${
+                res.last_error ? ` Error: ${res.last_error}` : ''
+              }`
+            : `Single-shot TX accepted by driver on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
+          kind: hasWriteFailure || (isPeriodic && !res.active) ? 'warn' : 'ok',
         });
       } else {
         // Strict Raw Mode: Reject invalid IDs or hex bytes instead of silently sending 0x123
@@ -339,17 +409,29 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
           data_hex: rawValidation.normalizedHexPayload,
         });
 
+        const jobReason = formatJobDiagReason(res.last_error, res.active);
+        const resCounters = getJobTxCounters(res);
+        const hasWriteFailure = resCounters.failed > 0 || Boolean(res.last_error);
         setTxNotice({
           text: isPeriodic
-            ? `Periodic raw TX requested on ${targetLabel}: ${res.id_hex} every ${periodMs} ms [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`
-            : `Single-shot raw TX queued on ${targetLabel}: ${res.id_hex} [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
-          kind: 'ok',
+            ? `Cyclic raw TX job ${res.active ? 'started' : 'stopped'} on ${targetLabel}: ${res.id_hex} every ${periodMs} ms [${res.data_hex || '0 bytes'}].${
+                jobReason ? ` ${jobReason}.` : ''
+              } ${wireDisclaimer}`
+            : hasWriteFailure
+            ? `Single-shot raw TX write issue on ${targetLabel}: ${res.id_hex} — attempts ${resCounters.attempts}, driver-accepted ${resCounters.accepted}, failed ${resCounters.failed}.${
+                res.last_error ? ` Error: ${res.last_error}` : ''
+              }`
+            : `Single-shot raw TX accepted by driver on ${targetLabel}: ${res.id_hex} [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
+          kind: hasWriteFailure || (isPeriodic && !res.active) ? 'warn' : 'ok',
         });
       }
 
       await refreshJobsAndLogs();
       await onStatusChange().catch(() => {
-        setTxNotice({ text: `TX accepted on ${targetLabel}. Status refresh failed. Check the trace before retrying.`, kind: 'warn' });
+        setTxNotice({
+          text: `TX write submitted to driver on ${targetLabel}. Status refresh failed; check channel counters and Trace before retrying.`,
+          kind: 'warn',
+        });
       });
     } catch (err) {
       setTxNotice({
@@ -443,11 +525,11 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
         <div className="panel-header">
           <div className="panel-title-group">
             <h2 className="panel-title">Interactive Transmit Generator</h2>
-            <span className={`badge ${jobs.length > 0 ? 'badge-amber' : ''}`}>
-              {jobs.filter((j) => j.active).length} cyclic {jobs.filter((j) => j.active).length === 1 ? 'job' : 'jobs'}
+            <span className={`badge ${activeJobsCount > 0 ? 'badge-emerald' : ''}`}>
+              {activeJobsCount} cyclic {activeJobsCount === 1 ? 'job' : 'jobs'} running
             </span>
             <span className={`badge ${periodic ? 'badge-amber' : 'badge-sky'}`}>
-              {periodic ? `CYCLIC (${periodMs} ms)` : 'SINGLE-SHOT'}
+              {periodic ? `MODE: CYCLIC (${periodMs} ms)` : 'MODE: SINGLE-SHOT'}
             </span>
           </div>
           <div className="panel-toolbar">
@@ -514,16 +596,48 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                     {Math.round(targetCfg.bitrate / 1000)} kbps
                   </span>
                 )}
+                {targetBusAlert && (
+                  <span className={`badge ${targetBusAlert.badgeClass}`} title={targetBusAlert.headline}>
+                    ⚠ {targetBusAlert.shortBadge}
+                  </span>
+                )}
               </div>
-              <div className="mono text-xs" style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+              <div className="mono text-xs" style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
                 <span>Rx: {targetStats?.rx_count ?? 0}</span>
-                <span>Tx Dispatched: {targetStats?.tx_count ?? 0}</span>
+                {targetTxCounters.hasAttemptBreakdown ? (
+                  <>
+                    <span title="Total software transmit write attempts on this channel">
+                      Tx Attempts: {targetTxCounters.attempts}
+                    </span>
+                    <span
+                      style={{ color: 'var(--accent-amber)' }}
+                      title="Frames accepted into python-can / adapter TX queue (does NOT prove wire ACK)"
+                    >
+                      Driver-Accepted: {targetTxCounters.accepted}
+                    </span>
+                    <span
+                      style={{
+                        color: targetTxCounters.failed > 0 ? 'var(--accent-coral)' : 'var(--text-muted)',
+                      }}
+                      title="Driver write calls rejected or failed"
+                    >
+                      Write Failed: {targetTxCounters.failed}
+                    </span>
+                  </>
+                ) : (
+                  <span
+                    style={{ color: 'var(--accent-amber)' }}
+                    title="Frames accepted into python-can / adapter TX queue (does NOT prove wire ACK)"
+                  >
+                    Tx Driver-Accepted: {targetTxCounters.accepted}
+                  </span>
+                )}
                 <span
                   style={{
                     color: (targetStats?.error_count ?? 0) > 0 ? 'var(--accent-coral)' : 'var(--text-muted)',
                   }}
                 >
-                  Err: {targetStats?.error_count ?? 0}
+                  Bus Err: {targetStats?.error_count ?? 0}
                 </span>
                 {onOpenBusConfig && (
                   <button type="button" className="btn btn-xs" onClick={onOpenBusConfig}>
@@ -543,9 +657,10 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               <div>
                 <strong>Physical CAN Hardware Active:</strong> Frames sent here are passed to the{' '}
                 <code className="mono">{targetCfg?.interface}</code> driver for{' '}
-                <code className="mono">{targetCfg?.hardware_channel}</code>. Software TX count confirms driver
-                submission only — physical wire delivery requires proper 120 Ω termination, matching bitrate, and an
-                ACKing CAN node.
+                <code className="mono">{targetCfg?.hardware_channel}</code>. <strong>Driver-Accepted</strong> counts
+                adapter queue acceptance only, not wire delivery; without a terminated 120 Ω bus and a peer node at the
+                same bitrate, frames may lack ACK and trigger controller retries or warnings such as{' '}
+                <code className="mono">BUSHEAVY</code>.
               </div>
             ) : (
               <div>
@@ -554,6 +669,28 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               </div>
             )}
           </div>
+
+          {/* Live Channel Controller / PCAN Warning & TX Write Error Callout */}
+          {targetBusAlert && (
+            <div
+              role="alert"
+              aria-label="Live CAN Controller Warning"
+              className={`diag-callout ${targetBusAlert.calloutClass}`}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span className={`badge ${targetBusAlert.badgeClass}`}>{targetBusAlert.shortBadge}</span>
+                <strong>
+                  {txChannel} Live Bus / TX Diagnostic: {targetBusAlert.headline}
+                </strong>
+              </div>
+              <div>{targetBusAlert.guidance}</div>
+              {targetStats?.bus_warning && targetStats?.last_tx_error && (
+                <div className="mono text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  Last TX write error: {targetStats.last_tx_error}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="form-grid">
             <div className="form-field">
@@ -583,35 +720,63 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             </div>
 
             <div className="form-field">
-              <label htmlFor="inp-tx-period-ms">Transmission Schedule</label>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <label
-                  className="text-sm"
-                  style={{ display: 'flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
-                  title="Leave unchecked for safe single-shot frame transmission"
+              <label id="lbl-tx-schedule">Transmit Mode &amp; Cycle Time (PCAN-View Style)</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <div
+                  className="segmented-toggle"
+                  role="group"
+                  aria-labelledby="lbl-tx-schedule"
+                  style={{ height: '29px' }}
                 >
-                  <input
-                    id="chk-tx-periodic"
-                    type="checkbox"
-                    checked={periodic}
-                    onChange={(e) => setPeriodic(e.target.checked)}
-                  />
-                  Enable Cyclic TX
-                </label>
-                <input
-                  id="inp-tx-period-ms"
-                  name="tx_period_ms"
-                  type="number"
-                  min={10}
-                  max={60000}
-                  disabled={!periodic}
-                  className="input mono"
-                  style={{ flex: 1, opacity: periodic ? 1 : 0.55 }}
-                  value={periodMs}
-                  onChange={(e) => setPeriodMs(Number(e.target.value))}
-                  title="Periodic transmit interval in milliseconds (10–60000 ms)"
-                />
-                <span className="text-muted-xs mono">ms</span>
+                  <button
+                    id="btn-schedule-single"
+                    type="button"
+                    aria-pressed={!periodic}
+                    className={`segmented-btn ${!periodic ? 'active' : ''}`}
+                    onClick={() => setPeriodic(false)}
+                    title="Send exactly one CAN frame per click (default)"
+                  >
+                    Single-Shot (1×)
+                  </button>
+                  <button
+                    id="btn-schedule-cyclic"
+                    type="button"
+                    aria-pressed={periodic}
+                    className={`segmented-btn ${periodic ? 'active' : ''}`}
+                    onClick={() => setPeriodic(true)}
+                    title="Repeat CAN frame on a fixed cycle interval until stopped (does not auto-send on selection)"
+                  >
+                    Cyclic (Periodic)
+                  </button>
+                </div>
+
+                {periodic ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flex: 1, minWidth: '145px' }}>
+                    <span className="text-xs" style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                      Cycle:
+                    </span>
+                    <input
+                      id="inp-tx-period-ms"
+                      name="tx_period_ms"
+                      type="number"
+                      min={10}
+                      max={60000}
+                      className="input mono"
+                      style={{
+                        width: '86px',
+                        borderColor: !validPeriodMs ? 'var(--accent-coral)' : undefined,
+                      }}
+                      value={periodMs}
+                      onChange={(e) => setPeriodMs(Number(e.target.value))}
+                      title="Cyclic transmit period in milliseconds (10–60000 ms)"
+                    />
+                    <span className="text-muted-xs mono" style={{ whiteSpace: 'nowrap' }}>
+                      ms ({validPeriodMs && periodMs > 0 ? `${(1000 / periodMs).toFixed(periodMs >= 1000 ? 2 : 1)} Hz` : '10–60000 ms'})
+                    </span>
+                  </div>
+                ) : (
+                  <span className="text-muted-xs mono">Manual trigger · Cycle: Paused</span>
+                )}
               </div>
             </div>
           </div>
@@ -869,25 +1034,35 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
           )}
 
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-            <button
-              id="btn-tx-send-single"
-              type="button"
-              className={`btn ${!periodic ? 'btn-primary' : ''}`}
-              disabled={sending || Boolean(preflightBlocker) || (isPhysicalTarget && periodic)}
-              onClick={() => void handleTransmit(false)}
-              title={
-                preflightBlocker ||
-                `Queue one frame on ${txChannel} (${targetCfg?.interface || 'bus'})`
-              }
-            >
-              {sending && !periodic ? 'Sending...' : `Send Single Shot → ${txChannel}`}
-            </button>
-
-            {periodic && (
+            {!periodic ? (
+              <button
+                id="btn-tx-send-single"
+                type="button"
+                className="btn btn-primary"
+                disabled={sending || Boolean(preflightBlocker)}
+                onClick={() => void handleTransmit(false)}
+                title={
+                  preflightBlocker ||
+                  `Submit one frame to ${txChannel} (${targetCfg?.interface || 'bus'}) driver`
+                }
+              >
+                {sending ? 'Sending...' : `Send Single Shot → ${txChannel}`}
+              </button>
+            ) : matchingActiveJob ? (
+              <button
+                id="btn-tx-stop-matching-cyclic"
+                type="button"
+                className="btn btn-stop"
+                onClick={() => void handleStopJob(matchingActiveJob.job_id)}
+                title={`Stop active cyclic job ${matchingActiveJob.id_hex} (${matchingActiveJob.period_ms} ms) on ${txChannel}`}
+              >
+                ■ Stop Active Cyclic ({matchingActiveJob.id_hex} @ {matchingActiveJob.period_ms} ms)
+              </button>
+            ) : (
               <button
                 id="btn-tx-start-periodic"
                 type="button"
-                className="btn btn-primary"
+                className="btn btn-start"
                 disabled={sending || Boolean(preflightBlocker)}
                 onClick={() => void handleTransmit(true)}
                 title={
@@ -896,19 +1071,20 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 }
               >
                 {sending
-                  ? 'Starting...'
-                  : `▶ Start Periodic TX (${periodMs} ms) → ${txChannel}`}
+                  ? 'Starting Cyclic Job...'
+                  : `▶ Start Cyclic TX (${periodMs} ms) → ${txChannel}`}
               </button>
             )}
 
-            {jobs.length > 0 && (
+            {activeJobsCount > 0 && (
               <button
                 id="btn-tx-stop-all"
                 type="button"
-                className="btn btn-stop btn-xs"
+                className="btn btn-stop"
                 onClick={() => void handleStopAllJobs()}
+                title="Stop all running cyclic transmit jobs immediately"
               >
-                ■ Stop All Cyclic ({jobs.length})
+                ■ Stop All Running ({activeJobsCount})
               </button>
             )}
           </div>
@@ -919,33 +1095,65 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             </div>
           )}
 
-          {/* Active Cyclic Jobs Table */}
+          {/* Cyclic Transmit Watchlist (PCAN-View Style) */}
           <div>
-            <h3 className="section-heading" style={{ marginBottom: '6px' }}>
-              Periodic Transmit Jobs
-            </h3>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h3 className="section-heading">Cyclic Transmit Jobs</h3>
+                <span className="text-muted-xs">
+                  Counts reflect software attempts vs. driver-accepted writes (never peer ACK)
+                </span>
+              </div>
+              {jobs.some((j) => !j.active) && (
+                <button
+                  id="btn-tx-clear-stopped"
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() =>
+                    void Promise.all(
+                      jobs.filter((j) => !j.active).map((j) => api.stopTxJob(j.job_id))
+                    ).then(refreshJobsAndLogs)
+                  }
+                >
+                  Clear Stopped ({jobs.filter((j) => !j.active).length})
+                </button>
+              )}
+            </div>
             <table className="data-table">
               <thead>
                 <tr>
                   <th>Target</th>
                   <th>ID / Message</th>
-                  <th>Period</th>
+                  <th>Cycle</th>
                   <th>Payload</th>
-                  <th>Dispatched</th>
+                  <th title="Total write attempts / Driver-accepted writes / Failed driver writes">
+                    Attempts / Driver-Accepted / Failed
+                  </th>
+                  <th>Status &amp; Bus Reason</th>
                   <th>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {jobs.length === 0 && (
                   <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '14px' }}>
-                      No cyclic transmit jobs active. (Default mode is Single-Shot.)
+                    <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '14px' }}>
+                      No cyclic transmit jobs configured. Switch schedule above to{' '}
+                      <strong>Cyclic (Periodic)</strong> and click <strong>Start Cyclic TX</strong> to run a
+                      repeating frame.
                     </td>
                   </tr>
                 )}
                 {jobs.map((job) => {
                   const jobCh = channels[job.channel];
+                  const jobStats = status.channels[job.channel];
                   const jobPhys = jobCh ? isPhysicalHardwareInterface(jobCh.interface) : false;
+                  const counts = getJobTxCounters(job);
+                  const jobDiag = formatJobDiagReason(job.last_error, job.active);
+                  const chWarn =
+                    job.active && !jobDiag
+                      ? describeBusWarningOrTxError(jobStats?.bus_warning, jobStats?.last_tx_error)
+                      : null;
+
                   return (
                     <tr key={job.job_id}>
                       <td className="mono">
@@ -961,17 +1169,73 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                       </td>
                       <td className="mono">{job.period_ms} ms</td>
                       <td className="mono">{job.data_hex || '—'}</td>
-                      <td className="mono" title="Frames handed to python-can driver">
-                        {job.sent_count}{!job.active && <span className="badge badge-coral">Stopped</span>}
+                      <td className="mono">
+                        {counts.hasAttemptBreakdown ? (
+                          <span>
+                            <span title="Total transmit attempts">{counts.attempts} att</span>
+                            {' · '}
+                            <span
+                              style={{ color: 'var(--accent-emerald)' }}
+                              title="Accepted by python-can / adapter driver queue (not confirmed on wire)"
+                            >
+                              {counts.accepted} acc
+                            </span>
+                            {' · '}
+                            <span
+                              style={{
+                                color: counts.failed > 0 ? 'var(--accent-coral)' : 'var(--text-muted)',
+                              }}
+                              title="Driver write calls that failed or were rejected"
+                            >
+                              {counts.failed} fail
+                            </span>
+                          </span>
+                        ) : (
+                          <span
+                            style={{ color: 'var(--accent-emerald)' }}
+                            title="Accepted by python-can / adapter driver queue (not confirmed on wire)"
+                          >
+                            {counts.accepted} driver-accepted
+                          </span>
+                        )}
+                      </td>
+                      <td style={{ whiteSpace: 'normal', minWidth: '180px' }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span className={`badge ${job.active ? 'badge-emerald' : 'badge-coral'}`}>
+                              {job.active ? `● Running (${job.period_ms} ms)` : '■ Stopped'}
+                            </span>
+                            {chWarn && (
+                              <span className={`badge ${chWarn.badgeClass}`} title={chWarn.guidance}>
+                                ⚠ {chWarn.shortBadge}
+                              </span>
+                            )}
+                          </div>
+                          {jobDiag && (
+                            <span
+                              className="text-xs mono"
+                              style={{
+                                color: job.active ? 'var(--accent-amber)' : 'var(--accent-coral)',
+                              }}
+                            >
+                              {jobDiag}
+                            </span>
+                          )}
+                          {!jobDiag && chWarn && (
+                            <span className="text-xs" style={{ color: 'var(--accent-amber)' }}>
+                              {chWarn.headline} (possible missing ACK / peer)
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <button
                           id={`btn-stop-tx-${job.job_id}`}
                           type="button"
-                          className="btn btn-stop btn-xs"
+                          className={`btn btn-xs ${job.active ? 'btn-stop' : ''}`}
                           onClick={() => void handleStopJob(job.job_id)}
                         >
-                          {job.active ? 'Stop' : 'Remove'}
+                          {job.active ? '■ Stop' : 'Dismiss'}
                         </button>
                       </td>
                     </tr>

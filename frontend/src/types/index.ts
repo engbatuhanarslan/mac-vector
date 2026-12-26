@@ -24,10 +24,14 @@ export interface ChannelStats {
   id: string;
   status: 'disconnected' | 'connected' | 'error';
   error_message?: string | null;
+  bus_warning?: string | null;
+  last_tx_error?: string | null;
   bus_load_pct: number;
   fps: number;
   rx_count: number;
   tx_count: number;
+  tx_attempt_count?: number;
+  tx_failed_count?: number;
   error_count: number;
 }
 
@@ -192,6 +196,9 @@ export interface TransmitJobInfo {
   data_hex: string;
   active: boolean;
   sent_count: number;
+  attempt_count?: number;
+  failed_count?: number;
+  last_error?: string | null;
 }
 
 export interface SignalSamplePoint {

@@ -1,6 +1,10 @@
 import React, { useRef } from 'react';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
-import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
+import {
+  describeBusWarningOrTxError,
+  getChannelTxCounters,
+  getInterfaceShortBadge,
+} from '../utils/hardwareDiagnostics';
 
 export type WorkspaceTab =
   | 'trace'
@@ -72,6 +76,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             const load = st?.bus_load_pct ?? 0;
             const loadClass = load > 75 ? 'high' : load > 40 ? 'warn' : '';
             const modeBadge = getInterfaceShortBadge(cfg);
+            const txCounters = getChannelTxCounters(st);
+            const busAlert = describeBusWarningOrTxError(st?.bus_warning, st?.last_tx_error);
+            const txTooltip = txCounters.hasAttemptBreakdown
+              ? `Rx ${st?.rx_count ?? 0} · Tx attempts ${txCounters.attempts} / driver-accepted ${txCounters.accepted} / write-failed ${txCounters.failed}`
+              : `Rx ${st?.rx_count ?? 0} · Tx driver-accepted ${txCounters.accepted}`;
             const pillTitle = [
               `${cfg.id}: ${cfg.interface} (${cfg.hardware_channel || 'no device channel'})`,
               !cfg.enabled
@@ -81,8 +90,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 : st?.status === 'error'
                 ? `Error: ${st.error_message || 'Connection failed'}`
                 : st?.status || 'disconnected',
-              `Rx ${st?.rx_count ?? 0} · Tx ${st?.tx_count ?? 0}`,
-            ].join(' — ');
+              txTooltip,
+              busAlert ? `${busAlert.headline} — ${busAlert.guidance}` : null,
+            ]
+              .filter(Boolean)
+              .join(' — ');
             return (
               <div
                 key={cfg.id}
@@ -96,6 +108,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 />
                 <strong className="mono">{cfg.id}</strong>
                 <span className={`badge ${modeBadge.badgeClass}`}>{modeBadge.label}</span>
+                {busAlert && (
+                  <span className={`badge ${busAlert.badgeClass}`}>⚠ {busAlert.shortBadge}</span>
+                )}
                 <span className="mono" style={{ color: 'var(--text-muted)' }}>
                   {Math.round(cfg.bitrate / 1000)}k
                 </span>
@@ -107,7 +122,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 </div>
                 <span className="mono">{load.toFixed(1)}%</span>
                 <span className="mono" style={{ color: 'var(--text-secondary)' }}>
-                  Rx {st?.rx_count ?? 0} / Tx {st?.tx_count ?? 0}
+                  Rx {st?.rx_count ?? 0} / Tx {txCounters.accepted}
+                  {txCounters.failed > 0 ? ` (${txCounters.failed} fail)` : ''}
                 </span>
                 <span
                   className="mono"

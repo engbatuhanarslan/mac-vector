@@ -6,6 +6,8 @@ import type {
   HardwareInterfaceInfo,
 } from '../types';
 import {
+  describeBusWarningOrTxError,
+  getChannelTxCounters,
   getHardwareChannelPlaceholder,
   getInterfaceModeLabel,
   getInterfaceShortBadge,
@@ -546,6 +548,8 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
             const unboundDbcs = dbcs.filter((d) => !cfg.dbc_ids.includes(d.dbc_id));
             const modeBadge = getInterfaceShortBadge(cfg);
             const connSummary = summarizeChannelConnection(cfg, status, st);
+            const txCounters = getChannelTxCounters(st);
+            const busAlert = describeBusWarningOrTxError(st?.bus_warning, st?.last_tx_error);
             const isPhysical = isPhysicalHardwareInterface(cfg.interface);
             const hasStaleVirtualName =
               cfg.interface !== 'virtual' && isStaleVirtualChannelName(cfg.hardware_channel);
@@ -581,6 +585,11 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                     <span className={`badge ${connSummary.badgeClass}`}>
                       {connSummary.stateLabel}
                     </span>
+                    {busAlert && (
+                      <span className={`badge ${busAlert.badgeClass}`} title={busAlert.headline}>
+                        ⚠ {busAlert.shortBadge}
+                      </span>
+                    )}
                     {savingId === cfg.id && <span className="badge badge-amber">Applying...</span>}
                   </div>
                   <label className="text-sm" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -602,6 +611,21 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                     <span className="mono">{st.error_message || 'Failed to open python-can transport.'}</span>
                     {selectedHw && !selectedHw.driver_available && (
                       <span>Driver missing: {selectedHw.notes}</span>
+                    )}
+                  </div>
+                )}
+
+                {busAlert && st?.status !== 'error' && (
+                  <div className={`diag-callout ${busAlert.calloutClass}`} role="alert">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <span className={`badge ${busAlert.badgeClass}`}>{busAlert.shortBadge}</span>
+                      <strong>
+                        Live Bus / TX Alert on {cfg.id}: {busAlert.headline}
+                      </strong>
+                    </div>
+                    <span>{busAlert.guidance}</span>
+                    {st?.bus_warning && st?.last_tx_error && (
+                      <span className="mono text-xs">Last TX write error: {st.last_tx_error}</span>
                     )}
                   </div>
                 )}
@@ -910,7 +934,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                   )}
                 </div>
 
-                {/* Per-Channel Live Telemetry Counters (Rx vs Tx vs Errors) */}
+                {/* Per-Channel Live Telemetry Counters (Rx vs Tx Attempts / Driver-Accepted / Failed vs Errors) */}
                 <div
                   className="diag-grid mono"
                   style={{
@@ -924,11 +948,26 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       {st?.rx_count ?? 0}
                     </span>
                   </div>
-                  <div className="diag-kv" title="Frames handed to python-can send() during this measurement">
-                    <span className="diag-kv-label">Tx Dispatched</span>
+                  <div
+                    className="diag-kv"
+                    title="Frames accepted into python-can / adapter TX queue (does not confirm wire delivery or peer ACK)"
+                  >
+                    <span className="diag-kv-label">Tx Driver-Accepted</span>
                     <span className="diag-kv-val" style={{ color: 'var(--accent-amber)' }}>
-                      {st?.tx_count ?? 0}
+                      {txCounters.accepted}
                     </span>
+                    {txCounters.hasAttemptBreakdown && (
+                      <span className="text-muted-xs">
+                        {txCounters.attempts} att ·{' '}
+                        <span
+                          style={{
+                            color: txCounters.failed > 0 ? 'var(--accent-coral)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {txCounters.failed} fail
+                        </span>
+                      </span>
+                    )}
                   </div>
                   <div className="diag-kv">
                     <span className="diag-kv-label">Rate / Bus Load</span>
@@ -937,14 +976,18 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                     </span>
                   </div>
                   <div className="diag-kv">
-                    <span className="diag-kv-label">Error Frames</span>
+                    <span className="diag-kv-label">Bus Error / Status</span>
                     <span
                       className="diag-kv-val"
                       style={{
-                        color: (st?.error_count ?? 0) > 0 ? 'var(--accent-coral)' : 'var(--text-secondary)',
+                        color:
+                          (st?.error_count ?? 0) > 0 || Boolean(busAlert)
+                            ? 'var(--accent-coral)'
+                            : 'var(--text-secondary)',
                       }}
                     >
                       {st?.error_count ?? 0}
+                      {busAlert ? ` · ${busAlert.shortBadge}` : ''}
                     </span>
                   </div>
                 </div>

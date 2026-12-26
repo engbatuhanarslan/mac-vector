@@ -31,6 +31,106 @@ def _format_ascii(data: bytes) -> str:
     return "".join(chr(b) if 32 <= b <= 126 else "." for b in data)
 
 
+# PCAN-Basic status bitmask constants (avoiding runtime dependency on PCANBasic)
+_PCAN_ERROR_OK = 0x00000
+_PCAN_ERROR_XMTFULL = 0x00001
+_PCAN_ERROR_OVERRUN = 0x00002
+_PCAN_ERROR_BUSLIGHT = 0x00004
+_PCAN_ERROR_BUSHEAVY = 0x00008
+_PCAN_ERROR_BUSOFF = 0x00010
+_PCAN_ERROR_QOVERRUN = 0x00040
+_PCAN_ERROR_QXMTFULL = 0x00080
+_PCAN_ERROR_BUSPASSIVE = 0x40000
+
+_STATUS_POLL_INTERVAL_S = 0.5
+_STATUS_POLL_MIN_GAP_S = 0.25
+_CYCLIC_TX_MAX_CONSECUTIVE_FAILURES = 3
+_CYCLIC_TX_BACKOFF_SCHEDULE_S = (0.1, 0.25, 0.5)
+
+
+def _decode_pcan_status(status_code: int) -> tuple[str | None, bool]:
+    """Decode a PCAN bus.status() bitmask into (warning_message, is_bus_off)."""
+    if status_code == _PCAN_ERROR_OK:
+        return None, False
+
+    flags: list[str] = []
+    is_bus_off = bool(status_code & _PCAN_ERROR_BUSOFF)
+    if is_bus_off:
+        flags.append("BUSOFF")
+    if status_code & _PCAN_ERROR_BUSHEAVY:
+        flags.append("BUSHEAVY")
+    if status_code & _PCAN_ERROR_BUSPASSIVE:
+        flags.append("BUSPASSIVE")
+    if status_code & _PCAN_ERROR_BUSLIGHT:
+        flags.append("BUSLIGHT")
+    if status_code & _PCAN_ERROR_QXMTFULL:
+        flags.append("QXMTFULL")
+    if status_code & _PCAN_ERROR_XMTFULL:
+        flags.append("XMTFULL")
+    if status_code & _PCAN_ERROR_QOVERRUN:
+        flags.append("QOVERRUN")
+    if status_code & _PCAN_ERROR_OVERRUN:
+        flags.append("OVERRUN")
+
+    if not flags:
+        return f"PCAN bus warning (0x{status_code:X})", False
+
+    summary = ", ".join(flags)
+    if is_bus_off:
+        return f"PCAN {summary}: controller bus-off (check wiring, bitrate, and peer)", True
+    if status_code & _PCAN_ERROR_BUSHEAVY:
+        return f"PCAN {summary}: bus error (no ACK from peer or termination/bitrate issue)", False
+    return f"PCAN {summary}", False
+
+
+def _classify_tx_error(exc: Exception, bus_status: int | None = None) -> tuple[str, str]:
+    """Classify a transmit error as ('transient' | 'hard', actionable_reason)."""
+    msg = str(exc).strip() or exc.__class__.__name__
+    lower = msg.lower()
+
+    if (bus_status is not None and (bus_status & _PCAN_ERROR_BUSOFF)) or any(
+        tok in lower for tok in ("busoff", "bus-off", "bus off")
+    ):
+        return "hard", f"Bus-off error: {msg}"
+
+    if any(
+        tok in lower
+        for tok in (
+            "not connected",
+            "disconnected",
+            "closed",
+            "shutdown",
+            "uninitialized",
+            "initialize",
+            "illhw",
+            "illnet",
+            "no such device",
+        )
+    ):
+        return "hard", f"Channel disconnected or unavailable: {msg}"
+
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+        tok in lower
+        for tok in (
+            "qxmtfull",
+            "xmtfull",
+            "queue full",
+            "tx queue",
+            "transmit queue",
+            "buffer full",
+            "no buffer space",
+            "timeout",
+            "timed out",
+            "would block",
+            "try again",
+            "busy",
+        )
+    ):
+        return "transient", f"Transmit queue full or timed out: {msg}"
+
+    return "hard", f"Transmit failed: {msg}"
+
+
 class PythonCanChannelTransport(BusTransport):
     """python-can backed implementation of BusTransport using AsyncBufferedReader."""
 
@@ -140,6 +240,19 @@ class PythonCanChannelTransport(BusTransport):
                 )
             )
 
+    def poll_bus_status(self) -> int | None:
+        """Query public bus.status() for PCAN channels."""
+        if self.config.interface != "pcan" or self._bus is None:
+            return None
+        status_fn = getattr(self._bus, "status", None)
+        if not callable(status_fn):
+            return None
+        try:
+            code = status_fn()
+            return int(code) if code is not None else None
+        except Exception:
+            return None
+
     async def disconnect(self) -> None:
         if self._sim is not None:
             await self._sim.stop()
@@ -242,6 +355,10 @@ class WorkspaceSessionCoordinator:
             "CAN2": _WindowCounter(),
         }
         self._tx_jobs: dict[str, _PeriodicTxTask] = {}
+        self._status_poll_task: asyncio.Task[None] | None = None
+        self._last_status_poll_ts: dict[str, float] = {}
+        self._last_bus_warning: dict[str, str | None] = {}
+        self._bus_off_channels: set[str] = set()
 
         self.running = False
         self._measurement_t0 = time.time()
@@ -285,6 +402,9 @@ class WorkspaceSessionCoordinator:
         self._seq = 0
         self._last_ts_by_key.clear()
         self._recent_frames.clear()
+        self._last_status_poll_ts.clear()
+        self._last_bus_warning.clear()
+        self._bus_off_channels.clear()
         self.tp_reassembler.reset()
 
         for ch_id, cfg in self.channels.items():
@@ -304,9 +424,16 @@ class WorkspaceSessionCoordinator:
                 st.error_message = str(exc)
 
         self.running = True
+        self._poll_connected_bus_statuses(force=True)
+        self._status_poll_task = asyncio.create_task(self._status_poll_loop())
         return self.get_status_snapshot()
 
     async def stop_measurement(self) -> dict[str, Any]:
+        if self._status_poll_task is not None:
+            self._status_poll_task.cancel()
+            await asyncio.gather(self._status_poll_task, return_exceptions=True)
+            self._status_poll_task = None
+
         for job_id in list(self._tx_jobs.keys()):
             await self.stop_transmit_job(job_id)
 
@@ -316,11 +443,82 @@ class WorkspaceSessionCoordinator:
                 self.stats[ch_id].status = "disconnected"
                 self.stats[ch_id].fps = 0.0
                 self.stats[ch_id].bus_load_pct = 0.0
+                self.stats[ch_id].bus_warning = None
         self._transports.clear()
+        self._last_status_poll_ts.clear()
+        self._last_bus_warning.clear()
+        self._bus_off_channels.clear()
         self.running = False
         return self.get_status_snapshot()
 
+    async def _status_poll_loop(self) -> None:
+        while self.running:
+            try:
+                await asyncio.sleep(_STATUS_POLL_INTERVAL_S)
+            except asyncio.CancelledError:
+                break
+            if not self.running:
+                break
+            self._poll_connected_bus_statuses(force=False)
+
+    def _stop_channel_tx_jobs_for_bus_off(self, ch_id: str, warning: str) -> None:
+        stop_reason = f"Cyclic TX stopped: {warning}"
+        for job in self._tx_jobs.values():
+            if job.info.channel == ch_id and job.info.active:
+                self.stats[ch_id].last_tx_error = stop_reason
+                job.info.active = False
+                job.info.last_error = stop_reason
+                if job.task is not None and not job.task.done():
+                    job.task.cancel()
+
+    def _poll_channel_bus_status(self, ch_id: str, force: bool = False) -> int | None:
+        cfg = self.channels.get(ch_id)
+        transport = self._transports.get(ch_id)
+        st = self.stats.get(ch_id)
+        if (
+            cfg is None
+            or cfg.interface != "pcan"
+            or transport is None
+            or st is None
+            or st.status != "connected"
+        ):
+            return None
+
+        now = time.monotonic()
+        last_ts = self._last_status_poll_ts.get(ch_id)
+        if not force and last_ts is not None and (now - last_ts) < _STATUS_POLL_MIN_GAP_S:
+            return None
+
+        self._last_status_poll_ts[ch_id] = now
+        status_code = transport.poll_bus_status()
+        if status_code is None:
+            return None
+
+        warning, is_bus_off = _decode_pcan_status(status_code)
+        prev_warning = self._last_bus_warning.get(ch_id)
+        if warning is None:
+            st.bus_warning = None
+            self._last_bus_warning[ch_id] = None
+            self._bus_off_channels.discard(ch_id)
+        else:
+            st.bus_warning = warning
+            if warning != prev_warning:
+                st.error_count += 1
+                self._last_bus_warning[ch_id] = warning
+            if is_bus_off:
+                self._bus_off_channels.add(ch_id)
+                self._stop_channel_tx_jobs_for_bus_off(ch_id, warning)
+            else:
+                self._bus_off_channels.discard(ch_id)
+        return status_code
+
+    def _poll_connected_bus_statuses(self, force: bool = False) -> None:
+        for ch_id in list(self._transports.keys()):
+            self._poll_channel_bus_status(ch_id, force=force)
+
     def get_status_snapshot(self) -> dict[str, Any]:
+        if self.running:
+            self._poll_connected_bus_statuses(force=False)
         now = time.time()
         channels_out: dict[str, Any] = {}
         for ch_id, st in self.stats.items():
@@ -569,6 +767,19 @@ class WorkspaceSessionCoordinator:
         if transport is None:
             raise ValueError(f"Channel '{req.channel}' is not connected")
 
+        if cfg.interface == "pcan":
+            self._poll_channel_bus_status(req.channel, force=True)
+            if req.channel in self._bus_off_channels:
+                st = self.stats.get(req.channel)
+                reason = (
+                    f"Transmit rejected: {st.bus_warning}"
+                    if st is not None and st.bus_warning
+                    else f"Transmit rejected: channel '{req.channel}' is in PCAN BUSOFF"
+                )
+                if st is not None:
+                    st.last_tx_error = reason
+                raise RuntimeError(reason)
+
         job_id = req.job_id or f"tx_{uuid.uuid4().hex[:8]}"
         if job_id in self._tx_jobs:
             await self.stop_transmit_job(job_id)
@@ -589,14 +800,35 @@ class WorkspaceSessionCoordinator:
         )
 
         if not req.periodic:
-            await transport.send_frame(
-                arbitration_id=req.arbitration_id,
-                data=payload,
-                is_extended=is_extended,
-                is_fd=is_fd,
-            )
+            st = self.stats.get(req.channel)
+            info.attempt_count += 1
+            if st is not None:
+                st.tx_attempt_count += 1
+            try:
+                await transport.send_frame(
+                    arbitration_id=req.arbitration_id,
+                    data=payload,
+                    is_extended=is_extended,
+                    is_fd=is_fd,
+                )
+            except Exception as exc:
+                info.failed_count += 1
+                if st is not None:
+                    st.tx_failed_count += 1
+                status_code = self._poll_channel_bus_status(req.channel, force=True)
+                _kind, reason = _classify_tx_error(exc, status_code)
+                if st is not None and st.bus_warning and "bus" not in reason.lower():
+                    reason = f"{reason} ({st.bus_warning})"
+                info.last_error = reason
+                if st is not None:
+                    st.last_tx_error = reason
+                raise RuntimeError(reason) from exc
+
             info.sent_count = 1
             info.active = False
+            info.last_error = None
+            if st is not None:
+                st.last_tx_error = None
             return info
 
         job = _PeriodicTxTask(info=info, payload=payload)
@@ -606,22 +838,85 @@ class WorkspaceSessionCoordinator:
 
     async def _periodic_tx_loop(self, job: _PeriodicTxTask) -> None:
         interval_s = max(0.005, job.info.period_ms / 1000.0)
-        while job.info.active and self.running:
-            transport = self._transports.get(job.info.channel)
-            if transport is None:
-                break
-            try:
-                await transport.send_frame(
-                    arbitration_id=job.info.arbitration_id,
-                    data=job.payload,
-                    is_extended=job.info.is_extended,
-                    is_fd=job.info.is_fd,
-                )
-                job.info.sent_count += 1
-            except Exception:
-                break
-            await asyncio.sleep(interval_s)
-        job.info.active = False
+        consecutive_failures = 0
+        try:
+            while job.info.active and self.running:
+                transport = self._transports.get(job.info.channel)
+                st = self.stats.get(job.info.channel)
+                if transport is None or (st is not None and st.status != "connected"):
+                    reason = f"Cyclic TX stopped: channel '{job.info.channel}' is disconnected"
+                    job.info.last_error = reason
+                    if st is not None:
+                        st.last_tx_error = reason
+                    break
+
+                if job.info.channel in self._bus_off_channels:
+                    reason = (
+                        f"Cyclic TX stopped: {st.bus_warning}"
+                        if st is not None and st.bus_warning
+                        else f"Cyclic TX stopped: channel '{job.info.channel}' is in PCAN BUSOFF"
+                    )
+                    job.info.last_error = reason
+                    if st is not None:
+                        st.last_tx_error = reason
+                    break
+
+                job.info.attempt_count += 1
+                if st is not None:
+                    st.tx_attempt_count += 1
+
+                try:
+                    await transport.send_frame(
+                        arbitration_id=job.info.arbitration_id,
+                        data=job.payload,
+                        is_extended=job.info.is_extended,
+                        is_fd=job.info.is_fd,
+                    )
+                    job.info.sent_count += 1
+                    consecutive_failures = 0
+                    job.info.last_error = None
+                    if st is not None:
+                        st.last_tx_error = None
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    job.info.failed_count += 1
+                    consecutive_failures += 1
+                    if st is not None:
+                        st.tx_failed_count += 1
+                    status_code = self._poll_channel_bus_status(job.info.channel, force=True)
+                    kind, reason = _classify_tx_error(exc, status_code)
+                    if kind == "hard":
+                        stop_reason = f"Cyclic TX stopped: {reason}"
+                        job.info.last_error = stop_reason
+                        if st is not None:
+                            st.last_tx_error = stop_reason
+                        break
+                    if consecutive_failures >= _CYCLIC_TX_MAX_CONSECUTIVE_FAILURES:
+                        stop_reason = (
+                            f"Cyclic TX stopped after {consecutive_failures} consecutive failed sends: {reason}"
+                        )
+                        job.info.last_error = stop_reason
+                        if st is not None:
+                            st.last_tx_error = stop_reason
+                        break
+                    job.info.last_error = reason
+                    if st is not None:
+                        st.last_tx_error = reason
+                    backoff_s = max(
+                        interval_s,
+                        _CYCLIC_TX_BACKOFF_SCHEDULE_S[
+                            min(consecutive_failures - 1, len(_CYCLIC_TX_BACKOFF_SCHEDULE_S) - 1)
+                        ],
+                    )
+                    await asyncio.sleep(backoff_s)
+                    continue
+
+                if job.info.channel in self._bus_off_channels:
+                    break
+                await asyncio.sleep(interval_s)
+        finally:
+            job.info.active = False
 
     def list_transmit_jobs(self) -> list[TransmitJobInfo]:
         return [j.info for j in self._tx_jobs.values()]

@@ -36,7 +36,11 @@ class ChannelStats(BaseModel):
     fps: float = 0.0
     rx_count: int = 0
     tx_count: int = 0
+    tx_attempt_count: int = 0
+    tx_failed_count: int = 0
     error_count: int = 0
+    bus_warning: str | None = None
+    last_tx_error: str | None = None
 
 
 class DecodedSignalValue(BaseModel):
@@ -138,6 +142,9 @@ class TransmitJobInfo(BaseModel):
     data_hex: str
     active: bool = True
     sent_count: int = 0
+    attempt_count: int = 0
+    failed_count: int = 0
+    last_error: str | None = None
 
 
 class LoggingStartRequest(BaseModel):

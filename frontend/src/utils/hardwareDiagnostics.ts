@@ -163,10 +163,135 @@ export function summarizeChannelConnection(
     };
   }
 
+  if (hasBusOff(st.bus_warning)) {
+    return {
+      stateLabel: 'BUSOFF',
+      badgeClass: 'badge-coral',
+      canTransmit: false,
+      reasonIfBlocked: 'Controller is bus-off. Check the bus and wait for recovery before starting a new transmission.',
+    };
+  }
+
   return {
     stateLabel: 'CONNECTED · LIVE',
     badgeClass: 'badge-emerald',
     canTransmit: true,
     reasonIfBlocked: null,
   };
+}
+
+export interface ChannelTxCounterSummary {
+  hasAttemptBreakdown: boolean;
+  attempts: number;
+  accepted: number;
+  failed: number;
+}
+
+export function getChannelTxCounters(stats?: ChannelStats): ChannelTxCounterSummary {
+  const accepted = stats?.tx_count ?? 0;
+  const failed = stats?.tx_failed_count ?? 0;
+  const hasExplicitAttempts = typeof stats?.tx_attempt_count === 'number';
+  const hasExplicitFailed = typeof stats?.tx_failed_count === 'number';
+  const attempts = hasExplicitAttempts
+    ? (stats!.tx_attempt_count as number)
+    : accepted + failed;
+
+  return {
+    hasAttemptBreakdown: hasExplicitAttempts || hasExplicitFailed,
+    attempts,
+    accepted,
+    failed,
+  };
+}
+
+export interface JobTxCounterSummary {
+  hasAttemptBreakdown: boolean;
+  attempts: number;
+  accepted: number;
+  failed: number;
+}
+
+export function getJobTxCounters(job: {
+  sent_count: number;
+  attempt_count?: number;
+  failed_count?: number;
+}): JobTxCounterSummary {
+  const accepted = job.sent_count ?? 0;
+  const failed = job.failed_count ?? 0;
+  const hasExplicitAttempts = typeof job.attempt_count === 'number';
+  const hasExplicitFailed = typeof job.failed_count === 'number';
+  const attempts = hasExplicitAttempts ? (job.attempt_count as number) : accepted + failed;
+
+  return {
+    hasAttemptBreakdown: hasExplicitAttempts || hasExplicitFailed,
+    attempts,
+    accepted,
+    failed,
+  };
+}
+
+export interface BusWarningExplanation {
+  shortBadge: string;
+  badgeClass: string;
+  calloutClass: 'diag-callout-warn' | 'diag-callout-error';
+  headline: string;
+  guidance: string;
+}
+
+function hasBusOff(status?: string | null): boolean {
+  return /\bBUS[- ]?OFF\b/i.test(status ?? '');
+}
+
+export function describeBusWarningOrTxError(
+  busWarning?: string | null,
+  lastTxError?: string | null
+): BusWarningExplanation | null {
+  const warning = busWarning?.trim();
+  const previous = lastTxError?.trim();
+  // A job's stop reason can persist after the controller has recovered.
+  if (!warning) {
+    if (!previous) return null;
+    return {
+      shortBadge: 'LAST TX ERROR',
+      badgeClass: 'badge-amber',
+      calloutClass: 'diag-callout-warn',
+      headline: `Last TX error: ${previous}`,
+      guidance: 'Review the stopped job before restarting. Stopped jobs stay stopped after recovery.',
+    };
+  }
+
+  const off = hasBusOff(warning);
+  const full = /XMTFULL|QUEUE FULL|BUFFER FULL/i.test(warning);
+  const status = warning.toUpperCase().match(/BUSHEAVY|BUSPASSIVE|BUSLIGHT|BUSWARNING/);
+  return {
+    shortBadge: off ? 'BUSOFF' : full ? 'TX QUEUE FULL' : status?.[0] ?? 'BUS WARN',
+    badgeClass: off || full ? 'badge-coral' : 'badge-amber',
+    calloutClass: off || full ? 'diag-callout-error' : 'diag-callout-warn',
+    headline: warning,
+    guidance: off
+      ? 'TX is blocked. Check wiring, bitrate and termination. Restart jobs manually after recovery.'
+      : full
+      ? 'Stop cyclic TX and check the bus. Pending frames may be transmitted when the bus recovers.'
+      : 'Check termination, bitrate and the presence of an active peer. Missing ACK can cause repeated retries.',
+  };
+}
+
+export function formatJobDiagReason(lastError?: string | null, active = true): string | null {
+  const raw = (lastError ?? '').trim();
+  if (!raw) return null;
+  const upper = raw.toUpperCase();
+  const alreadyMentionsAck =
+    upper.includes('ACK') || upper.includes('TERMINATION') || upper.includes('BITRATE');
+  const ackHint =
+    !alreadyMentionsAck &&
+    (upper.includes('BUSHEAVY') ||
+      upper.includes('BUSPASSIVE') ||
+      upper.includes('BUSOFF') ||
+      upper.includes('QXMTFULL') ||
+      upper.includes('XMTFULL'))
+      ? ' (possible missing ACK / peer, termination, or bitrate mismatch)'
+      : '';
+  const hasStopPrefix = /^cyclic tx stopped/i.test(raw) || /^stopped:/i.test(raw);
+  const prefix = hasStopPrefix ? '' : active ? 'Retry / warning: ' : 'Stopped: ';
+  return `${prefix}${raw}${ackHint}`;
 }
