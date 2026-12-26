@@ -1,5 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { ChannelConfig, DbcDetail, SignalSamplePoint } from '../types';
+import type {
+  ChannelConfig,
+  DbcDetail,
+  EngineStatusSnapshot,
+  SignalSamplePoint,
+} from '../types';
+import {
+  ACTIVE_SIGNAL_WINDOW_SECONDS,
+  filterActiveCatalogSignals,
+  type ActiveCatalogSignal,
+} from '../utils/activeSignalCatalog';
 import {
   TRACE_COLORS,
   hexToRgba,
@@ -31,9 +41,11 @@ interface PlotLaneGroup {
 
 interface GraphicsWindowProps {
   signalBuffersRef: React.MutableRefObject<Map<string, SignalSamplePoint[]>>;
-  availableSignals: { key: string; channel: string; message: string; signal: string; unit: string }[];
-  dbcDetails: Record<string, DbcDetail>;
+  availableSignals: ActiveCatalogSignal[];
+  dbcDetails?: Record<string, DbcDetail>;
   channels?: Record<string, ChannelConfig>;
+  status?: EngineStatusSnapshot;
+  wsConnected?: boolean;
   selectedSignals: PlottedSignalConfig[];
   onToggleSignal: (key: string, unit?: string) => void;
   onChangeAxis: (key: string, axis: 'Y1' | 'Y2') => void;
@@ -113,6 +125,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   availableSignals,
   dbcDetails,
   channels,
+  status,
+  wsConnected = true,
   selectedSignals,
   onToggleSignal,
   onChangeAxis,
@@ -305,47 +319,17 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     }
   };
 
-  // Merge signals from loaded DBCs and live received signals so user can pick before or after Start
-  const catalogSignals = useMemo(() => {
-    const map = new Map<
-      string,
-      { key: string; channel: string; message: string; signal: string; unit: string }
-    >();
-    for (const item of availableSignals) {
-      map.set(item.key, item);
-    }
-    for (const detail of Object.values(dbcDetails)) {
-      const boundChannels = channels
-        ? Object.values(channels)
-            .filter((ch) => ch.dbc_ids.includes(detail.dbc_id))
-            .map((ch) => ch.id)
-        : [detail.filename.toLowerCase().includes('j1939') ? 'CAN2' : 'CAN1'];
-      for (const chId of boundChannels) {
-        for (const msg of detail.messages) {
-          for (const sig of msg.signals) {
-            const key = `${chId}.${msg.name}.${sig.name}`;
-            if (!map.has(key)) {
-              map.set(key, {
-                key,
-                channel: chId,
-                message: msg.name,
-                signal: sig.name,
-                unit: sig.unit || '',
-              });
-            }
-          }
-        }
-      }
-    }
-    const q = signalSearch.trim().toLowerCase();
-    return Array.from(map.values()).filter(
-      (s) =>
-        !q ||
-        s.signal.toLowerCase().includes(q) ||
-        s.message.toLowerCase().includes(q) ||
-        s.channel.toLowerCase().includes(q)
-    );
-  }, [availableSignals, dbcDetails, channels, signalSearch]);
+  // Signal Catalog strictly reflects live/replayed decoded numeric signals active within the last 5 seconds
+  const catalogSignals = useMemo(
+    () => filterActiveCatalogSignals(availableSignals, signalSearch),
+    [availableSignals, signalSearch]
+  );
+
+  const hasSearchFilter = signalSearch.trim().length > 0;
+  const hasAnyBoundDbc = useMemo(() => {
+    if (!channels || !dbcDetails) return Object.keys(dbcDetails || {}).length > 0;
+    return Object.values(channels).some((ch) => ch.enabled && ch.dbc_ids.length > 0);
+  }, [channels, dbcDetails]);
 
   // Periodic readout refresh at 5 Hz for semantic HTML Cursor Delta Measurement table
   useEffect(() => {
@@ -1589,70 +1573,149 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             </button>
           </div>
 
-          <h3 className="section-heading" style={{ marginTop: '2px' }}>
-            Signal Catalog ({catalogSignals.length})
-          </h3>
-          <input
-            id="inp-graphics-signal-search"
-            name="graphics_signal_search"
-            title="Search DBC Signal to Plot"
-            type="text"
-            className="input"
-            placeholder="Search signal (e.g. EngineSpeed, RPM)..."
-            value={signalSearch}
-            onChange={(e) => setSignalSearch(e.target.value)}
-          />
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginTop: '2px', flexWrap: 'wrap' }}>
+            <h3 className="section-heading" id="graphics-signal-catalog-heading">
+              Signal Catalog ({hasSearchFilter ? `${catalogSignals.length}/${availableSignals.length}` : availableSignals.length})
+            </h3>
+            <span
+              className={`badge ${availableSignals.length > 0 ? 'badge-emerald' : ''}`}
+              title={`Shows decoded numeric signals sampled on the bus or replay stream within the last ${ACTIVE_SIGNAL_WINDOW_SECONDS} seconds`}
+            >
+              Active · {ACTIVE_SIGNAL_WINDOW_SECONDS}s window
+            </span>
+          </div>
+          <div className="text-muted-xs" style={{ marginTop: '-4px' }}>
+            Only decoded numeric signals seen in the last {ACTIVE_SIGNAL_WINDOW_SECONDS}s appear here.
+          </div>
+          <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+            <input
+              id="inp-graphics-signal-search"
+              name="graphics_signal_search"
+              title="Search active bus signals by signal, message, or channel"
+              type="text"
+              className="input"
+              style={{ flex: 1 }}
+              placeholder="Search active signals (name, msg, ch)..."
+              value={signalSearch}
+              onChange={(e) => setSignalSearch(e.target.value)}
+            />
+            {hasSearchFilter && (
+              <button
+                id="btn-graphics-clear-signal-search"
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setSignalSearch('')}
+                title="Clear signal catalog search filter"
+              >
+                ×
+              </button>
+            )}
+          </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', overflow: 'auto', flex: 1 }}>
-            {catalogSignals.map((item) => {
-              const active = selectedSignals.find((s) => s.key === item.key);
-              return (
-                <div
-                  key={item.key}
-                  draggable
-                  onDragStart={(e) => {
-                    e.dataTransfer.setData('text/plain', JSON.stringify({ key: item.key, unit: item.unit }));
-                  }}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '6px',
-                    padding: '5px 7px',
-                    borderRadius: 'var(--radius-xs)',
-                    background: active ? 'var(--bg-row-selected)' : 'var(--bg-panel)',
-                    border: `1px solid ${active ? hexToRgba(active.color, 0.45) : 'var(--border-subtle)'}`,
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div
-                      className="mono text-sm"
-                      style={{
-                        fontWeight: 600,
-                        color: active ? active.color : 'var(--text-primary)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {item.signal} {item.unit ? `(${item.unit})` : ''}
-                    </div>
-                    <div className="text-muted-xs">
-                      {item.channel} · {item.message}
-                    </div>
-                  </div>
-
-                  <button
-                    id={`btn-toggle-plot-${item.channel}-${item.signal}`}
-                    type="button"
-                    className={`btn btn-xs ${active ? 'btn-primary' : ''}`}
-                    onClick={() => onToggleSignal(item.key, item.unit)}
-                  >
-                    {active ? 'Plotted' : '+ Plot'}
-                  </button>
+          <div
+            id="graphics-signal-catalog-list"
+            style={{ display: 'flex', flexDirection: 'column', gap: '5px', overflow: 'auto', flex: 1 }}
+          >
+            {availableSignals.length === 0 ? (
+              <div
+                id="graphics-catalog-empty-state"
+                className="empty-state-box"
+                style={{ padding: '12px 10px', textAlign: 'left', lineHeight: 1.45 }}
+              >
+                <div style={{ fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '4px' }}>
+                  No active signals in the last {ACTIVE_SIGNAL_WINDOW_SECONDS}s
                 </div>
-              );
-            })}
+                {!wsConnected ? (
+                  <div className="text-muted-xs">
+                    Live stream disconnected. Waiting to reconnect to MacVector engine…
+                  </div>
+                ) : status && !status.running && !status.replaying ? (
+                  <div className="text-muted-xs">
+                    Measurement is stopped. Press <strong className="mono">Start Measurement (⌘R)</strong> or run an
+                    offline replay to discover live signals on the bus.
+                  </div>
+                ) : !hasAnyBoundDbc ? (
+                  <div className="text-muted-xs">
+                    No DBC database is bound to an enabled channel. Load and bind a <code className="mono">.dbc</code>{' '}
+                    in <strong>Bus &amp; Hardware Config</strong> so incoming frames decode into signals.
+                  </div>
+                ) : (
+                  <div className="text-muted-xs">
+                    Listening for decoded numeric CAN / J1939 signals on connected channels. Signals appear
+                    automatically on arrival and expire after {ACTIVE_SIGNAL_WINDOW_SECONDS}s of inactivity (existing
+                    plots above stay intact).
+                  </div>
+                )}
+              </div>
+            ) : catalogSignals.length === 0 ? (
+              <div
+                id="graphics-catalog-no-match-state"
+                className="empty-state-box"
+                style={{ padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'center' }}
+              >
+                <div className="text-muted-xs">
+                  No active signals match <strong className="mono">&ldquo;{signalSearch.trim()}&rdquo;</strong> ({availableSignals.length}{' '}
+                  active in last {ACTIVE_SIGNAL_WINDOW_SECONDS}s).
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setSignalSearch('')}
+                >
+                  Clear Filter
+                </button>
+              </div>
+            ) : (
+              catalogSignals.map((item) => {
+                const active = selectedSignals.find((s) => s.key === item.key);
+                return (
+                  <div
+                    key={item.key}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData('text/plain', JSON.stringify({ key: item.key, unit: item.unit }));
+                    }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '6px',
+                      padding: '5px 7px',
+                      borderRadius: 'var(--radius-xs)',
+                      background: active ? 'var(--bg-row-selected)' : 'var(--bg-panel)',
+                      border: `1px solid ${active ? hexToRgba(active.color, 0.45) : 'var(--border-subtle)'}`,
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div
+                        className="mono text-sm"
+                        style={{
+                          fontWeight: 600,
+                          color: active ? active.color : 'var(--text-primary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {item.signal} {item.unit ? `(${item.unit})` : ''}
+                      </div>
+                      <div className="text-muted-xs">
+                        {item.channel} · {item.message}
+                      </div>
+                    </div>
+
+                    <button
+                      id={`btn-toggle-plot-${item.channel}-${item.message}-${item.signal}`}
+                      type="button"
+                      className={`btn btn-xs ${active ? 'btn-primary' : ''}`}
+                      onClick={() => onToggleSignal(item.key, item.unit)}
+                    >
+                      {active ? 'Plotted' : '+ Plot'}
+                    </button>
+                  </div>
+                );
+              })
+            )}
           </div>
         </aside>
 

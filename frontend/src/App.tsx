@@ -24,6 +24,14 @@ import type {
   HardwareInterfaceInfo,
   SignalSamplePoint,
 } from './types';
+import {
+  ACTIVE_SIGNAL_WINDOW_MS,
+  ingestActiveSignalsFromBatch,
+  pruneExpiredActiveSignals,
+  snapshotActiveCatalogSignals,
+  type ActiveCatalogSignal,
+  type ActiveSignalTrackerEntry,
+} from './utils/activeSignalCatalog';
 
 const MAX_SCROLL_BUFFER = 3000;
 const MAX_SIGNAL_SAMPLES = 3600;
@@ -57,10 +65,28 @@ export const App: React.FC = () => {
   const [traceFilterText, setTraceFilterText] = useState('');
   const [traceChannelFilter, setTraceChannelFilter] = useState('ALL');
   const signalBuffersRef = useRef<Map<string, SignalSamplePoint[]>>(new Map());
-  const [observedSignals, setObservedSignals] = useState<
-    { key: string; channel: string; message: string; signal: string; unit: string }[]
-  >([]);
-  const observedKeysRef = useRef<Set<string>>(new Set());
+  const activeSignalsTrackerRef = useRef<Map<string, ActiveSignalTrackerEntry>>(new Map());
+  const [activeCatalogSignals, setActiveCatalogSignals] = useState<ActiveCatalogSignal[]>([]);
+  const channelsRef = useRef<Record<string, ChannelConfig>>({});
+  const statusRef = useRef<EngineStatusSnapshot>(status);
+
+  useEffect(() => {
+    channelsRef.current = channels;
+  }, [channels]);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  const clearActiveSignalCatalog = useCallback(() => {
+    const hadAny = activeSignalsTrackerRef.current.size > 0;
+    activeSignalsTrackerRef.current.clear();
+    if (hadAny) {
+      setActiveCatalogSignals([]);
+    } else {
+      setActiveCatalogSignals((prev) => (prev.length === 0 ? prev : []));
+    }
+  }, []);
 
   const signalColorOverridesRef = useRef<Record<string, string>>(loadSignalColorOverrides());
 
@@ -134,121 +160,164 @@ export const App: React.FC = () => {
   }, [loadInitialMetadata]);
 
   // Ingest incoming frame batches into scroll ring buffer, overwrite map, and oscilloscope signal buffers
-  const ingestFrames = useCallback((incoming: CanFrameRecord[]) => {
-    if (!incoming.length) return;
+  const ingestFrames = useCallback(
+    (
+      incoming: CanFrameRecord[],
+      packetType?: string,
+      packetStats?: EngineStatusSnapshot
+    ) => {
+      if (!incoming.length) return;
 
-    setScrollFrames((prev) => {
-      const combined = prev.concat(incoming);
-      return combined.length > MAX_SCROLL_BUFFER
-        ? combined.slice(combined.length - MAX_SCROLL_BUFFER)
-        : combined;
-    });
+      setScrollFrames((prev) => {
+        const combined = prev.concat(incoming);
+        return combined.length > MAX_SCROLL_BUFFER
+          ? combined.slice(combined.length - MAX_SCROLL_BUFFER)
+          : combined;
+      });
 
-    setOverwriteMap((prev) => {
-      const next = new Map(prev);
-      for (const f of incoming) {
-        const groupId = f.j1939 ? `PGN_${f.j1939.pgn}_SA_${f.j1939.sa}` : f.id_hex;
-        const key = `${f.channel}:${f.direction}:${groupId}`;
-        const existing = next.get(key);
+      setOverwriteMap((prev) => {
+        const next = new Map(prev);
+        for (const f of incoming) {
+          const groupId = f.j1939 ? `PGN_${f.j1939.pgn}_SA_${f.j1939.sa}` : f.id_hex;
+          const key = `${f.channel}:${f.direction}:${groupId}`;
+          const existing = next.get(key);
 
-        if (!existing) {
+          if (!existing) {
+            next.set(key, {
+              key,
+              frame: f,
+              count: 1,
+              firstRelTime: f.rel_time,
+              lastCycleMs: null,
+              avgCycleMs: null,
+              minCycleMs: null,
+              maxCycleMs: null,
+              changedByteMask: [],
+            });
+            continue;
+          }
+
+          const rawDeltaMs = (f.timestamp - existing.frame.timestamp) * 1000;
+          const cycleMs =
+            rawDeltaMs > 0.05 ? rawDeltaMs : f.dt > 0 ? f.dt * 1000 : null;
+
+          const avgCycleMs =
+            cycleMs !== null
+              ? existing.avgCycleMs !== null
+                ? existing.avgCycleMs * 0.75 + cycleMs * 0.25
+                : cycleMs
+              : existing.avgCycleMs;
+          const minCycleMs =
+            cycleMs !== null
+              ? existing.minCycleMs !== null
+                ? Math.min(existing.minCycleMs, cycleMs)
+                : cycleMs
+              : existing.minCycleMs;
+          const maxCycleMs =
+            cycleMs !== null
+              ? existing.maxCycleMs !== null
+                ? Math.max(existing.maxCycleMs, cycleMs)
+                : cycleMs
+              : existing.maxCycleMs;
+
+          const prevBytes = existing.frame.data_hex.trim()
+            ? existing.frame.data_hex.trim().split(/\s+/)
+            : [];
+          const currBytes = f.data_hex.trim() ? f.data_hex.trim().split(/\s+/) : [];
+          const changedByteMask = currBytes.map((b, idx) => prevBytes[idx] !== b);
+
           next.set(key, {
             key,
             frame: f,
-            count: 1,
-            firstRelTime: f.rel_time,
-            lastCycleMs: null,
-            avgCycleMs: null,
-            minCycleMs: null,
-            maxCycleMs: null,
-            changedByteMask: [],
-          });
-          continue;
-        }
-
-        const rawDeltaMs = (f.timestamp - existing.frame.timestamp) * 1000;
-        const cycleMs =
-          rawDeltaMs > 0.05 ? rawDeltaMs : f.dt > 0 ? f.dt * 1000 : null;
-
-        const avgCycleMs =
-          cycleMs !== null
-            ? existing.avgCycleMs !== null
-              ? existing.avgCycleMs * 0.75 + cycleMs * 0.25
-              : cycleMs
-            : existing.avgCycleMs;
-        const minCycleMs =
-          cycleMs !== null
-            ? existing.minCycleMs !== null
-              ? Math.min(existing.minCycleMs, cycleMs)
-              : cycleMs
-            : existing.minCycleMs;
-        const maxCycleMs =
-          cycleMs !== null
-            ? existing.maxCycleMs !== null
-              ? Math.max(existing.maxCycleMs, cycleMs)
-              : cycleMs
-            : existing.maxCycleMs;
-
-        const prevBytes = existing.frame.data_hex.trim()
-          ? existing.frame.data_hex.trim().split(/\s+/)
-          : [];
-        const currBytes = f.data_hex.trim() ? f.data_hex.trim().split(/\s+/) : [];
-        const changedByteMask = currBytes.map((b, idx) => prevBytes[idx] !== b);
-
-        next.set(key, {
-          key,
-          frame: f,
-          count: existing.count + 1,
-          firstRelTime: existing.firstRelTime,
-          lastCycleMs: cycleMs ?? existing.lastCycleMs,
-          avgCycleMs,
-          minCycleMs,
-          maxCycleMs,
-          changedByteMask,
-        });
-      }
-      return next;
-    });
-
-    const newlyDiscovered: {
-      key: string;
-      channel: string;
-      message: string;
-      signal: string;
-      unit: string;
-    }[] = [];
-
-    for (const f of incoming) {
-      const msgPart = f.message_name || f.id_hex;
-      for (const [sigName, sigVal] of Object.entries(f.signals)) {
-        if (typeof sigVal.value !== 'number') continue;
-        const key = `${f.channel}.${msgPart}.${sigName}`;
-        let buf = signalBuffersRef.current.get(key);
-        if (!buf) {
-          buf = [];
-          signalBuffersRef.current.set(key, buf);
-        }
-        buf.push({ t: f.rel_time, v: sigVal.value });
-        if (buf.length > MAX_SIGNAL_SAMPLES) {
-          buf.splice(0, buf.length - MAX_SIGNAL_SAMPLES);
-        }
-        if (!observedKeysRef.current.has(key)) {
-          observedKeysRef.current.add(key);
-          newlyDiscovered.push({
-            key,
-            channel: f.channel,
-            message: msgPart,
-            signal: sigName,
-            unit: sigVal.unit || '',
+            count: existing.count + 1,
+            firstRelTime: existing.firstRelTime,
+            lastCycleMs: cycleMs ?? existing.lastCycleMs,
+            avgCycleMs,
+            minCycleMs,
+            maxCycleMs,
+            changedByteMask,
           });
         }
-      }
-    }
+        return next;
+      });
 
-    if (newlyDiscovered.length > 0) {
-      setObservedSignals((prev) => prev.concat(newlyDiscovered));
-    }
+      for (const f of incoming) {
+        const msgPart = f.message_name || f.id_hex;
+        for (const [sigName, sigVal] of Object.entries(f.signals)) {
+          if (typeof sigVal.value !== 'number' || !Number.isFinite(sigVal.value)) continue;
+          const key = `${f.channel}.${msgPart}.${sigName}`;
+          let buf = signalBuffersRef.current.get(key);
+          if (!buf) {
+            buf = [];
+            signalBuffersRef.current.set(key, buf);
+          }
+          buf.push({ t: f.rel_time, v: sigVal.value });
+          if (buf.length > MAX_SIGNAL_SAMPLES) {
+            buf.splice(0, buf.length - MAX_SIGNAL_SAMPLES);
+          }
+        }
+      }
+
+      // Track live active signals using local monotonic arrival time (ignoring historical WS snapshots
+      // and unconfirmed physical TX-only submissions).
+      const arrivalMonoMs = performance.now();
+      const effectiveStats = packetStats ?? statusRef.current;
+      const changed = ingestActiveSignalsFromBatch(
+        activeSignalsTrackerRef.current,
+        incoming,
+        arrivalMonoMs,
+        {
+          packetType,
+          running: effectiveStats.running,
+          replaying: effectiveStats.replaying,
+          channels: channelsRef.current,
+        }
+      );
+      const pruned = pruneExpiredActiveSignals(
+        activeSignalsTrackerRef.current,
+        arrivalMonoMs,
+        ACTIVE_SIGNAL_WINDOW_MS
+      );
+      if (changed || pruned) {
+        setActiveCatalogSignals(snapshotActiveCatalogSignals(activeSignalsTrackerRef.current));
+      }
+    },
+    []
+  );
+
+  // Periodically expire idle signals from the active catalog even when all bus traffic stops
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (activeSignalsTrackerRef.current.size === 0) return;
+      const nowMonoMs = performance.now();
+      if (
+        pruneExpiredActiveSignals(
+          activeSignalsTrackerRef.current,
+          nowMonoMs,
+          ACTIVE_SIGNAL_WINDOW_MS
+        )
+      ) {
+        setActiveCatalogSignals(snapshotActiveCatalogSignals(activeSignalsTrackerRef.current));
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
   }, []);
+
+  // Clear active signal catalog when measurement stops and no offline replay is running
+  const prevRunningRef = useRef<boolean>(status.running);
+  const prevReplayingRef = useRef<boolean>(status.replaying);
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    const wasReplaying = prevReplayingRef.current;
+    prevRunningRef.current = status.running;
+    prevReplayingRef.current = status.replaying;
+
+    if (wasRunning && !status.running && !status.replaying) {
+      clearActiveSignalCatalog();
+    } else if (!status.running && wasReplaying && !status.replaying) {
+      clearActiveSignalCatalog();
+    }
+  }, [status.running, status.replaying, clearActiveSignalCatalog]);
 
   // Real-time WebSocket stream connection
   useEffect(() => {
@@ -276,10 +345,11 @@ export const App: React.FC = () => {
             frames?: CanFrameRecord[];
           };
           if (payload.stats) {
+            statusRef.current = payload.stats;
             setStatus(payload.stats);
           }
           if (payload.frames && payload.frames.length > 0) {
-            ingestFrames(payload.frames);
+            ingestFrames(payload.frames, payload.type, payload.stats);
           }
         } catch {
           // ignore malformed packet
@@ -287,6 +357,7 @@ export const App: React.FC = () => {
       };
       ws.onclose = () => {
         setWsConnected(false);
+        clearActiveSignalCatalog();
         if (alive) {
           retryTimer = window.setTimeout(connect, 1200);
         }
@@ -299,24 +370,35 @@ export const App: React.FC = () => {
       window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [ingestFrames]);
+  }, [ingestFrames, clearActiveSignalCatalog]);
 
   const handleClearBuffers = useCallback(() => {
     setScrollFrames([]);
     setOverwriteMap(new Map());
     signalBuffersRef.current.clear();
-  }, []);
+    clearActiveSignalCatalog();
+  }, [clearActiveSignalCatalog]);
 
   const handleToggleMeasurement = useCallback(async () => {
     if (status.running) {
       const next = await api.stopMeasurement();
+      statusRef.current = next;
       setStatus(next);
+      if (!next.replaying) {
+        clearActiveSignalCatalog();
+      }
     } else {
-      handleClearBuffers();
+      setScrollFrames([]);
+      setOverwriteMap(new Map());
+      signalBuffersRef.current.clear();
+      if (!status.replaying) {
+        clearActiveSignalCatalog();
+      }
       const next = await api.startMeasurement();
+      statusRef.current = next;
       setStatus(next);
     }
-  }, [status.running, handleClearBuffers]);
+  }, [status.running, status.replaying, clearActiveSignalCatalog]);
 
   const handleUploadDbc = useCallback(
     async (filename: string, content: string, targetChannel?: string): Promise<string> => {
@@ -605,9 +687,11 @@ export const App: React.FC = () => {
         {activeTab === 'graphics' && (
           <GraphicsWindow
             signalBuffersRef={signalBuffersRef}
-            availableSignals={observedSignals}
+            availableSignals={activeCatalogSignals}
             dbcDetails={dbcDetails}
             channels={channels}
+            status={status}
+            wsConnected={wsConnected}
             selectedSignals={plottedSignals}
             onToggleSignal={handleTogglePlotSignal}
             onChangeAxis={handleChangePlotAxis}
@@ -641,9 +725,11 @@ export const App: React.FC = () => {
             right={
               <GraphicsWindow
                 signalBuffersRef={signalBuffersRef}
-                availableSignals={observedSignals}
+                availableSignals={activeCatalogSignals}
                 dbcDetails={dbcDetails}
                 channels={channels}
+                status={status}
+                wsConnected={wsConnected}
                 selectedSignals={plottedSignals}
                 onToggleSignal={handleTogglePlotSignal}
                 onChangeAxis={handleChangePlotAxis}
@@ -695,9 +781,14 @@ export const App: React.FC = () => {
             interfaces={interfaces}
             dbcs={dbcs}
             onSaveChannel={async (cfg) => {
+              const wasRunning = statusRef.current.running;
               const res = await api.saveChannel(cfg);
               setChannels((prev) => ({ ...prev, [cfg.id]: res.config }));
+              statusRef.current = res.status;
               setStatus(res.status);
+              if (wasRunning && !res.status.replaying) {
+                clearActiveSignalCatalog();
+              }
             }}
             onLoadSampleDbc={async (sample, bindCh) => {
               const detail = await api.loadSampleDbc(sample, bindCh);
