@@ -513,15 +513,16 @@ class WorkspaceSessionCoordinator:
 
     async def transmit(self, req: TransmitRequest) -> TransmitJobInfo:
         """Send a single-shot frame or start/update a periodic cyclic transmit job."""
-        if not self.running:
-            await self.start_measurement()
+        cfg = self.channels.get(req.channel)
+        if cfg is None:
+            raise ValueError(f"Channel '{req.channel}' is not configured")
 
-        transport = self._transports.get(req.channel)
-        if transport is None:
-            raise ValueError(f"Channel '{req.channel}' is not connected")
+        if req.arbitration_id < 0 or req.arbitration_id > 0x1FFFFFFF:
+            raise ValueError(
+                f"Arbitration ID {req.arbitration_id} out of range (must be 0x0..0x1FFFFFFF)"
+            )
 
         msg_name: str | None = None
-        is_extended = req.is_extended or (req.arbitration_id > 0x7FF)
         if req.mode == "signals":
             payload, msg = self.dbc_engine.encode_frame(
                 dbc_id=req.dbc_id,
@@ -529,12 +530,44 @@ class WorkspaceSessionCoordinator:
                 signal_values=req.signal_values,
             )
             msg_name = msg.name
-            is_extended = bool(msg.is_extended_frame) or is_extended
+            is_extended = bool(req.is_extended) or bool(msg.is_extended_frame)
+            is_fd = bool(req.is_fd) or bool(getattr(msg, "is_fd", False))
         else:
+            is_extended = bool(req.is_extended)
+            is_fd = bool(req.is_fd)
             cleaned = req.data_hex.replace("0x", "").replace(",", " ").replace(" ", "").strip()
             if len(cleaned) % 2 != 0:
                 raise ValueError("Hex payload must contain an even number of hex digits")
             payload = bytes.fromhex(cleaned) if cleaned else b""
+
+        if not is_extended and req.arbitration_id > 0x7FF:
+            raise ValueError(
+                f"Standard CAN ID 0x{req.arbitration_id:X} exceeds 11-bit max (0x7FF); "
+                "set is_extended=True for 29-bit extended IDs"
+            )
+        if is_fd and not cfg.fd:
+            raise ValueError(
+                f"CAN FD frame cannot be transmitted on Classic CAN channel '{req.channel}' (fd=False)"
+            )
+        if is_fd and len(payload) > 64:
+            raise ValueError(f"CAN FD payload length {len(payload)} exceeds maximum of 64 bytes")
+        if not is_fd and len(payload) > 8:
+            raise ValueError(f"Classic CAN payload length {len(payload)} exceeds maximum of 8 bytes")
+
+        if not self.running:
+            has_enabled_hardware = any(
+                ch.enabled and ch.interface != "virtual" for ch in self.channels.values()
+            )
+            if has_enabled_hardware:
+                raise RuntimeError(
+                    "Measurement is stopped with enabled hardware channel(s); "
+                    "start measurement explicitly before transmitting"
+                )
+            await self.start_measurement()
+
+        transport = self._transports.get(req.channel)
+        if transport is None:
+            raise ValueError(f"Channel '{req.channel}' is not connected")
 
         job_id = req.job_id or f"tx_{uuid.uuid4().hex[:8]}"
         if job_id in self._tx_jobs:
@@ -547,7 +580,7 @@ class WorkspaceSessionCoordinator:
             id_hex=f"0x{req.arbitration_id:08X}" if is_extended else f"0x{req.arbitration_id:03X}",
             message_name=msg_name,
             is_extended=is_extended,
-            is_fd=req.is_fd,
+            is_fd=is_fd,
             periodic=req.periodic,
             period_ms=req.period_ms,
             data_hex=payload.hex(" ").upper(),
@@ -560,7 +593,7 @@ class WorkspaceSessionCoordinator:
                 arbitration_id=req.arbitration_id,
                 data=payload,
                 is_extended=is_extended,
-                is_fd=req.is_fd,
+                is_fd=is_fd,
             )
             info.sent_count = 1
             info.active = False

@@ -43,13 +43,39 @@ def _detect_serial_ports() -> list[str]:
 
 def _check_pcan_driver() -> tuple[bool, list[str], str]:
     sys_name = platform.system()
-    if sys_name == "Darwin":
-        lib = ctypes.util.find_library("PCBUSB")
-        has_lib = lib is not None or bool(glob.glob("/usr/local/lib/libPCBUSB*.dylib") or glob.glob("/opt/homebrew/lib/libPCBUSB*.dylib"))
-        note = "MacCAN libPCBUSB.dylib detected" if has_lib else "Install MacCAN PCBUSB library for PEAK PCAN-USB on macOS"
-        return has_lib, ["PCAN_USBBUS1", "PCAN_USBBUS2"], note
-    lib = ctypes.util.find_library("pcanbasic")
-    return lib is not None, ["PCAN_USBBUS1", "PCAN_USBBUS2"], "PEAK PCAN-Basic / MacCAN PCBUSB interface"
+    try:
+        from can.interfaces.pcan.basic import PCANBasic
+
+        PCANBasic()
+    except Exception as exc:
+        if sys_name == "Darwin":
+            note = (
+                f"PCAN driver unavailable ({exc}). "
+                "Install MacCAN PCBUSB (libPCBUSB.dylib) for PEAK PCAN-USB on macOS."
+            )
+        else:
+            note = f"PCAN driver unavailable ({exc}). Install PEAK PCAN-Basic driver."
+        return False, [], note
+
+    try:
+        detected_cfgs: list[dict[str, Any]] = can.detect_available_configs(interfaces=["pcan"])
+    except Exception as exc:
+        return True, [], f"PCAN driver loaded, but channel discovery failed ({exc})."
+
+    channels: list[str] = []
+    for cfg in detected_cfgs:
+        ch = str(cfg.get("channel", "")).strip()
+        if ch and ch not in channels:
+            channels.append(ch)
+
+    if channels:
+        note = f"PCAN driver loaded; detected {len(channels)} channel(s): {', '.join(channels)}."
+    else:
+        note = (
+            "PCAN driver loaded, but no PEAK CAN channels detected. "
+            "Connect a PCAN adapter and ensure it is not exclusively opened by another app."
+        )
+    return True, channels, note
 
 
 def _check_module(mod_name: str) -> bool:
