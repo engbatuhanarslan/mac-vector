@@ -61,11 +61,12 @@ elif [ "$TARGET_ARCH" = "x64" ]; then
   ARCH_FLAGS="--x64"
 fi
 
+# The workflow uploads build artifacts separately. Never publish a draft release here.
 if [ "$HOST_OS" = "Darwin" ] && [ "$BUILD_DMG" != "0" ]; then
-  npx electron-builder --mac dir dmg $ARCH_FLAGS
+  npx electron-builder --mac dir dmg $ARCH_FLAGS --publish never
 else
   # On non-macOS hosts (or when DMG=0), build unpacked MacVector.app bundle directories for arm64 & x64
-  npx electron-builder --mac dir $ARCH_FLAGS
+  npx electron-builder --mac dir $ARCH_FLAGS --publish never
 fi
 
 echo "==> [4/4] Verifying MacVector.app Bundle Integrity..."
