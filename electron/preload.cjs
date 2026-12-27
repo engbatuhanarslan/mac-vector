@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('macvectorDesktop', {
   openDbcDialog: () => ipcRenderer.invoke('dialog:open-dbc'),
   saveDbcDialog: (defaultFilename, content) =>
     ipcRenderer.invoke('dialog:save-dbc', { defaultFilename, content }),
+  saveSignalExport: (defaultFilename, bytes) =>
+    ipcRenderer.invoke('dialog:save-signal-export', { defaultFilename, bytes }),
   onMenuCommand: (callback) => {
     const handler = (_event, command) => callback(command);
     ipcRenderer.on('menu:command', handler);

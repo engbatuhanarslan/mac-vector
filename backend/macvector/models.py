@@ -24,6 +24,7 @@ class ChannelConfig(BaseModel):
     fd: bool = Field(default=False)
     data_bitrate: int = Field(default=2000000)
     protocol_hint: Literal["can", "j1939"] = "can"
+    listen_only: bool = False
     dbc_ids: list[str] = Field(default_factory=list)
     simulator_profile: Literal["none", "ev_powertrain", "j1939_fleet", "mixed"] = "ev_powertrain"
 
@@ -115,8 +116,7 @@ class SignalUpdatePayload(BaseModel):
     spn: int | None = None
 
 
-class TransmitRequest(BaseModel):
-    job_id: str | None = None
+class TransmitPayload(BaseModel):
     channel: str = "CAN1"
     arbitration_id: int
     is_extended: bool = False
@@ -127,6 +127,18 @@ class TransmitRequest(BaseModel):
     data_hex: str = "00 00 00 00 00 00 00 00"
     dbc_id: str | None = None
     signal_values: dict[str, float | int | str] = Field(default_factory=dict)
+
+
+class TransmitRequest(TransmitPayload):
+    job_id: str | None = None
+
+
+class TxMessageDraft(TransmitPayload):
+    name: str = Field(default="", max_length=128)
+
+
+class TxMessage(TxMessageDraft):
+    id: str
 
 
 class TransmitJobInfo(BaseModel):
@@ -150,6 +162,23 @@ class TransmitJobInfo(BaseModel):
 class LoggingStartRequest(BaseModel):
     filename: str | None = None
     format: Literal["asc", "blf", "csv"] = "asc"
+
+
+class LoggingTriggerConfig(BaseModel):
+    enabled: bool = False
+    key: str = ""
+    op: Literal[">", "<"] = ">"
+    threshold: float = 0.0
+    format: Literal["asc", "blf", "csv"] = "asc"
+
+
+class LoggingTriggerState(LoggingTriggerConfig):
+    fired: bool = False
+    error: str | None = None
+
+
+class LoggingCompareRequest(BaseModel):
+    files: list[str]
 
 
 class ReplayStartRequest(BaseModel):

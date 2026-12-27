@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiBase } from '../api/client';
 import type {
   ChannelConfig,
   DbcDetail,
   EngineStatusSnapshot,
   TransmitJobInfo,
+  TransmitMessageDefinition,
+  TransmitMessagePayload,
 } from '../types';
 import {
   describeBusWarningOrTxError,
@@ -16,11 +18,27 @@ import {
   isPhysicalHardwareInterface,
   summarizeChannelConnection,
 } from '../utils/hardwareDiagnostics';
+import {
+  buildDefaultSignalValuesForMessage,
+  buildRowPhysicalConfirmToken,
+  coerceSavedSignalValues,
+  countPayloadHexBytes,
+  findConflictingActiveJob,
+  formatCanFrameFormatBadge,
+  formatCanIdHex,
+  normalizeDisplayDataHex,
+  pruneStaleRowConfirmations,
+  resolveDefinitionDbcMessage,
+  summarizeSignalValuesPreview,
+} from '../utils/txMessageList';
+import type { ActiveCatalogSignal } from '../utils/activeSignalCatalog';
+import { RecordingTriggerControl } from './RecordingTriggerControl';
 
 interface TransmitReplayProps {
   channels: Record<string, ChannelConfig>;
   dbcDetails: Record<string, DbcDetail>;
   status: EngineStatusSnapshot;
+  availableSignals?: ActiveCatalogSignal[];
   onStatusChange: () => Promise<void>;
   onOpenBusConfig?: () => void;
 }
@@ -34,7 +52,7 @@ interface ParsedRawFrameValidation {
   payloadError: string | null;
 }
 
-function validateRawFrameInputs(
+export function validateRawFrameInputs(
   rawIdText: string,
   isExtended: boolean,
   isFd: boolean,
@@ -74,7 +92,8 @@ function validateRawFrameInputs(
   let byteCount = 0;
 
   if (isFd && !channelAllowsFd) {
-    payloadError = 'Target channel has CAN FD disabled. Enable CAN FD on the channel in Bus & Hardware Config or uncheck CAN FD.';
+    payloadError =
+      'Target channel has CAN FD disabled. Enable CAN FD on the channel in Bus & Hardware Config or uncheck CAN FD.';
   }
 
   if (trimmedPayload.length > 0) {
@@ -115,18 +134,30 @@ function validateRawFrameInputs(
   };
 }
 
+interface RowRunOutcome {
+  sentCount: number;
+  attemptCount: number;
+  failedCount: number;
+  hasAttemptBreakdown: boolean;
+  lastError: string | null;
+  dataHex?: string;
+}
+
 export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   channels,
   dbcDetails,
   status,
+  availableSignals = [],
   onStatusChange,
   onOpenBusConfig,
 }) => {
   const [txChannel, setTxChannel] = useState<string>('CAN1');
   const [txMode, setTxMode] = useState<'signals' | 'raw'>('signals');
+  const [messageLabel, setMessageLabel] = useState<string>('');
   const [selectedDbcId, setSelectedDbcId] = useState<string>('dbc_powertrain_ev');
   const [selectedFrameId, setSelectedFrameId] = useState<number>(256);
   const [signalInputs, setSignalInputs] = useState<Record<string, number>>({});
+  const [editMissingDbcId, setEditMissingDbcId] = useState<string | null>(null);
   const [rawIdHex, setRawIdHex] = useState<string>('0x123');
   const [rawExtended, setRawExtended] = useState<boolean>(false);
   const [rawFd, setRawFd] = useState<boolean>(false);
@@ -137,6 +168,19 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   const [periodMs, setPeriodMs] = useState<number>(100);
   const [physicalTxConfirmed, setPhysicalTxConfirmed] = useState<boolean>(false);
   const [sending, setSending] = useState<boolean>(false);
+
+  // PCAN-View TX Message List state
+  const [txDefinitions, setTxDefinitions] = useState<TransmitMessageDefinition[]>([]);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [savingDefinition, setSavingDefinition] = useState<boolean>(false);
+  const [busyRowId, setBusyRowId] = useState<string | null>(null);
+  const [rowPhysicalConfirmTokens, setRowPhysicalConfirmTokens] = useState<Record<string, string>>({});
+  const [rowRunOutcomes, setRowRunOutcomes] = useState<Record<string, RowRunOutcome>>({});
+  const pendingSignalDraftRef = useRef<{
+    dbcId: string | null;
+    frameId: number;
+    values: Record<string, number | string>;
+  } | null>(null);
 
   const [jobs, setJobs] = useState<TransmitJobInfo[]>([]);
   const [txNotice, setTxNotice] = useState<{
@@ -185,19 +229,40 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     );
   }, [currentDbc, encodableMessages, selectedFrameId]);
 
+  // Populate signal inputs cleanly: preserve saved DBC signal draft values when loading a row for editing
   useEffect(() => {
     if (!selectedMsg) return;
     if (selectedMsg.frame_id !== selectedFrameId) {
       setSelectedFrameId(selectedMsg.frame_id);
+      return;
     }
-    const defaults: Record<string, number> = {};
-    for (const sig of selectedMsg.signals) {
-      defaults[sig.name] = sig.minimum !== null && sig.minimum > 0 ? sig.minimum : 0;
-    }
-    setSignalInputs(defaults);
-  }, [selectedMsg, selectedFrameId]);
 
-  const refreshJobsAndLogs = async () => {
+    const pending = pendingSignalDraftRef.current;
+    if (
+      pending &&
+      pending.frameId === selectedMsg.frame_id &&
+      (!pending.dbcId || !currentDbc || pending.dbcId === currentDbc.dbc_id)
+    ) {
+      pendingSignalDraftRef.current = null;
+      setSignalInputs(coerceSavedSignalValues(selectedMsg, pending.values));
+      return;
+    }
+
+    setSignalInputs(buildDefaultSignalValuesForMessage(selectedMsg));
+  }, [selectedMsg, selectedFrameId, currentDbc]);
+
+  const refreshTxMessages = useCallback(async () => {
+    try {
+      const defs = await api.listTxMessages();
+      if (Array.isArray(defs)) {
+        setTxDefinitions(defs);
+      }
+    } catch {
+      // Backend endpoint warming up or older API fallback
+    }
+  }, []);
+
+  const refreshJobsAndLogs = useCallback(async () => {
     try {
       const [j, f] = await Promise.all([api.listTxJobs(), api.listLogFiles()]);
       setJobs(j);
@@ -205,13 +270,35 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     } catch {
       // ignore transient startup
     }
-  };
+  }, []);
+
+  // Refresh saved TX message definitions on mount, when channels/DBCs reload (e.g. project restore), and poll live jobs/logs
+  useEffect(() => {
+    void refreshTxMessages();
+  }, [refreshTxMessages, channels, dbcDetails]);
 
   useEffect(() => {
-    refreshJobsAndLogs();
-    const timer = window.setInterval(refreshJobsAndLogs, 1000);
+    void refreshJobsAndLogs();
+    const timer = window.setInterval(() => {
+      void refreshJobsAndLogs();
+    }, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [refreshJobsAndLogs]);
+
+  // Automatically invalidate per-row physical confirmations whenever a row is edited,
+  // removed, disconnected, measurement stops, or channel settings change.
+  useEffect(() => {
+    setRowPhysicalConfirmTokens((prev) =>
+      pruneStaleRowConfirmations(prev, txDefinitions, channels, status)
+    );
+  }, [txDefinitions, channels, status]);
+
+  // If the row currently being edited was removed externally, exit edit mode cleanly
+  useEffect(() => {
+    if (editingMessageId && !txDefinitions.some((d) => d.id === editingMessageId)) {
+      setEditingMessageId(null);
+    }
+  }, [editingMessageId, txDefinitions]);
 
   const rawValidation = useMemo(
     () =>
@@ -225,18 +312,32 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     [rawIdHex, rawExtended, rawFd, targetCfg?.fd, rawDataHex]
   );
 
-  // Confirmation applies only to this connection, frame and schedule.
+  // Editor direct-send physical confirmation applies only to this exact connection, frame, and schedule
   useEffect(() => {
     setPhysicalTxConfirmed(false);
   }, [
-    txChannel, targetCfg?.interface, targetCfg?.hardware_channel, targetCfg?.bitrate,
-    targetCfg?.fd, targetCfg?.data_bitrate, targetConn.canTransmit, periodic, periodMs,
-    txMode, selectedDbcId, selectedFrameId, signalInputs, rawIdHex, rawExtended, rawFd, rawDataHex,
+    txChannel,
+    targetCfg?.interface,
+    targetCfg?.hardware_channel,
+    targetCfg?.bitrate,
+    targetCfg?.fd,
+    targetCfg?.data_bitrate,
+    targetConn.canTransmit,
+    periodic,
+    periodMs,
+    txMode,
+    selectedDbcId,
+    selectedFrameId,
+    signalInputs,
+    rawIdHex,
+    rawExtended,
+    rawFd,
+    rawDataHex,
   ]);
 
   const validPeriodMs = Number.isInteger(periodMs) && periodMs >= 10 && periodMs <= 60000;
 
-  // Compute current frame signature to detect active duplicate cyclic jobs on the same channel
+  // Compute current editor frame signature to detect active duplicate cyclic jobs on the same channel/ID/format
   const currentTargetFrameInfo = useMemo(() => {
     if (txMode === 'signals') {
       if (!selectedMsg) return null;
@@ -248,12 +349,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
       };
     }
     if (rawValidation.arbitrationId === null) return null;
-    const hexLabel =
-      '0x' +
-      rawValidation.arbitrationId
-        .toString(16)
-        .toUpperCase()
-        .padStart(rawExtended ? 8 : 3, '0');
+    const hexLabel = formatCanIdHex(rawValidation.arbitrationId, rawExtended);
     return {
       arbitrationId: rawValidation.arbitrationId,
       isExtended: rawExtended,
@@ -262,23 +358,50 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     };
   }, [txMode, selectedMsg, rawValidation.arbitrationId, rawExtended, rawFd]);
 
+  const jobsById = useMemo(() => {
+    const map = new Map<string, TransmitJobInfo>();
+    for (const j of jobs) {
+      map.set(j.job_id, j);
+    }
+    return map;
+  }, [jobs]);
+
   const matchingActiveJob = useMemo(() => {
     if (!currentTargetFrameInfo) return null;
-    return (
-      jobs.find(
-        (j) =>
-          j.active &&
-          j.channel === txChannel &&
-          j.arbitration_id === currentTargetFrameInfo.arbitrationId &&
-          Boolean(j.is_extended) === currentTargetFrameInfo.isExtended
-      ) || null
+    return findConflictingActiveJob(
+      {
+        channel: txChannel,
+        arbitration_id: currentTargetFrameInfo.arbitrationId,
+        is_extended: currentTargetFrameInfo.isExtended,
+        is_fd: currentTargetFrameInfo.isFd,
+      },
+      jobs
     );
   }, [jobs, txChannel, currentTargetFrameInfo]);
 
   const activeJobsCount = useMemo(() => jobs.filter((j) => j.active).length, [jobs]);
 
+  // Ad-hoc jobs started directly via quick-send (whose job_id is not a saved TX Message List row)
+  const adHocJobs = useMemo(() => {
+    const savedIds = new Set(txDefinitions.map((d) => d.id));
+    return jobs.filter((j) => !savedIds.has(j.job_id));
+  }, [jobs, txDefinitions]);
+
+  const editingDefinition = useMemo(
+    () => (editingMessageId ? txDefinitions.find((d) => d.id === editingMessageId) || null : null),
+    [editingMessageId, txDefinitions]
+  );
+
+  const isEditingRowActive = useMemo(() => {
+    if (!editingMessageId) return false;
+    return Boolean(jobsById.get(editingMessageId)?.active);
+  }, [editingMessageId, jobsById]);
+
   const signalsModeError = useMemo(() => {
     if (txMode !== 'signals') return null;
+    if (editMissingDbcId && !dbcDetails[editMissingDbcId]) {
+      return `Referenced DBC (${editMissingDbcId}) is not currently loaded. Re-import the .dbc file or select an available DBC / Raw Hex Mode before saving.`;
+    }
     if (!currentDbc) {
       return 'No DBC database is loaded. Load a .dbc file first or explicitly switch to Raw Hex Mode.';
     }
@@ -294,11 +417,12 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
       }
     }
     return null;
-  }, [txMode, currentDbc, selectedMsg, signalInputs, targetCfg, txChannel]);
+  }, [txMode, editMissingDbcId, dbcDetails, currentDbc, selectedMsg, signalInputs, targetCfg, txChannel]);
 
-  const preflightBlocker = useMemo(() => {
-    if (!targetConn.canTransmit) {
-      return targetConn.reasonIfBlocked || 'Target channel is not ready for transmission.';
+  // Validation error for saving/adding a message definition (works even when measurement is stopped!)
+  const definitionFormError = useMemo(() => {
+    if (!targetCfg) {
+      return 'Select a valid target CAN channel.';
     }
     if (txMode === 'signals' && signalsModeError) {
       return signalsModeError;
@@ -307,7 +431,18 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
       return rawValidation.idError || rawValidation.payloadError || 'Invalid raw CAN frame fields.';
     }
     if (periodic && !validPeriodMs) {
-      return 'Cycle period must be between 10 ms and 60,000 ms for cyclic transmission.';
+      return 'Cycle period must be between 10 ms and 60,000 ms for cyclic messages.';
+    }
+    return null;
+  }, [targetCfg, txMode, signalsModeError, rawValidation, periodic, validPeriodMs]);
+
+  // Preflight blocker for immediate live bus transmission from the editor
+  const preflightBlocker = useMemo(() => {
+    if (!targetConn.canTransmit) {
+      return targetConn.reasonIfBlocked || 'Target channel is not ready for transmission.';
+    }
+    if (definitionFormError) {
+      return definitionFormError;
     }
     if (periodic && matchingActiveJob) {
       return `Cyclic job for ${matchingActiveJob.id_hex}${
@@ -322,11 +457,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     return null;
   }, [
     targetConn,
-    txMode,
-    signalsModeError,
-    rawValidation,
+    definitionFormError,
     periodic,
-    validPeriodMs,
     matchingActiveJob,
     isPhysicalTarget,
     physicalTxConfirmed,
@@ -335,10 +467,387 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     periodMs,
   ]);
 
+  const buildPayloadFromEditor = (overridePeriodic?: boolean): TransmitMessagePayload | null => {
+    const isPeriodic = overridePeriodic !== undefined ? overridePeriodic : periodic;
+    const trimmedName = messageLabel.trim();
+
+    if (txMode === 'signals') {
+      if (!currentDbc || !selectedMsg || signalsModeError) return null;
+      return {
+        ...(trimmedName ? { name: trimmedName } : {}),
+        channel: txChannel,
+        arbitration_id: selectedMsg.frame_id,
+        is_extended: selectedMsg.is_extended,
+        is_fd: selectedMsg.is_fd,
+        periodic: isPeriodic,
+        period_ms: isPeriodic ? periodMs : 100,
+        mode: 'signals',
+        dbc_id: currentDbc.dbc_id,
+        signal_values: signalInputs,
+      };
+    }
+
+    if (!rawValidation.valid || rawValidation.arbitrationId === null) return null;
+    return {
+      ...(trimmedName ? { name: trimmedName } : {}),
+      channel: txChannel,
+      arbitration_id: rawValidation.arbitrationId,
+      is_extended: rawExtended,
+      is_fd: rawFd,
+      periodic: isPeriodic,
+      period_ms: isPeriodic ? periodMs : 100,
+      mode: 'raw',
+      data_hex: rawValidation.normalizedHexPayload,
+    };
+  };
+
+  // Save new TX Message List row or update existing row WITHOUT transmitting on the bus
+  const handleSaveDefinition = async (saveAsNew = false) => {
+    if (savingDefinition) return;
+    if (definitionFormError) {
+      setTxNotice({
+        text: `Cannot save TX message definition: ${definitionFormError}`,
+        kind: 'error',
+      });
+      return;
+    }
+
+    const isUpdating = Boolean(editingMessageId && !saveAsNew);
+    if (isUpdating && isEditingRowActive) {
+      setTxNotice({
+        text: 'Stop the active cyclic TX row before saving edits to its definition.',
+        kind: 'warn',
+      });
+      return;
+    }
+
+    const payload = buildPayloadFromEditor();
+    if (!payload) return;
+
+    setSavingDefinition(true);
+    try {
+      if (isUpdating && editingMessageId) {
+        const saved = await api.updateTxMessage(editingMessageId, payload);
+        setTxDefinitions((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
+        // Explicitly clear row physical confirmation when edited
+        setRowPhysicalConfirmTokens((prev) => {
+          if (!(saved.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[saved.id];
+          return next;
+        });
+        setEditingMessageId(null);
+        setMessageLabel('');
+        setTxNotice({
+          text: `Updated TX list row "${saved.name}" on ${saved.channel} (${
+            saved.id_hex || formatCanIdHex(saved.arbitration_id, saved.is_extended)
+          } · ${saved.periodic ? `Cyclic ${saved.period_ms} ms` : 'Single-Shot'}). Not transmitted automatically.`,
+          kind: 'ok',
+        });
+      } else {
+        const created = await api.createTxMessage(payload);
+        setTxDefinitions((prev) => {
+          const exists = prev.some((item) => item.id === created.id);
+          return exists ? prev.map((item) => (item.id === created.id ? created : item)) : [...prev, created];
+        });
+        if (saveAsNew) {
+          setEditingMessageId(null);
+        }
+        setMessageLabel('');
+        setTxNotice({
+          text: `Added "${created.name}" to TX Message List for ${created.channel} (${
+            created.id_hex || formatCanIdHex(created.arbitration_id, created.is_extended)
+          } · ${created.periodic ? `Cyclic ${created.period_ms} ms` : 'Single-Shot'}). Ready to trigger when measurement is live.`,
+          kind: 'ok',
+        });
+      }
+      await refreshTxMessages();
+    } catch (err) {
+      setTxNotice({
+        text: `Failed to save TX message definition: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    } finally {
+      setSavingDefinition(false);
+    }
+  };
+
+  const handleLoadRowIntoEditor = (def: TransmitMessageDefinition) => {
+    const activeJob = jobsById.get(def.id);
+    if (activeJob?.active) {
+      setTxNotice({
+        text: `Row "${def.name}" is currently running cyclic TX. Stop it first before editing.`,
+        kind: 'warn',
+      });
+      return;
+    }
+
+    setEditingMessageId(def.id);
+    setMessageLabel(def.name || '');
+    if (channels[def.channel]) {
+      setTxChannel(def.channel);
+    }
+    setPeriodic(Boolean(def.periodic));
+    setPeriodMs(def.period_ms >= 10 ? def.period_ms : 100);
+
+    if (def.mode === 'signals') {
+      setTxMode('signals');
+      const hasExactDbc = Boolean(def.dbc_id && dbcDetails[def.dbc_id]);
+      if (def.dbc_id && !hasExactDbc) {
+        setEditMissingDbcId(def.dbc_id);
+        pendingSignalDraftRef.current = {
+          dbcId: def.dbc_id,
+          frameId: def.arbitration_id,
+          values: def.signal_values ? { ...def.signal_values } : {},
+        };
+        setSignalInputs(coerceSavedSignalValues(null, def.signal_values));
+      } else {
+        setEditMissingDbcId(null);
+        const targetDbcId = hasExactDbc
+          ? (def.dbc_id as string)
+          : availableDbcs[0]?.dbc_id || selectedDbcId;
+        const resolvedDbc = dbcDetails[targetDbcId] || null;
+        const resolvedMsg =
+          resolvedDbc?.messages.find((m) => m.frame_id === def.arbitration_id) || null;
+
+        pendingSignalDraftRef.current = {
+          dbcId: targetDbcId || null,
+          frameId: def.arbitration_id,
+          values: def.signal_values ? { ...def.signal_values } : {},
+        };
+        if (targetDbcId) {
+          setSelectedDbcId(targetDbcId);
+        }
+        setSelectedFrameId(def.arbitration_id);
+        if (resolvedMsg) {
+          setSignalInputs(coerceSavedSignalValues(resolvedMsg, def.signal_values));
+        } else if (def.signal_values) {
+          setSignalInputs(coerceSavedSignalValues(null, def.signal_values));
+        }
+      }
+    } else {
+      setEditMissingDbcId(null);
+      pendingSignalDraftRef.current = null;
+      setTxMode('raw');
+      setRawExtended(Boolean(def.is_extended));
+      setRawFd(Boolean(def.is_fd));
+      setRawIdHex(def.id_hex || formatCanIdHex(def.arbitration_id, Boolean(def.is_extended)));
+      setRawDataHex(normalizeDisplayDataHex(def.data_hex));
+    }
+
+    setTxNotice({
+      text: `Editing "${def.name}" (${
+        def.id_hex || formatCanIdHex(def.arbitration_id, def.is_extended)
+      } on ${def.channel}). Modify fields above and click "Update TX Message" (no frames are sent while editing).`,
+      kind: 'info',
+    });
+  };
+
+  const handleCancelEdit = () => {
+    pendingSignalDraftRef.current = null;
+    setEditMissingDbcId(null);
+    setEditingMessageId(null);
+    setMessageLabel('');
+  };
+
+  const handleDeleteDefinition = async (def: TransmitMessageDefinition) => {
+    if (busyRowId) return;
+    const activeJob = jobsById.get(def.id);
+    if (activeJob?.active) {
+      setTxNotice({
+        text: `Stop active cyclic transmission on "${def.name}" before removing it from the TX list.`,
+        kind: 'warn',
+      });
+      return;
+    }
+
+    setBusyRowId(def.id);
+    try {
+      await api.deleteTxMessage(def.id);
+      setTxDefinitions((prev) => prev.filter((item) => item.id !== def.id));
+      setRowPhysicalConfirmTokens((prev) => {
+        if (!(def.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[def.id];
+        return next;
+      });
+      setRowRunOutcomes((prev) => {
+        if (!(def.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[def.id];
+        return next;
+      });
+      if (editingMessageId === def.id) {
+        setEditingMessageId(null);
+        setMessageLabel('');
+      }
+      setTxNotice({
+        text: `Removed "${def.name}" from TX Message List.`,
+        kind: 'info',
+      });
+      await refreshTxMessages();
+    } catch (err) {
+      setTxNotice({
+        text: `Failed to remove "${def.name}": ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleToggleRowPhysicalConfirm = (def: TransmitMessageDefinition, checked: boolean) => {
+    const chCfg = channels[def.channel];
+    const token = buildRowPhysicalConfirmToken(def, chCfg, status, status.channels[def.channel]);
+    setRowPhysicalConfirmTokens((prev) => {
+      const next = { ...prev };
+      if (checked && token) {
+        next[def.id] = token;
+      } else {
+        delete next[def.id];
+      }
+      return next;
+    });
+  };
+
+  const handleTriggerDefinitionRow = async (def: TransmitMessageDefinition) => {
+    if (busyRowId || sending) return;
+
+    const rowCh = channels[def.channel];
+    const rowStats = status.channels[def.channel];
+    const rowConn = summarizeChannelConnection(rowCh, status, rowStats);
+    const rowIsPhys = rowCh ? isPhysicalHardwareInterface(rowCh.interface) : false;
+
+    if (!rowConn.canTransmit || !rowCh) {
+      setTxNotice({
+        text: `Cannot transmit "${def.name}": ${
+          rowConn.reasonIfBlocked || `Channel ${def.channel} is not ready.`
+        }`,
+        kind: 'error',
+      });
+      return;
+    }
+
+    if (def.periodic) {
+      const conflict = findConflictingActiveJob(
+        {
+          excludeJobId: def.id,
+          channel: def.channel,
+          arbitration_id: def.arbitration_id,
+          is_extended: def.is_extended,
+          is_fd: def.is_fd,
+        },
+        jobs
+      );
+      if (conflict) {
+        setTxNotice({
+          text: `Cannot start "${def.name}": another cyclic job (${conflict.id_hex}) with the same channel/ID/format is already running on ${def.channel}. Stop it first.`,
+          kind: 'warn',
+        });
+        return;
+      }
+    }
+
+    if (rowIsPhys) {
+      const expectedToken = buildRowPhysicalConfirmToken(def, rowCh, status, rowStats);
+      const isConfirmed = Boolean(expectedToken && rowPhysicalConfirmTokens[def.id] === expectedToken);
+      if (!isConfirmed) {
+        setTxNotice({
+          text: `Check the physical bus confirmation box on row "${def.name}" before sending to ${def.channel} (${rowCh.interface}:${rowCh.hardware_channel}).`,
+          kind: 'warn',
+        });
+        return;
+      }
+    }
+
+    const targetLabel = `${def.channel} (${rowCh.interface}:${rowCh.hardware_channel})`;
+    const wireDisclaimer = rowIsPhys
+      ? 'Driver acceptance only; peer ACK / reception on the wire is not confirmed.'
+      : '';
+
+    setBusyRowId(def.id);
+    try {
+      const res = await api.startTxMessage(def.id);
+      const resCounters = getJobTxCounters(res);
+      setRowRunOutcomes((prev) => ({
+        ...prev,
+        [def.id]: {
+          sentCount: resCounters.accepted,
+          attemptCount: resCounters.attempts,
+          failedCount: resCounters.failed,
+          hasAttemptBreakdown: resCounters.hasAttemptBreakdown,
+          lastError: res.last_error ?? null,
+          dataHex: res.data_hex || def.data_hex,
+        },
+      }));
+
+      const jobReason = formatJobDiagReason(res.last_error, res.active);
+      const hasWriteFailure = resCounters.failed > 0 || Boolean(res.last_error);
+
+      setTxNotice({
+        text: def.periodic
+          ? `Cyclic TX row "${def.name}" (${res.id_hex}) ${
+              res.active ? `started every ${res.period_ms} ms` : 'stopped'
+            } on ${targetLabel}.${jobReason ? ` ${jobReason}.` : ''} ${wireDisclaimer}`
+          : hasWriteFailure
+          ? `Single-shot TX issue for "${def.name}" (${res.id_hex}) on ${targetLabel} — attempts ${resCounters.attempts}, driver-accepted ${resCounters.accepted}, failed ${resCounters.failed}.${
+              res.last_error ? ` Error: ${res.last_error}` : ''
+            }`
+          : `Single-shot TX accepted by driver for "${def.name}" (${res.id_hex}) on ${targetLabel} [${
+              res.data_hex || '0 bytes'
+            }]. ${wireDisclaimer}`,
+        kind: hasWriteFailure || (def.periodic && !res.active) ? 'warn' : 'ok',
+      });
+
+      await Promise.all([refreshJobsAndLogs(), refreshTxMessages()]);
+      await onStatusChange().catch(() => {
+        setTxNotice({
+          text: `TX write submitted to driver on ${targetLabel}. Status refresh failed; check channel counters and Trace before retrying.`,
+          kind: 'warn',
+        });
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setRowRunOutcomes((prev) => {
+        const existing = prev[def.id];
+        return {
+          ...prev,
+          [def.id]: {
+            sentCount: existing?.sentCount ?? 0,
+            attemptCount: (existing?.attemptCount ?? 0) + 1,
+            failedCount: (existing?.failedCount ?? 0) + 1,
+            hasAttemptBreakdown: true,
+            lastError: errMsg,
+            dataHex: existing?.dataHex ?? def.data_hex,
+          },
+        };
+      });
+      setTxNotice({
+        text: `Transmit failed for "${def.name}" on ${targetLabel}: ${errMsg}`,
+        kind: 'error',
+      });
+      await refreshJobsAndLogs();
+    } finally {
+      // Consume physical confirmation on each explicit physical transmit/start action
+      if (rowIsPhys) {
+        setRowPhysicalConfirmTokens((prev) => {
+          if (!(def.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[def.id];
+          return next;
+        });
+      }
+      setBusyRowId(null);
+    }
+  };
+
+  // Immediate Quick-Send from Editor (preserves direct Single-Shot & ad-hoc workflow)
   const handleTransmit = async (forcePeriodic?: boolean) => {
     const isPeriodic = forcePeriodic !== undefined ? forcePeriodic : periodic;
 
-    if (sending || preflightBlocker || (isPhysicalTarget && isPeriodic !== periodic)) return;
+    if (sending || preflightBlocker || !targetCfg || (isPhysicalTarget && isPeriodic !== periodic)) {
+      return;
+    }
 
     const targetLabel = `${txChannel} (${targetCfg.interface}:${targetCfg.hardware_channel})`;
     const wireDisclaimer = isPhysicalTarget
@@ -348,7 +857,6 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     setSending(true);
     try {
       if (txMode === 'signals') {
-        // Strict Signal Mode: NEVER silently fall back to raw hex transmission
         if (!currentDbc || !selectedMsg || signalsModeError) {
           setTxNotice({
             text: `Transmit blocked in DBC Signals Mode: ${
@@ -387,7 +895,6 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
           kind: hasWriteFailure || (isPeriodic && !res.active) ? 'warn' : 'ok',
         });
       } else {
-        // Strict Raw Mode: Reject invalid IDs or hex bytes instead of silently sending 0x123
         if (!rawValidation.valid || rawValidation.arbitrationId === null) {
           setTxNotice({
             text: `Transmit blocked in Raw Hex Mode: ${
@@ -444,24 +951,47 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     }
   };
 
-  const handleStopJob = async (jobId: string) => {
+  const handleStopJob = async (jobId: string, label?: string) => {
+    setBusyRowId(jobId);
     try {
+      const existingJob = jobsById.get(jobId);
+      if (existingJob) {
+        const counts = getJobTxCounters(existingJob);
+        setRowRunOutcomes((prev) => ({
+          ...prev,
+          [jobId]: {
+            sentCount: counts.accepted,
+            attemptCount: counts.attempts,
+            failedCount: counts.failed,
+            hasAttemptBreakdown: counts.hasAttemptBreakdown,
+            lastError: existingJob.last_error ?? null,
+            dataHex: existingJob.data_hex,
+          },
+        }));
+      }
       await api.stopTxJob(jobId);
       await refreshJobsAndLogs();
-      setTxNotice({ text: `Stopped periodic transmit job ${jobId}.`, kind: 'info' });
+      setTxNotice({
+        text: `Stopped cyclic transmit ${label ? `for "${label}"` : `job ${jobId}`}.`,
+        kind: 'info',
+      });
     } catch (err) {
       setTxNotice({
-        text: `Failed to stop job ${jobId}: ${err instanceof Error ? err.message : String(err)}`,
+        text: `Failed to stop ${label || jobId}: ${err instanceof Error ? err.message : String(err)}`,
         kind: 'error',
       });
+    } finally {
+      setBusyRowId(null);
     }
   };
 
   const handleStopAllJobs = async () => {
+    const runningJobs = jobs.filter((j) => j.active);
+    const targets = runningJobs.length > 0 ? runningJobs : jobs;
     try {
-      await Promise.all(jobs.map((j) => api.stopTxJob(j.job_id)));
+      await Promise.all(targets.map((j) => api.stopTxJob(j.job_id)));
       await refreshJobsAndLogs();
-      setTxNotice({ text: 'Stopped all active periodic transmit jobs.', kind: 'info' });
+      setTxNotice({ text: 'Stopped all active cyclic transmit jobs.', kind: 'info' });
     } catch (err) {
       setTxNotice({
         text: `Failed stopping jobs: ${err instanceof Error ? err.message : String(err)}`,
@@ -517,19 +1047,28 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   };
 
   const targetModeBadge = targetCfg ? getInterfaceShortBadge(targetCfg) : null;
+  const defaultGeneratedName =
+    txMode === 'signals' && selectedMsg
+      ? selectedMsg.name
+      : rawValidation.arbitrationId !== null
+      ? `Frame ${formatCanIdHex(rawValidation.arbitrationId, rawExtended)}`
+      : 'Custom TX Frame';
 
   return (
     <div className="split-grid" style={{ flex: 1 }}>
-      {/* Left Pane: Interactive Generator (Transmit) */}
+      {/* Left Pane: Interactive Generator & PCAN-View Style TX Message List */}
       <section className="panel" aria-label="Interactive CAN Transmit Generator">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h2 className="panel-title">Interactive Transmit Generator</h2>
+            <h2 className="panel-title">Transmit Editor &amp; TX Message List</h2>
+            <span className="badge badge-sky">
+              {txDefinitions.length} saved {txDefinitions.length === 1 ? 'msg' : 'msgs'}
+            </span>
             <span className={`badge ${activeJobsCount > 0 ? 'badge-emerald' : ''}`}>
               {activeJobsCount} cyclic {activeJobsCount === 1 ? 'job' : 'jobs'} running
             </span>
             <span className={`badge ${periodic ? 'badge-amber' : 'badge-sky'}`}>
-              {periodic ? `MODE: CYCLIC (${periodMs} ms)` : 'MODE: SINGLE-SHOT'}
+              {periodic ? `EDITOR: CYCLIC (${periodMs} ms)` : 'EDITOR: SINGLE-SHOT'}
             </span>
           </div>
           <div className="panel-toolbar">
@@ -545,7 +1084,10 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               id="btn-tx-mode-raw"
               type="button"
               className={`btn btn-xs ${txMode === 'raw' ? 'btn-primary' : ''}`}
-              onClick={() => setTxMode('raw')}
+              onClick={() => {
+                setEditMissingDbcId(null);
+                setTxMode('raw');
+              }}
             >
               Raw Hex Mode
             </button>
@@ -649,7 +1191,11 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
             {!targetConn.canTransmit ? (
               <div>
-                <strong>TX Disabled:</strong> {targetConn.reasonIfBlocked}
+                <strong>Live TX Disabled:</strong> {targetConn.reasonIfBlocked}{' '}
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  (You can still prepare, add, and edit rows in the <strong>TX Message List</strong> below without
+                  transmitting.)
+                </span>
               </div>
             ) : targetCfg?.interface === 'udp_multicast' ? (
               <div>Network bridge enabled. Frames can reach other devices on the network.</div>
@@ -692,6 +1238,42 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             </div>
           )}
 
+          {/* Active Row Edit Banner */}
+          {editingDefinition && (
+            <div
+              className="diag-callout"
+              style={{
+                borderColor: 'hsla(199, 88%, 54%, 0.45)',
+                background: 'var(--accent-sky-dim)',
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '8px',
+              }}
+            >
+              <div>
+                <strong style={{ color: 'var(--accent-sky)' }}>
+                  Editing TX List Row: {editingDefinition.name}
+                </strong>{' '}
+                <span className="mono text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  ({editingDefinition.channel} ·{' '}
+                  {editingDefinition.id_hex ||
+                    formatCanIdHex(editingDefinition.arbitration_id, editingDefinition.is_extended)}
+                  ) — saving updates the definition only and resets physical confirmation.
+                </span>
+              </div>
+              <button
+                id="btn-tx-cancel-edit"
+                type="button"
+                className="btn btn-xs"
+                onClick={handleCancelEdit}
+              >
+                Cancel Edit
+              </button>
+            </div>
+          )}
+
           <div className="form-grid">
             <div className="form-field">
               <label htmlFor="sel-tx-channel">Target Channel</label>
@@ -720,6 +1302,19 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             </div>
 
             <div className="form-field">
+              <label htmlFor="inp-tx-msg-name">Row Label / Comment (Optional)</label>
+              <input
+                id="inp-tx-msg-name"
+                name="tx_msg_name"
+                type="text"
+                className="input"
+                placeholder={`e.g. ${defaultGeneratedName}`}
+                value={messageLabel}
+                onChange={(e) => setMessageLabel(e.target.value)}
+              />
+            </div>
+
+            <div className="form-field full">
               <label id="lbl-tx-schedule">Transmit Mode &amp; Cycle Time (PCAN-View Style)</label>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <div
@@ -734,7 +1329,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                     aria-pressed={!periodic}
                     className={`segmented-btn ${!periodic ? 'active' : ''}`}
                     onClick={() => setPeriodic(false)}
-                    title="Send exactly one CAN frame per click (default)"
+                    title="Send one CAN frame on manual trigger (default)"
                   >
                     Single-Shot (1×)
                   </button>
@@ -744,14 +1339,14 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                     aria-pressed={periodic}
                     className={`segmented-btn ${periodic ? 'active' : ''}`}
                     onClick={() => setPeriodic(true)}
-                    title="Repeat CAN frame on a fixed cycle interval until stopped (does not auto-send on selection)"
+                    title="Repeat CAN frame on a fixed cycle interval when started (does not auto-send)"
                   >
                     Cyclic (Periodic)
                   </button>
                 </div>
 
                 {periodic ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flex: 1, minWidth: '145px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flex: 1, minWidth: '165px' }}>
                     <span className="text-xs" style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
                       Cycle:
                     </span>
@@ -771,7 +1366,11 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                       title="Cyclic transmit period in milliseconds (10–60000 ms)"
                     />
                     <span className="text-muted-xs mono" style={{ whiteSpace: 'nowrap' }}>
-                      ms ({validPeriodMs && periodMs > 0 ? `${(1000 / periodMs).toFixed(periodMs >= 1000 ? 2 : 1)} Hz` : '10–60000 ms'})
+                      ms (
+                      {validPeriodMs && periodMs > 0
+                        ? `${(1000 / periodMs).toFixed(periodMs >= 1000 ? 2 : 1)} Hz`
+                        : '10–60000 ms'}
+                      )
                     </span>
                   </div>
                 ) : (
@@ -803,6 +1402,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                         className="select"
                         value={currentDbc.dbc_id}
                         onChange={(e) => {
+                          setEditMissingDbcId(null);
+                          pendingSignalDraftRef.current = null;
                           const nextId = e.target.value;
                           setSelectedDbcId(nextId);
                           const nextDbc = dbcDetails[nextId];
@@ -827,7 +1428,10 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                         name="tx_message"
                         className="select mono"
                         value={selectedMsg?.frame_id || 0}
-                        onChange={(e) => setSelectedFrameId(Number(e.target.value))}
+                        onChange={(e) => {
+                          pendingSignalDraftRef.current = null;
+                          setSelectedFrameId(Number(e.target.value));
+                        }}
                       >
                         {encodableMessages.map((m) => (
                           <option key={m.frame_id} value={m.frame_id}>
@@ -888,7 +1492,11 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                               type="number"
                               step="any"
                               className="input mono"
-                              value={signalInputs[sig.name] ?? 0}
+                              value={
+                                Number.isNaN(signalInputs[sig.name])
+                                  ? ''
+                                  : (signalInputs[sig.name] ?? 0)
+                              }
                               onChange={(e) =>
                                 setSignalInputs({
                                   ...signalInputs,
@@ -921,11 +1529,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                   name="tx_raw_id"
                   className="input mono"
                   placeholder={rawExtended ? '0x18FEF100' : '0x123'}
-                  style={
-                    rawValidation.idError
-                      ? { borderColor: 'var(--accent-coral)' }
-                      : undefined
-                  }
+                  style={rawValidation.idError ? { borderColor: 'var(--accent-coral)' } : undefined}
                   value={rawIdHex}
                   onChange={(e) => setRawIdHex(e.target.value)}
                 />
@@ -936,12 +1540,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 ) : (
                   rawValidation.arbitrationId !== null && (
                     <span className="text-muted-xs mono">
-                      Parsed ID: 0x
-                      {rawValidation.arbitrationId
-                        .toString(16)
-                        .toUpperCase()
-                        .padStart(rawExtended ? 8 : 3, '0')}{' '}
-                      ({rawValidation.arbitrationId})
+                      Parsed ID: {formatCanIdHex(rawValidation.arbitrationId, rawExtended)} (
+                      {rawValidation.arbitrationId})
                     </span>
                   )
                 )}
@@ -979,9 +1579,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                   className="input mono"
                   placeholder="11 22 33 44 55 66 77 88 (or leave empty for DLC 0)"
                   style={
-                    rawValidation.payloadError
-                      ? { borderColor: 'var(--accent-coral)' }
-                      : undefined
+                    rawValidation.payloadError ? { borderColor: 'var(--accent-coral)' } : undefined
                   }
                   value={rawDataHex}
                   onChange={(e) => setRawDataHex(e.target.value)}
@@ -1002,7 +1600,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             </div>
           )}
 
-          {/* Explicit Physical Bus Confirmation Guard */}
+          {/* Explicit Physical Bus Confirmation Guard for Immediate Editor Quick-Send */}
           {isPhysicalTarget && targetCfg && (
             <label
               htmlFor="chk-confirm-physical-tx"
@@ -1023,30 +1621,95 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 onChange={(e) => setPhysicalTxConfirmed(e.target.checked)}
               />
               <span>
-                I confirm transmitting {periodic ? `cyclic (${periodMs} ms)` : 'single-shot'} frames onto physical CAN
-                bus <strong className="mono">{txChannel}</strong> (
+                <strong>Quick-Send Guard:</strong> I confirm immediately transmitting{' '}
+                {periodic ? `cyclic (${periodMs} ms)` : 'single-shot'} frames from the editor onto physical CAN bus{' '}
+                <strong className="mono">{txChannel}</strong> (
                 <code className="mono">
                   {targetCfg.interface}:{targetCfg.hardware_channel || '<none>'}
                 </code>{' '}
-                @ <span className="mono">{Math.round(targetCfg.bitrate / 1000)} kbps</span>).
+                @ <span className="mono">{Math.round(targetCfg.bitrate / 1000)} kbps</span>).{' '}
+                <span className="text-muted-xs">(Not needed to save/edit rows in the TX Message List.)</span>
               </span>
             </label>
           )}
 
+          {/* Editor Action Bar: Save/Update TX List (works offline!) + Direct Quick-Send */}
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+            {editingMessageId ? (
+              <>
+                <button
+                  id="btn-tx-update-message"
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={savingDefinition || Boolean(definitionFormError) || isEditingRowActive}
+                  onClick={() => void handleSaveDefinition(false)}
+                  title={
+                    isEditingRowActive
+                      ? 'Stop the active cyclic row before updating its definition'
+                      : definitionFormError || 'Save edits to this TX Message List row without transmitting'
+                  }
+                >
+                  {savingDefinition ? 'Saving...' : '✓ Update TX Message'}
+                </button>
+                <button
+                  id="btn-tx-save-as-new"
+                  type="button"
+                  className="btn"
+                  disabled={savingDefinition || Boolean(definitionFormError)}
+                  onClick={() => void handleSaveDefinition(true)}
+                  title={definitionFormError || 'Add a new row to TX Message List with these values (no TX)'}
+                >
+                  + Save as New Row
+                </button>
+                <button
+                  id="btn-tx-cancel-edit-inline"
+                  type="button"
+                  className="btn"
+                  disabled={savingDefinition}
+                  onClick={handleCancelEdit}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                id="btn-tx-add-to-list"
+                type="button"
+                className="btn btn-primary"
+                disabled={savingDefinition || Boolean(definitionFormError)}
+                onClick={() => void handleSaveDefinition(false)}
+                title={
+                  definitionFormError ||
+                  'Add message definition to TX Message List without transmitting (works while stopped or running)'
+                }
+              >
+                {savingDefinition ? 'Adding...' : '+ Add to TX List'}
+              </button>
+            )}
+
+            <span
+              aria-hidden="true"
+              style={{
+                width: '1px',
+                height: '22px',
+                background: 'var(--border-default)',
+                margin: '0 2px',
+              }}
+            />
+
             {!periodic ? (
               <button
                 id="btn-tx-send-single"
                 type="button"
-                className="btn btn-primary"
+                className="btn"
                 disabled={sending || Boolean(preflightBlocker)}
                 onClick={() => void handleTransmit(false)}
                 title={
                   preflightBlocker ||
-                  `Submit one frame to ${txChannel} (${targetCfg?.interface || 'bus'}) driver`
+                  `Immediately submit one single-shot frame to ${txChannel} (${targetCfg?.interface || 'bus'}) driver`
                 }
               >
-                {sending ? 'Sending...' : `Send Single Shot → ${txChannel}`}
+                {sending ? 'Sending...' : `Send Single Shot Now → ${txChannel}`}
               </button>
             ) : matchingActiveJob ? (
               <button
@@ -1067,12 +1730,12 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 onClick={() => void handleTransmit(true)}
                 title={
                   preflightBlocker ||
-                  `Start cyclic transmission every ${periodMs} ms on ${txChannel}`
+                  `Immediately start ad-hoc cyclic transmission every ${periodMs} ms on ${txChannel}`
                 }
               >
                 {sending
                   ? 'Starting Cyclic Job...'
-                  : `▶ Start Cyclic TX (${periodMs} ms) → ${txChannel}`}
+                  : `▶ Quick-Start Cyclic (${periodMs} ms) → ${txChannel}`}
               </button>
             )}
 
@@ -1084,166 +1747,580 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 onClick={() => void handleStopAllJobs()}
                 title="Stop all running cyclic transmit jobs immediately"
               >
-                ■ Stop All Running ({activeJobsCount})
+                ■ Stop All Cyclic ({activeJobsCount})
               </button>
             )}
           </div>
 
-          {preflightBlocker && targetConn.canTransmit && (
+          {definitionFormError && (
+            <div className="text-xs" style={{ color: 'var(--accent-coral)' }}>
+              {definitionFormError}
+            </div>
+          )}
+          {!definitionFormError && preflightBlocker && targetConn.canTransmit && (
             <div className="text-xs" style={{ color: 'var(--accent-amber)' }}>
-              {preflightBlocker}
+              Quick-Send note: {preflightBlocker}
             </div>
           )}
 
-          {/* Cyclic Transmit Watchlist (PCAN-View Style) */}
+          {/* =====================================================================
+              PCAN-View Style TX Message List (Saved Editable Definitions + Live TX)
+             ===================================================================== */}
           <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '8px',
+                marginBottom: '6px',
+                flexWrap: 'wrap',
+              }}
+            >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h3 className="section-heading">Cyclic Transmit Jobs</h3>
+                <h3 className="section-heading" id="tx-message-list-heading">
+                  TX Message List ({txDefinitions.length})
+                </h3>
                 <span className="text-muted-xs">
-                  Counts reflect software attempts vs. driver-accepted writes (never peer ACK)
+                  Add/edit rows anytime (no auto-TX) · Per-row physical guard · Counts show attempts / driver-accepted /
+                  failed (never wire ACK)
                 </span>
               </div>
-              {jobs.some((j) => !j.active) && (
+              {activeJobsCount > 0 && (
                 <button
-                  id="btn-tx-clear-stopped"
+                  id="btn-tx-list-stop-all"
                   type="button"
-                  className="btn btn-xs"
-                  onClick={() =>
-                    void Promise.all(
-                      jobs.filter((j) => !j.active).map((j) => api.stopTxJob(j.job_id))
-                    ).then(refreshJobsAndLogs)
-                  }
+                  className="btn btn-stop btn-xs"
+                  onClick={() => void handleStopAllJobs()}
                 >
-                  Clear Stopped ({jobs.filter((j) => !j.active).length})
+                  ■ Stop All Running ({activeJobsCount})
                 </button>
               )}
             </div>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Target</th>
-                  <th>ID / Message</th>
-                  <th>Cycle</th>
-                  <th>Payload</th>
-                  <th title="Total write attempts / Driver-accepted writes / Failed driver writes">
-                    Attempts / Driver-Accepted / Failed
-                  </th>
-                  <th>Status &amp; Bus Reason</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.length === 0 && (
+
+            <div style={{ overflowX: 'auto' }}>
+              <table className="data-table" aria-labelledby="tx-message-list-heading">
+                <thead>
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '14px' }}>
-                      No cyclic transmit jobs configured. Switch schedule above to{' '}
-                      <strong>Cyclic (Periodic)</strong> and click <strong>Start Cyclic TX</strong> to run a
-                      repeating frame.
-                    </td>
+                    <th>Channel</th>
+                    <th>ID / Name &amp; Format</th>
+                    <th>Schedule</th>
+                    <th>Payload &amp; Signals</th>
+                    <th title="Total write attempts / Driver-accepted writes / Failed driver writes">
+                      Attempts / Accepted / Failed
+                    </th>
+                    <th>Status &amp; Physical Guard</th>
+                    <th>Actions</th>
                   </tr>
-                )}
-                {jobs.map((job) => {
-                  const jobCh = channels[job.channel];
-                  const jobStats = status.channels[job.channel];
-                  const jobPhys = jobCh ? isPhysicalHardwareInterface(jobCh.interface) : false;
-                  const counts = getJobTxCounters(job);
-                  const jobDiag = formatJobDiagReason(job.last_error, job.active);
-                  const chWarn =
-                    job.active && !jobDiag
-                      ? describeBusWarningOrTxError(jobStats?.bus_warning, jobStats?.last_tx_error)
+                </thead>
+                <tbody>
+                  {txDefinitions.length === 0 && (
+                    <tr>
+                      <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '16px' }}>
+                        TX Message List is empty. Configure a Raw Hex or DBC Signal frame above and click{' '}
+                        <strong>+ Add to TX List</strong> (works while measurement is stopped or running, without
+                        transmitting).
+                      </td>
+                    </tr>
+                  )}
+
+                  {txDefinitions.map((def) => {
+                    const rowCh = channels[def.channel];
+                    const rowStats = status.channels[def.channel];
+                    const rowConn = summarizeChannelConnection(rowCh, status, rowStats);
+                    const rowIsPhys = rowCh ? isPhysicalHardwareInterface(rowCh.interface) : false;
+                    const liveJob = jobsById.get(def.id) || null;
+                    const isActive = Boolean(liveJob?.active);
+                    const isEditingThis = editingMessageId === def.id;
+                    const isRowBusy = busyRowId === def.id;
+
+                    const idHexDisplay =
+                      def.id_hex || formatCanIdHex(def.arbitration_id, Boolean(def.is_extended));
+                    const formatBadge = formatCanFrameFormatBadge(
+                      Boolean(def.is_extended),
+                      Boolean(def.is_fd)
+                    );
+                    const { dbc: rowDbc, message: rowDbcMsg } = resolveDefinitionDbcMessage(
+                      def,
+                      dbcDetails
+                    );
+                    const displayHex = normalizeDisplayDataHex(
+                      liveJob?.data_hex || rowRunOutcomes[def.id]?.dataHex || def.data_hex
+                    );
+                    const dlcBytes = countPayloadHexBytes(displayHex);
+                    const signalPreview = summarizeSignalValuesPreview(def, dbcDetails, 3);
+
+                    const liveCounts = liveJob ? getJobTxCounters(liveJob) : null;
+                    const lastOutcome = rowRunOutcomes[def.id] || null;
+                    const hasCounts = Boolean(liveCounts || lastOutcome);
+                    const attempts = liveCounts?.attempts ?? lastOutcome?.attemptCount ?? 0;
+                    const accepted = liveCounts?.accepted ?? lastOutcome?.sentCount ?? 0;
+                    const failed = liveCounts?.failed ?? lastOutcome?.failedCount ?? 0;
+                    const showBreakdown =
+                      liveCounts?.hasAttemptBreakdown ?? lastOutcome?.hasAttemptBreakdown ?? false;
+
+                    const rawLastErr = liveJob
+                      ? liveJob.last_error
+                      : lastOutcome?.lastError ?? null;
+                    const rowDiag = formatJobDiagReason(rawLastErr, isActive);
+                    const chWarn =
+                      isActive && !rowDiag
+                        ? describeBusWarningOrTxError(rowStats?.bus_warning, rowStats?.last_tx_error)
+                        : null;
+
+                    const conflictJob =
+                      !isActive && def.periodic
+                        ? findConflictingActiveJob(
+                            {
+                              excludeJobId: def.id,
+                              channel: def.channel,
+                              arbitration_id: def.arbitration_id,
+                              is_extended: def.is_extended,
+                              is_fd: def.is_fd,
+                            },
+                            jobs
+                          )
+                        : null;
+
+                    const expectedPhysToken = rowIsPhys
+                      ? buildRowPhysicalConfirmToken(def, rowCh, status, rowStats)
+                      : null;
+                    const rowPhysConfirmed = Boolean(
+                      expectedPhysToken && rowPhysicalConfirmTokens[def.id] === expectedPhysToken
+                    );
+
+                    const startDisabledReason = !rowConn.canTransmit
+                      ? rowConn.reasonIfBlocked || `${def.channel} is not ready for TX.`
+                      : conflictJob
+                      ? `Duplicate active cyclic job (${conflictJob.id_hex} @ ${conflictJob.period_ms} ms) is already running on ${def.channel} with the same ID/format.`
+                      : rowIsPhys && !rowPhysConfirmed
+                      ? `Confirm physical TX on this row before sending to ${def.channel} (${rowCh?.interface}:${rowCh?.hardware_channel}).`
                       : null;
 
-                  return (
-                    <tr key={job.job_id}>
-                      <td className="mono">
-                        <strong>{job.channel}</strong>{' '}
-                        {jobCh && (
-                          <span className={`badge ${jobPhys ? 'badge-teal' : 'badge-sky'}`}>
-                            {jobPhys ? jobCh.interface : 'sim'}
-                          </span>
-                        )}
-                      </td>
-                      <td className="mono">
-                        <strong>{job.id_hex}</strong> {job.message_name ? `(${job.message_name})` : ''}
-                      </td>
-                      <td className="mono">{job.period_ms} ms</td>
-                      <td className="mono">{job.data_hex || '—'}</td>
-                      <td className="mono">
-                        {counts.hasAttemptBreakdown ? (
-                          <span>
-                            <span title="Total transmit attempts">{counts.attempts} att</span>
-                            {' · '}
-                            <span
-                              style={{ color: 'var(--accent-emerald)' }}
-                              title="Accepted by python-can / adapter driver queue (not confirmed on wire)"
-                            >
-                              {counts.accepted} acc
-                            </span>
-                            {' · '}
-                            <span
-                              style={{
-                                color: counts.failed > 0 ? 'var(--accent-coral)' : 'var(--text-muted)',
-                              }}
-                              title="Driver write calls that failed or were rejected"
-                            >
-                              {counts.failed} fail
-                            </span>
-                          </span>
-                        ) : (
-                          <span
-                            style={{ color: 'var(--accent-emerald)' }}
-                            title="Accepted by python-can / adapter driver queue (not confirmed on wire)"
-                          >
-                            {counts.accepted} driver-accepted
-                          </span>
-                        )}
-                      </td>
-                      <td style={{ whiteSpace: 'normal', minWidth: '180px' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            <span className={`badge ${job.active ? 'badge-emerald' : 'badge-coral'}`}>
-                              {job.active ? `● Running (${job.period_ms} ms)` : '■ Stopped'}
-                            </span>
-                            {chWarn && (
-                              <span className={`badge ${chWarn.badgeClass}`} title={chWarn.guidance}>
-                                ⚠ {chWarn.shortBadge}
+                    return (
+                      <tr
+                        key={def.id}
+                        id={`tx-msg-row-${def.id}`}
+                        className={isEditingThis ? 'row-selected' : undefined}
+                      >
+                        {/* Channel & Bus Type */}
+                        <td className="mono">
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                              <strong>{def.channel}</strong>
+                              {rowCh && (
+                                <span className={`badge ${rowIsPhys ? 'badge-teal' : 'badge-sky'}`}>
+                                  {rowIsPhys ? `HW:${rowCh.interface}` : rowCh.interface === 'virtual' ? 'SIM' : rowCh.interface}
+                                </span>
+                              )}
+                            </div>
+                            {rowCh && (
+                              <span className="text-muted-xs">
+                                {rowCh.hardware_channel || 'no-dev'} · {Math.round(rowCh.bitrate / 1000)}k
                               </span>
                             )}
                           </div>
-                          {jobDiag && (
+                        </td>
+
+                        {/* ID / Name / Mode / Format */}
+                        <td style={{ whiteSpace: 'normal', minWidth: '155px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                              <strong className="mono">{idHexDisplay}</strong>
+                              <span className="badge mono">{formatBadge}</span>
+                              <span className={`badge ${def.mode === 'signals' ? 'badge-sky' : ''}`}>
+                                {def.mode === 'signals' ? 'DBC' : 'RAW'}
+                              </span>
+                            </div>
+                            <span className="text-xs" style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+                              {def.name}
+                            </span>
+                            {def.mode === 'signals' && (rowDbcMsg || def.dbc_id) && (
+                              <span className="text-muted-xs mono">
+                                {rowDbc ? rowDbc.filename : def.dbc_id}
+                                {rowDbcMsg && rowDbcMsg.name !== def.name ? ` · ${rowDbcMsg.name}` : ''}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Schedule & Period */}
+                        <td className="mono">
+                          {def.periodic ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                              <span className="badge badge-amber">Cyclic · {def.period_ms} ms</span>
+                              <span className="text-muted-xs">
+                                {def.period_ms > 0
+                                  ? `${(1000 / def.period_ms).toFixed(def.period_ms >= 1000 ? 2 : 1)} Hz`
+                                  : '—'}
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="badge badge-sky">Single (1×)</span>
+                          )}
+                        </td>
+
+                        {/* Encoded Payload & Signal Preview */}
+                        <td style={{ whiteSpace: 'normal', minWidth: '185px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                            <div className="mono text-xs">
+                              <span className="text-muted-xs">[{dlcBytes}B]</span>{' '}
+                              <span style={{ color: 'var(--text-primary)' }}>
+                                {displayHex || (dlcBytes === 0 ? '(empty 0B)' : '—')}
+                              </span>
+                            </div>
+                            {signalPreview && (
+                              <div
+                                className="mono text-muted-xs"
+                                title={Object.entries(def.signal_values || {})
+                                  .map(([k, v]) => `${k}=${v}`)
+                                  .join(', ')}
+                              >
+                                {signalPreview}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Live Attempts / Driver-Accepted / Failed Counters */}
+                        <td className="mono">
+                          {!hasCounts ? (
+                            <span className="text-muted-xs">0 (not sent)</span>
+                          ) : showBreakdown ? (
+                            <span>
+                              <span title="Total software transmit write attempts">{attempts} att</span>
+                              {' · '}
+                              <span
+                                style={{ color: 'var(--accent-emerald)' }}
+                                title="Accepted by python-can / adapter driver queue (never confirms peer ACK)"
+                              >
+                                {accepted} acc
+                              </span>
+                              {' · '}
+                              <span
+                                style={{
+                                  color: failed > 0 ? 'var(--accent-coral)' : 'var(--text-muted)',
+                                }}
+                                title="Driver write calls rejected or failed"
+                              >
+                                {failed} fail
+                              </span>
+                            </span>
+                          ) : (
                             <span
-                              className="text-xs mono"
-                              style={{
-                                color: job.active ? 'var(--accent-amber)' : 'var(--accent-coral)',
-                              }}
+                              style={{ color: 'var(--accent-emerald)' }}
+                              title="Accepted by python-can / adapter driver queue (never confirms peer ACK)"
                             >
-                              {jobDiag}
+                              {accepted} driver-accepted
                             </span>
                           )}
-                          {!jobDiag && chWarn && (
-                            <span className="text-xs" style={{ color: 'var(--accent-amber)' }}>
-                              {chWarn.headline} (possible missing ACK / peer)
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        <button
-                          id={`btn-stop-tx-${job.job_id}`}
-                          type="button"
-                          className={`btn btn-xs ${job.active ? 'btn-stop' : ''}`}
-                          onClick={() => void handleStopJob(job.job_id)}
-                        >
-                          {job.active ? '■ Stop' : 'Dismiss'}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        </td>
+
+                        {/* Row Status, Errors, Conflict Warning & Per-Row Physical Confirmation */}
+                        <td style={{ whiteSpace: 'normal', minWidth: '200px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                              {isActive ? (
+                                <span className="badge badge-emerald">
+                                  ● Running ({liveJob?.period_ms ?? def.period_ms} ms)
+                                </span>
+                              ) : liveJob && !liveJob.active ? (
+                                <span className="badge badge-coral">■ Stopped</span>
+                              ) : (
+                                <span className="badge">
+                                  {rowConn.canTransmit ? 'Ready (Idle)' : rowConn.stateLabel}
+                                </span>
+                              )}
+                              {isEditingThis && <span className="badge badge-sky">Editing</span>}
+                              {chWarn && (
+                                <span className={`badge ${chWarn.badgeClass}`} title={chWarn.guidance}>
+                                  ⚠ {chWarn.shortBadge}
+                                </span>
+                              )}
+                            </div>
+
+                            {conflictJob && (
+                              <span className="text-xs" style={{ color: 'var(--accent-amber)' }}>
+                                Duplicate ID/format active on {def.channel} ({conflictJob.period_ms} ms)
+                              </span>
+                            )}
+
+                            {rowDiag && (
+                              <span
+                                className="text-xs mono"
+                                style={{
+                                  color: isActive ? 'var(--accent-amber)' : 'var(--accent-coral)',
+                                }}
+                              >
+                                {rowDiag}
+                              </span>
+                            )}
+
+                            {!rowDiag && chWarn && (
+                              <span className="text-xs" style={{ color: 'var(--accent-amber)' }}>
+                                {chWarn.headline} (possible missing ACK / peer)
+                              </span>
+                            )}
+
+                            {/* Explicit Per-Row Physical Bus Confirmation (resets on edit/disconnect/channel change) */}
+                            {rowIsPhys && !isActive && rowCh && (
+                              <label
+                                htmlFor={`chk-row-phys-${def.id}`}
+                                className="text-xs"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  color: rowConn.canTransmit
+                                    ? 'var(--accent-amber)'
+                                    : 'var(--text-muted)',
+                                  cursor: rowConn.canTransmit ? 'pointer' : 'not-allowed',
+                                  userSelect: 'none',
+                                }}
+                                title={
+                                  rowConn.canTransmit
+                                    ? `Explicitly confirm sending ${
+                                        def.periodic ? `cyclic (${def.period_ms} ms)` : 'single-shot'
+                                      } onto physical ${rowCh.interface}:${rowCh.hardware_channel}`
+                                    : rowConn.reasonIfBlocked || 'Connect channel before confirming physical TX'
+                                }
+                              >
+                                <input
+                                  id={`chk-row-phys-${def.id}`}
+                                  type="checkbox"
+                                  disabled={!rowConn.canTransmit || isRowBusy}
+                                  checked={rowPhysConfirmed}
+                                  onChange={(e) =>
+                                    handleToggleRowPhysicalConfirm(def, e.target.checked)
+                                  }
+                                />
+                                <span>
+                                  Confirm physical {rowCh.interface} TX
+                                </span>
+                              </label>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Independent Row Controls: Start/Stop Cyclic, Send Single, Edit, Remove */}
+                        <td>
+                          <div style={{ display: 'flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' }}>
+                            {isActive ? (
+                              <button
+                                id={`btn-tx-row-stop-${def.id}`}
+                                type="button"
+                                className="btn btn-stop btn-xs"
+                                disabled={isRowBusy}
+                                onClick={() => void handleStopJob(def.id, def.name)}
+                                title={`Stop cyclic transmission for "${def.name}"`}
+                              >
+                                {isRowBusy ? 'Stopping...' : '■ Stop'}
+                              </button>
+                            ) : def.periodic ? (
+                              <button
+                                id={`btn-tx-row-start-${def.id}`}
+                                type="button"
+                                className="btn btn-start btn-xs"
+                                disabled={isRowBusy || Boolean(startDisabledReason)}
+                                onClick={() => void handleTriggerDefinitionRow(def)}
+                                title={
+                                  startDisabledReason ||
+                                  `Start cyclic transmission (${def.period_ms} ms) for "${def.name}"`
+                                }
+                              >
+                                {isRowBusy ? 'Starting...' : '▶ Start'}
+                              </button>
+                            ) : (
+                              <button
+                                id={`btn-tx-row-send-${def.id}`}
+                                type="button"
+                                className="btn btn-primary btn-xs"
+                                disabled={isRowBusy || Boolean(startDisabledReason)}
+                                onClick={() => void handleTriggerDefinitionRow(def)}
+                                title={
+                                  startDisabledReason ||
+                                  `Send one single-shot frame for "${def.name}"`
+                                }
+                              >
+                                {isRowBusy ? 'Sending...' : 'Send 1×'}
+                              </button>
+                            )}
+
+                            <button
+                              id={`btn-tx-row-edit-${def.id}`}
+                              type="button"
+                              className={`btn btn-xs ${isEditingThis ? 'btn-active' : ''}`}
+                              disabled={isActive || isRowBusy}
+                              onClick={() => handleLoadRowIntoEditor(def)}
+                              title={
+                                isActive
+                                  ? 'Stop active cyclic transmission before editing this row'
+                                  : `Load "${def.name}" into editor above`
+                              }
+                            >
+                              Edit
+                            </button>
+
+                            <button
+                              id={`btn-tx-row-delete-${def.id}`}
+                              type="button"
+                              className="btn btn-xs btn-danger-ghost"
+                              disabled={isActive || isRowBusy}
+                              onClick={() => void handleDeleteDefinition(def)}
+                              title={
+                                isActive
+                                  ? 'Stop active cyclic transmission before removing this row'
+                                  : `Remove "${def.name}" from TX Message List`
+                              }
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
+
+          {/* Ad-Hoc Cyclic Jobs Section (only shown if quick-started cyclic jobs exist outside the saved list) */}
+          {adHocJobs.length > 0 && (
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '8px',
+                  marginBottom: '6px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <h3 className="section-heading">Ad-Hoc Cyclic Jobs ({adHocJobs.length})</h3>
+                {adHocJobs.some((j) => !j.active) && (
+                  <button
+                    id="btn-tx-clear-stopped"
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() =>
+                      void Promise.all(
+                        adHocJobs.filter((j) => !j.active).map((j) => api.stopTxJob(j.job_id))
+                      ).then(refreshJobsAndLogs)
+                    }
+                  >
+                    Clear Stopped ({adHocJobs.filter((j) => !j.active).length})
+                  </button>
+                )}
+              </div>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Target</th>
+                    <th>ID / Message</th>
+                    <th>Cycle</th>
+                    <th>Payload</th>
+                    <th>Attempts / Driver-Accepted / Failed</th>
+                    <th>Status &amp; Bus Reason</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {adHocJobs.map((job) => {
+                    const jobCh = channels[job.channel];
+                    const jobStats = status.channels[job.channel];
+                    const jobPhys = jobCh ? isPhysicalHardwareInterface(jobCh.interface) : false;
+                    const counts = getJobTxCounters(job);
+                    const jobDiag = formatJobDiagReason(job.last_error, job.active);
+                    const chWarn =
+                      job.active && !jobDiag
+                        ? describeBusWarningOrTxError(jobStats?.bus_warning, jobStats?.last_tx_error)
+                        : null;
+
+                    return (
+                      <tr key={job.job_id}>
+                        <td className="mono">
+                          <strong>{job.channel}</strong>{' '}
+                          {jobCh && (
+                            <span className={`badge ${jobPhys ? 'badge-teal' : 'badge-sky'}`}>
+                              {jobPhys ? jobCh.interface : 'sim'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono">
+                          <strong>{job.id_hex}</strong>{' '}
+                          {job.message_name ? `(${job.message_name})` : ''}
+                        </td>
+                        <td className="mono">{job.period_ms} ms</td>
+                        <td className="mono">{job.data_hex || '—'}</td>
+                        <td className="mono">
+                          {counts.hasAttemptBreakdown ? (
+                            <span>
+                              <span>{counts.attempts} att</span>
+                              {' · '}
+                              <span style={{ color: 'var(--accent-emerald)' }}>
+                                {counts.accepted} acc
+                              </span>
+                              {' · '}
+                              <span
+                                style={{
+                                  color:
+                                    counts.failed > 0
+                                      ? 'var(--accent-coral)'
+                                      : 'var(--text-muted)',
+                                }}
+                              >
+                                {counts.failed} fail
+                              </span>
+                            </span>
+                          ) : (
+                            <span style={{ color: 'var(--accent-emerald)' }}>
+                              {counts.accepted} driver-accepted
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ whiteSpace: 'normal', minWidth: '180px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span className={`badge ${job.active ? 'badge-emerald' : 'badge-coral'}`}>
+                                {job.active ? `● Running (${job.period_ms} ms)` : '■ Stopped'}
+                              </span>
+                              {chWarn && (
+                                <span className={`badge ${chWarn.badgeClass}`} title={chWarn.guidance}>
+                                  ⚠ {chWarn.shortBadge}
+                                </span>
+                              )}
+                            </div>
+                            {jobDiag && (
+                              <span
+                                className="text-xs mono"
+                                style={{
+                                  color: job.active ? 'var(--accent-amber)' : 'var(--accent-coral)',
+                                }}
+                              >
+                                {jobDiag}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <button
+                            id={`btn-stop-tx-${job.job_id}`}
+                            type="button"
+                            className={`btn btn-xs ${job.active ? 'btn-stop' : ''}`}
+                            onClick={() => void handleStopJob(job.job_id)}
+                          >
+                            {job.active ? '■ Stop' : 'Dismiss'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </section>
 
@@ -1251,7 +2328,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
       <section className="panel" aria-label="Bus Session Logging and Offline Replay">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h2 className="panel-title">Bus Logging (.asc / .blf / .csv) & Offline Replay</h2>
+            <h2 className="panel-title">Bus Logging (.asc / .blf / .csv) &amp; Offline Replay</h2>
             {status.recording && <span className="badge badge-coral">RECORDING</span>}
           </div>
         </div>
@@ -1320,8 +2397,15 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             </div>
           </div>
 
+          <RecordingTriggerControl
+            status={status}
+            availableSignals={availableSignals}
+            channels={channels}
+            dbcDetails={dbcDetails}
+          />
+
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h3 className="section-heading">Recorded Log Files & Offline Replay</h3>
+            <h3 className="section-heading">Recorded Log Files &amp; Offline Replay</h3>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <label htmlFor="sel-replay-speed" className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                 Replay Speed:

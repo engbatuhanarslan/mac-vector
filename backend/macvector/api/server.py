@@ -11,20 +11,29 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
+from ..project import Project
 from ..models import (
     ChannelConfig,
     DbcTextUploadRequest,
+    LoggingCompareRequest,
     LoggingStartRequest,
+    LoggingTriggerConfig,
     ReplayStartRequest,
     SampleDbcLoadRequest,
     SignalUpdatePayload,
     TransmitRequest,
+    TxMessageDraft,
 )
+
+
+def _tx_message_error(exc: Exception) -> HTTPException:
+    status = 404 if isinstance(exc, KeyError) else 409 if isinstance(exc, RuntimeError) else 400
+    return HTTPException(status_code=status, detail=str(exc))
 
 
 def _resolve_default_paths() -> tuple[Path, Path, Path | None]:
@@ -88,8 +97,29 @@ def create_app(
         }
 
     @app.get("/api/hardware/interfaces")
-    async def list_hardware_interfaces() -> list[dict[str, Any]]:
+    def list_hardware_interfaces() -> list[dict[str, Any]]:
         return [item.model_dump() for item in discover_hardware_interfaces()]
+
+    @app.get("/api/project")
+    async def export_project() -> Project:
+        try:
+            return coordinator.export_project()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/project")
+    async def load_project(project: Project) -> dict[str, Any]:
+        try:
+            coordinator.load_project(project)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, RuntimeError) else 400, detail=str(exc)) from exc
+        return {
+            "configs": {k: v.model_dump() for k, v in coordinator.channels.items()},
+            "status": coordinator.get_status_snapshot(),
+            "databases": coordinator.dbc_engine.list_databases(),
+            "details": {db.dbc_id: coordinator.dbc_engine.serialize_database_detail(db.dbc_id)
+                        for db in project.databases},
+        }
 
     @app.get("/api/channels")
     async def get_channels() -> dict[str, Any]:
@@ -98,18 +128,35 @@ def create_app(
             "status": coordinator.get_status_snapshot(),
         }
 
+    @app.get("/api/statistics")
+    async def get_statistics() -> dict[str, Any]:
+        return coordinator.get_statistics_snapshot()
+
     @app.post("/api/channels")
     async def upsert_channel(cfg: ChannelConfig) -> dict[str, Any]:
         was_running = coordinator.running
+        try:
+            coordinator.upsert_channel(cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if was_running:
             await coordinator.stop_measurement()
-        coordinator.upsert_channel(cfg)
-        if was_running:
             await coordinator.start_measurement()
         return {
             "config": cfg.model_dump(),
             "status": coordinator.get_status_snapshot(),
         }
+
+    @app.post("/api/channels/{channel_id}/reconnect")
+    async def reconnect_channel(channel_id: str) -> dict[str, Any]:
+        try:
+            return await coordinator.reconnect_channel(channel_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/measurement/start")
     async def start_measurement() -> dict[str, Any]:
@@ -250,6 +297,39 @@ def create_app(
 
     # ---------------- Transmit Endpoints ----------------
 
+    @app.get("/api/transmit/messages")
+    async def list_tx_messages() -> list[dict[str, Any]]:
+        return [row.model_dump() for row in coordinator.tx_messages.values()]
+
+    @app.post("/api/transmit/messages")
+    async def create_tx_message(draft: TxMessageDraft) -> dict[str, Any]:
+        try:
+            return coordinator.save_tx_message(draft).model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/transmit/messages/{message_id}")
+    async def update_tx_message(message_id: str, draft: TxMessageDraft) -> dict[str, Any]:
+        try:
+            return coordinator.save_tx_message(draft, message_id).model_dump()
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise _tx_message_error(exc) from exc
+
+    @app.delete("/api/transmit/messages/{message_id}")
+    async def delete_tx_message(message_id: str) -> dict[str, bool]:
+        try:
+            coordinator.delete_tx_message(message_id)
+            return {"removed": True}
+        except (KeyError, RuntimeError) as exc:
+            raise _tx_message_error(exc) from exc
+
+    @app.post("/api/transmit/messages/{message_id}/start")
+    async def start_tx_message(message_id: str) -> dict[str, Any]:
+        try:
+            return (await coordinator.start_tx_message(message_id)).model_dump()
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise _tx_message_error(exc) from exc
+
     @app.get("/api/transmit/jobs")
     async def list_tx_jobs() -> list[dict[str, Any]]:
         return [j.model_dump() for j in coordinator.list_transmit_jobs()]
@@ -296,6 +376,33 @@ def create_app(
         if not target.exists():
             raise HTTPException(status_code=404, detail="Log file not found")
         return FileResponse(path=str(target), filename=target.name)
+
+    @app.get("/api/logging/trigger")
+    async def get_logging_trigger() -> dict[str, Any]:
+        return coordinator.get_logging_trigger().model_dump()
+
+    @app.put("/api/logging/trigger")
+    async def set_logging_trigger(req: LoggingTriggerConfig) -> dict[str, Any]:
+        try:
+            return coordinator.set_logging_trigger(req).model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/logging/compare")
+    async def compare_logs(req: LoggingCompareRequest) -> Response:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            payload_json = await asyncio.to_thread(
+                coordinator.compare_logs_json,
+                req.files,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(content=payload_json, media_type="application/json")
 
     @app.post("/api/replay/start")
     async def start_replay(req: ReplayStartRequest) -> dict[str, Any]:

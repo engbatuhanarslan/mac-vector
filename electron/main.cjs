@@ -234,6 +234,33 @@ ipcMain.handle('dialog:save-dbc', async (_evt, { defaultFilename, content }) => 
   return true;
 });
 
+ipcMain.handle('dialog:save-signal-export', async (event, { defaultFilename, bytes } = {}) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('Invalid signal export sender');
+  }
+  if (typeof defaultFilename !== 'string' ||
+      defaultFilename !== path.basename(defaultFilename) ||
+      !/^[^\\/\x00-\x1f]+\.(png|csv)$/i.test(defaultFilename)) {
+    throw new TypeError('Signal export filename must be a PNG or CSV basename');
+  }
+  if (Object.prototype.toString.call(bytes) !== '[object Uint8Array]' && !Buffer.isBuffer(bytes)) {
+    throw new TypeError('Signal export bytes must be a Uint8Array');
+  }
+
+  const extension = path.extname(defaultFilename).slice(1).toLowerCase();
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save Signal Export',
+    defaultPath: defaultFilename,
+    filters: [{ name: extension.toUpperCase(), extensions: [extension] }],
+  });
+  if (result.canceled || !result.filePath) return false;
+  if (path.extname(result.filePath).toLowerCase() !== `.${extension}`) {
+    throw new Error(`Signal export destination must be a .${extension} file`);
+  }
+  fs.writeFileSync(result.filePath, Buffer.from(bytes));
+  return true;
+});
+
 async function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1460,

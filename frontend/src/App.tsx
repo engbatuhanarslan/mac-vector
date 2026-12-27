@@ -1,19 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, getWsUrl } from './api/client';
+import { api, getApiBase, getWsUrl } from './api/client';
+import { BusStatistics, timingAlerts, useBusStatistics } from './components/BusStatistics';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
+import { ConnectionLossDialog } from './components/ConnectionLossDialog';
 import {
   GraphicsWindow,
   type PlottedSignalConfig,
   pickSignalColor,
 } from './components/GraphicsWindow';
 import {
-  loadSignalColorOverrides,
+  loadSignalColorOverrides, saveGraphicsSettings,
   saveSignalColorOverrides,
 } from './components/graphicsConfig';
 import { TopToolbar, type WorkspaceTab } from './components/TopToolbar';
 import { ResizableSplitPane } from './components/ResizableSplitPane';
-import { TraceWindow, type OverwriteEntry } from './components/TraceWindow';
+import { ProjectControls } from './components/ProjectControls';
+import { initialFilters, TraceWindow, type OverwriteEntry } from './components/TraceWindow';
 import { TransmitReplay } from './components/TransmitReplay';
 import type {
   CanFrameRecord,
@@ -25,16 +28,31 @@ import type {
   SignalSamplePoint,
 } from './types';
 import {
-  ACTIVE_SIGNAL_WINDOW_MS,
+  ACTIVE_SIGNAL_WINDOW_SECONDS,
   ingestActiveSignalsFromBatch,
+  normalizeActiveWindowSeconds,
   pruneExpiredActiveSignals,
   snapshotActiveCatalogSignals,
   type ActiveCatalogSignal,
   type ActiveSignalTrackerEntry,
 } from './utils/activeSignalCatalog';
+import {
+  computeDerivedSeriesFromBuffers,
+  evaluateIncomingBatchDerivedAlarmValues,
+  extractFreshDerivedAlarmValues,
+  type DerivedSignalDefinition,
+} from './utils/derivedSignals';
+import {
+  collectValidAlarmSamplesFromFrames,
+  evaluateSignalLimits,
+  playWarningTone,
+  type SignalLimitRule,
+  type SignalLimitState,
+} from './utils/signalLimits';
 
 const MAX_SCROLL_BUFFER = 3000;
 const MAX_SIGNAL_SAMPLES = 3600;
+const CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS = 500;
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('trace');
@@ -62,13 +80,179 @@ export const App: React.FC = () => {
     }
     return 'overwrite';
   });
+  const [traceFilters, setTraceFilters] = useState(initialFilters);
+  const [projectEpoch, setProjectEpoch] = useState(0);
+  const watchTrace = activeTab === 'trace' || activeTab === 'split_trace_graphics';
+  const statistics = useBusStatistics(activeTab === 'statistics' ||
+    (watchTrace && status.running && !status.replaying && traceDisplayMode === 'overwrite'),
+    status.running, projectEpoch);
+  const alerts = useMemo(() => timingAlerts(statistics.snapshot.messages), [statistics.snapshot]);
   const [traceFilterText, setTraceFilterText] = useState('');
   const [traceChannelFilter, setTraceChannelFilter] = useState('ALL');
   const signalBuffersRef = useRef<Map<string, SignalSamplePoint[]>>(new Map());
   const activeSignalsTrackerRef = useRef<Map<string, ActiveSignalTrackerEntry>>(new Map());
   const [activeCatalogSignals, setActiveCatalogSignals] = useState<ActiveCatalogSignal[]>([]);
+  const [activeWindowSeconds, setActiveWindowSeconds] = useState<number>(() => {
+    try {
+      const saved = window.localStorage.getItem('macvector.activeSignalWindowSec.v1');
+      if (saved) return normalizeActiveWindowSeconds(Number(saved));
+    } catch {
+      // ignore storage errors
+    }
+    return ACTIVE_SIGNAL_WINDOW_SECONDS;
+  });
+  const activeWindowMsRef = useRef<number>(activeWindowSeconds * 1000);
+  const lastCatalogSnapshotAtMsRef = useRef<number>(0);
+  const [bufferSessionEpoch, setBufferSessionEpoch] = useState<number>(0);
+  const [derivedSignals, setDerivedSignals] = useState<DerivedSignalDefinition[]>([]);
+  const derivedSignalsRef = useRef<DerivedSignalDefinition[]>([]);
+
+  // Workspace-wide Signal Limit Alarms & Mute state (active across all workspace tabs and when chart is paused)
+  const [limitRules, setLimitRules] = useState<Record<string, SignalLimitRule>>(() => {
+    try {
+      const raw = window.localStorage.getItem('macvector.signalLimitRules.v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, SignalLimitRule>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const limitRulesRef = useRef<Record<string, SignalLimitRule>>(limitRules);
+  const [alarmsMuted, setAlarmsMuted] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('macvector.signalAlarmsMuted.v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const alarmsMutedRef = useRef<boolean>(alarmsMuted);
+  const [limitStates, setLimitStates] = useState<Record<string, SignalLimitState>>({});
+  const limitStatesRef = useRef<Record<string, SignalLimitState>>({});
+  const lastBeepAtMsRef = useRef<number>(0);
+
   const channelsRef = useRef<Record<string, ChannelConfig>>({});
   const statusRef = useRef<EngineStatusSnapshot>(status);
+
+  useEffect(() => {
+    limitRulesRef.current = limitRules;
+  }, [limitRules]);
+
+  useEffect(() => {
+    alarmsMutedRef.current = alarmsMuted;
+    try {
+      window.localStorage.setItem('macvector.signalAlarmsMuted.v1', String(alarmsMuted));
+    } catch {
+      // ignore storage errors
+    }
+  }, [alarmsMuted]);
+
+  const handleToggleAlarmsMuted = useCallback(() => {
+    setAlarmsMuted((prev) => {
+      const next = !prev;
+      alarmsMutedRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleUpdateLimitRule = useCallback((key: string, patch: Partial<SignalLimitRule>) => {
+    setLimitRules((prev) => {
+      const curr = prev[key] || { key, enabled: false, min: null, max: null };
+      const updated: SignalLimitRule = { ...curr, ...patch, key };
+      const next = { ...prev, [key]: updated };
+      limitRulesRef.current = next;
+      try {
+        window.localStorage.setItem('macvector.signalLimitRules.v1', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      // Immediately re-evaluate against current latest buffered value so invalid/disabled edits clear breaches right away
+      const latestMap = new Map<string, number | null>();
+      for (const k of Object.keys(next)) {
+        const pts = signalBuffersRef.current.get(k);
+        latestMap.set(k, pts && pts.length > 0 ? pts[pts.length - 1].v : null);
+      }
+      const evalRes = evaluateSignalLimits({
+        rules: next,
+        latestValues: latestMap,
+        prevStates: limitStatesRef.current,
+        nowMs: Date.now(),
+        muted: alarmsMutedRef.current,
+        lastBeepAtMs: lastBeepAtMsRef.current,
+      });
+      limitStatesRef.current = evalRes.states;
+      lastBeepAtMsRef.current = evalRes.nextLastBeepAtMs;
+      setLimitStates(evalRes.states);
+      if (evalRes.shouldPlaySound) {
+        playWarningTone();
+      }
+      return next;
+    });
+  }, []);
+
+  // Expire elapsed transient limit notices cleanly even when traffic pauses
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const states = limitStatesRef.current;
+      const nowMs = Date.now();
+      const hasExpiredTransient = Object.values(states).some(
+        (s) =>
+          s.transientBreach &&
+          typeof s.transientUntilMs === 'number' &&
+          nowMs >= s.transientUntilMs
+      );
+      if (!hasExpiredTransient) return;
+      const evalRes = evaluateSignalLimits({
+        rules: limitRulesRef.current,
+        prevStates: states,
+        nowMs,
+        muted: alarmsMutedRef.current,
+        lastBeepAtMs: lastBeepAtMsRef.current,
+      });
+      limitStatesRef.current = evalRes.states;
+      setLimitStates(evalRes.states);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    activeWindowMsRef.current = activeWindowSeconds * 1000;
+    try {
+      window.localStorage.setItem('macvector.activeSignalWindowSec.v1', String(activeWindowSeconds));
+    } catch {
+      // ignore storage errors
+    }
+    const nowMonoMs = performance.now();
+    pruneExpiredActiveSignals(activeSignalsTrackerRef.current, nowMonoMs, activeWindowMsRef.current);
+    setActiveCatalogSignals(
+      snapshotActiveCatalogSignals(
+        activeSignalsTrackerRef.current,
+        nowMonoMs,
+        activeWindowMsRef.current
+      )
+    );
+  }, [activeWindowSeconds]);
+
+  useEffect(() => {
+    derivedSignalsRef.current = derivedSignals;
+  }, [derivedSignals]);
+
+  const handleUpsertDerivedSignal = useCallback((def: DerivedSignalDefinition) => {
+    setDerivedSignals((prev) => {
+      const exists = prev.some((d) => d.id === def.id);
+      const next = exists ? prev.map((d) => (d.id === def.id ? def : d)) : [...prev, def];
+      derivedSignalsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleRemoveDerivedSignal = useCallback((id: string) => {
+    setDerivedSignals((prev) => {
+      const next = prev.filter((d) => d.id !== id);
+      derivedSignalsRef.current = next;
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     channelsRef.current = channels;
@@ -241,7 +425,26 @@ export const App: React.FC = () => {
         return next;
       });
 
+      const touchedKeys = new Set<string>();
+      const validAlarmBatches = collectValidAlarmSamplesFromFrames(incoming, packetType);
+
+      // Snapshot pre-batch operand history for any active derived signals so incoming frames can be
+      // evaluated sequentially across buffer rollovers and duplicate timestamps without stale reprocessing.
+      const preBatchDerivedOperands =
+        packetType !== 'snapshot' && derivedSignalsRef.current.length > 0
+          ? new Map<string, { ptsA: SignalSamplePoint[]; ptsB: SignalSamplePoint[] }>(
+              derivedSignalsRef.current.map((def) => [
+                def.id,
+                {
+                  ptsA: [...(signalBuffersRef.current.get(def.operandAKey) || [])],
+                  ptsB: [...(signalBuffersRef.current.get(def.operandBKey) || [])],
+                },
+              ])
+            )
+          : null;
+
       for (const f of incoming) {
+        if (f.is_error || f.is_remote) continue;
         const msgPart = f.message_name || f.id_hex;
         for (const [sigName, sigVal] of Object.entries(f.signals)) {
           if (typeof sigVal.value !== 'number' || !Number.isFinite(sigVal.value)) continue;
@@ -255,13 +458,80 @@ export const App: React.FC = () => {
           if (buf.length > MAX_SIGNAL_SAMPLES) {
             buf.splice(0, buf.length - MAX_SIGNAL_SAMPLES);
           }
+          touchedKeys.add(key);
+        }
+      }
+
+      if (derivedSignalsRef.current.length > 0 && touchedKeys.size > 0) {
+        for (const def of derivedSignalsRef.current) {
+          if (touchedKeys.has(def.operandAKey) || touchedKeys.has(def.operandBKey)) {
+            const prevSeries = signalBuffersRef.current.get(def.key);
+            const ptsA = signalBuffersRef.current.get(def.operandAKey) || [];
+            const ptsB = signalBuffersRef.current.get(def.operandBKey) || [];
+            const nextSeries = computeDerivedSeriesFromBuffers(
+              def,
+              ptsA,
+              ptsB,
+              MAX_SIGNAL_SAMPLES
+            );
+            signalBuffersRef.current.set(def.key, nextSeries);
+            if (packetType !== 'snapshot') {
+              const preOps = preBatchDerivedOperands?.get(def.id);
+              const sequentialBatchValues = preOps
+                ? evaluateIncomingBatchDerivedAlarmValues(
+                    def,
+                    preOps.ptsA,
+                    preOps.ptsB,
+                    incoming
+                  )
+                : [];
+              const freshSeriesDelta = extractFreshDerivedAlarmValues(prevSeries, nextSeries);
+              const alarmSamples =
+                sequentialBatchValues.length >= freshSeriesDelta.length
+                  ? sequentialBatchValues
+                  : freshSeriesDelta;
+              if (alarmSamples.length > 0) {
+                validAlarmBatches.set(def.key, alarmSamples);
+              }
+            }
+          }
+        }
+      }
+
+      // Evaluate workspace-wide signal limit rules across EVERY valid sample in the incoming batch
+      // (ignores historical snapshots, RTR, and error frames; works across all tabs and while Graphics is paused)
+      if (packetType !== 'snapshot' && validAlarmBatches.size > 0) {
+        const rules = limitRulesRef.current;
+        let anyMonitoredInBatch = false;
+        for (const key of validAlarmBatches.keys()) {
+          if (rules[key]?.enabled) {
+            anyMonitoredInBatch = true;
+            break;
+          }
+        }
+        if (anyMonitoredInBatch) {
+          const evalRes = evaluateSignalLimits({
+            rules,
+            sampleBatches: validAlarmBatches,
+            prevStates: limitStatesRef.current,
+            nowMs: Date.now(),
+            muted: alarmsMutedRef.current,
+            lastBeepAtMs: lastBeepAtMsRef.current,
+          });
+          limitStatesRef.current = evalRes.states;
+          lastBeepAtMsRef.current = evalRes.nextLastBeepAtMs;
+          setLimitStates(evalRes.states);
+          if (evalRes.shouldPlaySound) {
+            playWarningTone();
+          }
         }
       }
 
       // Track live active signals using local monotonic arrival time (ignoring historical WS snapshots
-      // and unconfirmed physical TX-only submissions).
+      // and unconfirmed physical TX-only submissions), refreshing copied lastSeenMonoMs at a bounded cadence.
       const arrivalMonoMs = performance.now();
       const effectiveStats = packetStats ?? statusRef.current;
+      const windowMs = activeWindowMsRef.current;
       const changed = ingestActiveSignalsFromBatch(
         activeSignalsTrackerRef.current,
         incoming,
@@ -276,30 +546,38 @@ export const App: React.FC = () => {
       const pruned = pruneExpiredActiveSignals(
         activeSignalsTrackerRef.current,
         arrivalMonoMs,
-        ACTIVE_SIGNAL_WINDOW_MS
+        windowMs
       );
-      if (changed || pruned) {
-        setActiveCatalogSignals(snapshotActiveCatalogSignals(activeSignalsTrackerRef.current));
+      const dueForLastSeenRefresh =
+        activeSignalsTrackerRef.current.size > 0 &&
+        arrivalMonoMs - lastCatalogSnapshotAtMsRef.current >=
+          CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS;
+      if (changed || pruned || dueForLastSeenRefresh) {
+        lastCatalogSnapshotAtMsRef.current = arrivalMonoMs;
+        setActiveCatalogSignals(
+          snapshotActiveCatalogSignals(activeSignalsTrackerRef.current, arrivalMonoMs, windowMs)
+        );
       }
     },
     []
   );
 
-  // Periodically expire idle signals from the active catalog even when all bus traffic stops
+  // Periodically expire idle signals AND refresh active lastSeenMonoMs snapshots at a bounded 500ms cadence
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (activeSignalsTrackerRef.current.size === 0) return;
       const nowMonoMs = performance.now();
-      if (
-        pruneExpiredActiveSignals(
-          activeSignalsTrackerRef.current,
-          nowMonoMs,
-          ACTIVE_SIGNAL_WINDOW_MS
-        )
-      ) {
-        setActiveCatalogSignals(snapshotActiveCatalogSignals(activeSignalsTrackerRef.current));
-      }
-    }, 500);
+      const windowMs = activeWindowMsRef.current;
+      pruneExpiredActiveSignals(
+        activeSignalsTrackerRef.current,
+        nowMonoMs,
+        windowMs
+      );
+      lastCatalogSnapshotAtMsRef.current = nowMonoMs;
+      setActiveCatalogSignals(
+        snapshotActiveCatalogSignals(activeSignalsTrackerRef.current, nowMonoMs, windowMs)
+      );
+    }, CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -335,7 +613,7 @@ export const App: React.FC = () => {
       }
 
       ws.onopen = () => {
-        setWsConnected(true);
+        if (alive) setWsConnected(true);
       };
       ws.onmessage = (evt) => {
         try {
@@ -356,11 +634,10 @@ export const App: React.FC = () => {
         }
       };
       ws.onclose = () => {
+        if (!alive) return;
         setWsConnected(false);
         clearActiveSignalCatalog();
-        if (alive) {
-          retryTimer = window.setTimeout(connect, 1200);
-        }
+        retryTimer = window.setTimeout(connect, 1200);
       };
     };
 
@@ -376,6 +653,9 @@ export const App: React.FC = () => {
     setScrollFrames([]);
     setOverwriteMap(new Map());
     signalBuffersRef.current.clear();
+    setBufferSessionEpoch((n) => n + 1);
+    limitStatesRef.current = {};
+    setLimitStates({});
     clearActiveSignalCatalog();
   }, [clearActiveSignalCatalog]);
 
@@ -391,6 +671,9 @@ export const App: React.FC = () => {
       setScrollFrames([]);
       setOverwriteMap(new Map());
       signalBuffersRef.current.clear();
+      setBufferSessionEpoch((n) => n + 1);
+      limitStatesRef.current = {};
+      setLimitStates({});
       if (!status.replaying) {
         clearActiveSignalCatalog();
       }
@@ -643,6 +926,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
+      <ConnectionLossDialog status={status} wsConnected={wsConnected} />
       <input
         ref={shortcutDbcInputRef}
         id="input-shortcut-dbc-file"
@@ -659,6 +943,29 @@ export const App: React.FC = () => {
       />
 
       <TopToolbar
+        projectControls={<ProjectControls
+          view={{ plots: plottedSignals, display: traceDisplayMode, query: traceFilterText,
+            channel: traceChannelFilter, filters: traceFilters }}
+          status={status}
+          restore={(session, view) => {
+            handleClearBuffers();
+            channelsRef.current = session.configs;
+            statusRef.current = session.status;
+            setChannels(session.configs);
+            setStatus(session.status);
+            setDbcs(session.databases);
+            setDbcDetails(session.details);
+            setFocusedDbcId(session.databases[0]?.dbc_id ?? null);
+            handleChangeTraceDisplayMode(view.display);
+            setTraceChannelFilter(view.channel);
+            setTraceFilterText(view.query);
+            setTraceFilters(view.filters);
+            saveGraphicsSettings(view.graphics);
+            setPlottedSignals(view.plots);
+            setProjectEpoch(n => n + 1);
+            setActiveTab('bus_config');
+          }}
+        />}
         status={status}
         channels={channels}
         activeTab={activeTab}
@@ -666,11 +973,89 @@ export const App: React.FC = () => {
         onToggleMeasurement={handleToggleMeasurement}
         onClearBuffers={handleClearBuffers}
         onUploadDbc={handleUploadDbc}
+        alarmsMuted={alarmsMuted}
+        activeLimitAlertCount={
+          Object.values(limitStates).filter((st) => st.breached || st.transientBreach).length
+        }
+        onToggleAlarmsMuted={handleToggleAlarmsMuted}
       />
 
-      <main className="workspace-main">
+      <main key={projectEpoch} className="workspace-main">
+        {(() => {
+          const visibleWorkspaceAlerts = Object.values(limitStates).filter(
+            (st) => st.breached || st.transientBreach
+          );
+          const graphicsVisible =
+            activeTab === 'graphics' || activeTab === 'split_trace_graphics';
+          if (graphicsVisible || visibleWorkspaceAlerts.length === 0) return null;
+          return (
+            <div
+              id="workspace-limit-breach-banner"
+              role="alert"
+              className="notice-banner notice-banner-error"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                flexWrap: 'wrap',
+                flexShrink: 0,
+              }}
+            >
+              <div
+                className="mono text-xs"
+                style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}
+              >
+                <strong>⚠ SIGNAL LIMIT ALERT ({visibleWorkspaceAlerts.length}):</strong>
+                {visibleWorkspaceAlerts.map((b) => {
+                  const sigMeta = plottedSignals.find((s) => s.key === b.key);
+                  const unit = sigMeta?.unit ? ` ${sigMeta.unit}` : '';
+                  if (b.breached) {
+                    return (
+                      <span key={b.key} className="badge badge-coral">
+                        {sigMeta?.label || b.key}: {b.value !== null ? b.value.toFixed(2) : '—'}
+                        {unit} ({b.direction === 'high' ? `> ${b.threshold}` : `< ${b.threshold}`}
+                        {unit})
+                      </span>
+                    );
+                  }
+                  return (
+                    <span key={b.key} className="badge badge-amber">
+                      {sigMeta?.label || b.key}: transient spike{' '}
+                      {b.transientPeakValue != null ? b.transientPeakValue.toFixed(2) : '—'}
+                      {unit} (
+                      {b.transientDirection === 'high'
+                        ? `> ${b.transientThreshold}`
+                        : `< ${b.transientThreshold}`}
+                      {unit} · recovered)
+                    </span>
+                  );
+                })}
+              </div>
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                <button
+                  id="btn-workspace-mute-alarms"
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={handleToggleAlarmsMuted}
+                >
+                  {alarmsMuted ? '🔇 Unmute Sound' : '🔔 Mute Sound'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  onClick={() => setActiveTab('graphics')}
+                >
+                  Open Graphics Limits
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
         {activeTab === 'trace' && (
           <TraceWindow
+            alerts={alerts} filters={traceFilters} setFilters={setTraceFilters}
             scrollFrames={scrollFrames}
             overwriteMap={overwriteMap}
             displayMode={traceDisplayMode}
@@ -687,7 +1072,20 @@ export const App: React.FC = () => {
         {activeTab === 'graphics' && (
           <GraphicsWindow
             signalBuffersRef={signalBuffersRef}
+            bufferSessionEpoch={bufferSessionEpoch}
             availableSignals={activeCatalogSignals}
+            activeWindowSeconds={activeWindowSeconds}
+            onChangeActiveWindowSeconds={(sec) =>
+              setActiveWindowSeconds(normalizeActiveWindowSeconds(sec))
+            }
+            derivedSignals={derivedSignals}
+            onUpsertDerivedSignal={handleUpsertDerivedSignal}
+            onRemoveDerivedSignal={handleRemoveDerivedSignal}
+            limitRules={limitRules}
+            limitStates={limitStates}
+            alarmsMuted={alarmsMuted}
+            onUpdateLimitRule={handleUpdateLimitRule}
+            onToggleAlarmsMuted={handleToggleAlarmsMuted}
             dbcDetails={dbcDetails}
             channels={channels}
             status={status}
@@ -710,6 +1108,7 @@ export const App: React.FC = () => {
           <ResizableSplitPane
             left={
               <TraceWindow
+                alerts={alerts} filters={traceFilters} setFilters={setTraceFilters}
                 scrollFrames={scrollFrames}
                 overwriteMap={overwriteMap}
                 displayMode={traceDisplayMode}
@@ -725,7 +1124,20 @@ export const App: React.FC = () => {
             right={
               <GraphicsWindow
                 signalBuffersRef={signalBuffersRef}
+                bufferSessionEpoch={bufferSessionEpoch}
                 availableSignals={activeCatalogSignals}
+                activeWindowSeconds={activeWindowSeconds}
+                onChangeActiveWindowSeconds={(sec) =>
+                  setActiveWindowSeconds(normalizeActiveWindowSeconds(sec))
+                }
+                derivedSignals={derivedSignals}
+                onUpsertDerivedSignal={handleUpsertDerivedSignal}
+                onRemoveDerivedSignal={handleRemoveDerivedSignal}
+                limitRules={limitRules}
+                limitStates={limitStates}
+                alarmsMuted={alarmsMuted}
+                onUpdateLimitRule={handleUpdateLimitRule}
+                onToggleAlarmsMuted={handleToggleAlarmsMuted}
                 dbcDetails={dbcDetails}
                 channels={channels}
                 status={status}
@@ -766,6 +1178,7 @@ export const App: React.FC = () => {
             channels={channels}
             dbcDetails={dbcDetails}
             status={status}
+            availableSignals={activeCatalogSignals}
             onStatusChange={async () => {
               const ch = await api.getChannels();
               setStatus(ch.status);
@@ -773,6 +1186,8 @@ export const App: React.FC = () => {
             onOpenBusConfig={() => setActiveTab('bus_config')}
           />
         )}
+
+        {activeTab === 'statistics' && <BusStatistics channels={channels} status={status} {...statistics} />}
 
         {activeTab === 'bus_config' && (
           <BusConfigPanel
@@ -801,6 +1216,15 @@ export const App: React.FC = () => {
             onUploadDbc={handleUploadDbc}
             onDeleteDbc={handleDeleteDbc}
             onInspectDbc={handleInspectDbc}
+            onReconnect={async id => {
+              const response = await fetch(getApiBase() + '/api/channels/' + encodeURIComponent(id) + '/reconnect',
+                {method: 'POST'});
+              const result = await response.json();
+              if (!response.ok) throw new Error(result.detail || 'Reconnect failed.');
+              statusRef.current = result;
+              setStatus(result);
+              return result;
+            }}
             onRefreshHardware={async () => {
               setInterfaces(await api.getHardwareInterfaces());
             }}

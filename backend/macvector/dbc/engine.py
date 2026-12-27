@@ -201,6 +201,31 @@ class DbcEngine:
     def remove_database(self, dbc_id: str) -> bool:
         return self._databases.pop(dbc_id, None) is not None
 
+    def snapshot(self) -> "DbcEngine":
+        """Create an isolated shallow snapshot of loaded databases for offline worker threads."""
+        clone = DbcEngine()
+        clone._databases = OrderedDict(self._databases)
+        return clone
+
+    def get_message_length(
+        self,
+        dbc_ids: list[str] | None,
+        arbitration_id: int,
+        is_extended: bool,
+        pgn: int | None = None,
+    ) -> int | None:
+        search_ids = list(self._databases.keys()) if dbc_ids is None else dbc_ids
+        for dbc_id in search_ids:
+            loaded = self._databases.get(dbc_id)
+            if loaded is None:
+                continue
+            msg = loaded.frame_index.get(arbitration_id)
+            if msg is None and is_extended and pgn is not None:
+                msg = loaded.pgn_index.get(pgn)
+            if msg is not None:
+                return int(msg.length)
+        return None
+
     def decode_frame(
         self,
         dbc_ids: list[str] | None,

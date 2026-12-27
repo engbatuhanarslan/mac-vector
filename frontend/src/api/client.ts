@@ -5,7 +5,13 @@ import type {
   DbcSummary,
   EngineStatusSnapshot,
   HardwareInterfaceInfo,
+  LogCompareResponse,
+  LogFileMetadata,
+  RecordingTriggerConfig,
+  RecordingTriggerState,
   TransmitJobInfo,
+  TransmitMessageDefinition,
+  TransmitMessagePayload,
 } from '../types';
 
 declare global {
@@ -14,6 +20,7 @@ declare global {
       apiBaseUrl?: string;
       openDbcDialog?: () => Promise<{ filename: string; content: string } | null>;
       saveDbcDialog?: (filename: string, content: string) => Promise<boolean>;
+      saveSignalExport?: (defaultFilename: string, bytes: Uint8Array) => Promise<boolean>;
       onMenuCommand?: (cb: (command: string) => void) => () => void;
     };
   }
@@ -102,25 +109,32 @@ export const api = {
   },
 
   listTxJobs: () => apiJson<TransmitJobInfo[]>('/api/transmit/jobs'),
-  sendTransmit: (payload: {
-    job_id?: string;
-    channel: string;
-    arbitration_id: number;
-    is_extended?: boolean;
-    is_fd?: boolean;
-    periodic: boolean;
-    period_ms: number;
-    mode: 'raw' | 'signals';
-    data_hex?: string;
-    dbc_id?: string;
-    signal_values?: Record<string, number | string>;
-  }) =>
+  listTxMessages: () => apiJson<TransmitMessageDefinition[]>('/api/transmit/messages'),
+  createTxMessage: (payload: TransmitMessagePayload) =>
+    apiJson<TransmitMessageDefinition>('/api/transmit/messages', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTxMessage: (id: string, payload: TransmitMessagePayload) =>
+    apiJson<TransmitMessageDefinition>(`/api/transmit/messages/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteTxMessage: (id: string) =>
+    apiJson<{ removed: boolean }>(`/api/transmit/messages/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  startTxMessage: (id: string) =>
+    apiJson<TransmitJobInfo>(`/api/transmit/messages/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+    }),
+  sendTransmit: (payload: TransmitMessagePayload & { job_id?: string }) =>
     apiJson<TransmitJobInfo>('/api/transmit/send', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   stopTxJob: (jobId: string) =>
-    apiJson<{ stopped: boolean; job_id: string }>(`/api/transmit/jobs/${jobId}`, {
+    apiJson<{ stopped: boolean; job_id: string }>(`/api/transmit/jobs/${encodeURIComponent(jobId)}`, {
       method: 'DELETE',
     }),
 
@@ -133,10 +147,18 @@ export const api = {
     apiJson<{ active: boolean; filename: string; frame_count: number }>('/api/logging/stop', {
       method: 'POST',
     }),
-  listLogFiles: () =>
-    apiJson<{ filename: string; format: string; size_bytes: number; modified_at: number }[]>(
-      '/api/logging/files'
-    ),
+  listLogFiles: () => apiJson<LogFileMetadata[]>('/api/logging/files'),
+  getLoggingTrigger: () => apiJson<RecordingTriggerState>('/api/logging/trigger'),
+  saveLoggingTrigger: (payload: RecordingTriggerConfig) =>
+    apiJson<RecordingTriggerState>('/api/logging/trigger', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  compareLogs: (files: [string, string]) =>
+    apiJson<LogCompareResponse>('/api/logging/compare', {
+      method: 'POST',
+      body: JSON.stringify({ files }),
+    }),
   startReplay: (filename: string, speed = 1.0, channelOverride?: string) =>
     apiJson<{ active: boolean; filename: string; total_frames: number }>('/api/replay/start', {
       method: 'POST',

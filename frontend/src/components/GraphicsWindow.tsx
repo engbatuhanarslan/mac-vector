@@ -7,9 +7,39 @@ import type {
 } from '../types';
 import {
   ACTIVE_SIGNAL_WINDOW_SECONDS,
-  filterActiveCatalogSignals,
+  filterAndSortCatalogSignals,
+  formatSignalLastSeenAge,
+  groupCatalogSignalsByChannel,
+  normalizeActiveWindowSeconds,
   type ActiveCatalogSignal,
 } from '../utils/activeSignalCatalog';
+import {
+  computeDerivedSeriesFromBuffers,
+  inferDerivedUnit,
+  makeDerivedSignalKey,
+  validateDerivedSignalDraft,
+  type DerivedSignalDefinition,
+  type DerivedSignalOperator,
+} from '../utils/derivedSignals';
+import {
+  buildPlottedSignalsCsv,
+  canvasToPngBytes,
+  encodeUtf8Bytes,
+  saveExportBytes,
+} from '../utils/signalExport';
+import {
+  evaluateSignalLimits,
+  playWarningTone,
+  validateSignalLimitBounds,
+  type SignalLimitRule,
+  type SignalLimitState,
+} from '../utils/signalLimits';
+import {
+  computeSignalWatchTable,
+  describeWatchScope,
+  latestSignalBufferTime,
+  type SignalWatchScope,
+} from '../utils/signalWatch';
 import {
   TRACE_COLORS,
   hexToRgba,
@@ -20,6 +50,8 @@ import {
   type PlotLayoutMode,
 } from './graphicsConfig';
 import { GraphicsSettingsPopover } from './GraphicsSettingsPopover';
+import { LogComparisonPanel } from './LogComparisonPanel';
+import { RecordingTriggerControl } from './RecordingTriggerControl';
 
 export interface PlottedSignalConfig {
   key: string; // e.g. "CAN1.VCU_DriveCommand.TorqueRequestNm"
@@ -41,7 +73,18 @@ interface PlotLaneGroup {
 
 interface GraphicsWindowProps {
   signalBuffersRef: React.MutableRefObject<Map<string, SignalSamplePoint[]>>;
+  bufferSessionEpoch?: number;
   availableSignals: ActiveCatalogSignal[];
+  activeWindowSeconds?: number;
+  onChangeActiveWindowSeconds?: (seconds: number) => void;
+  derivedSignals?: DerivedSignalDefinition[];
+  onUpsertDerivedSignal?: (def: DerivedSignalDefinition) => void;
+  onRemoveDerivedSignal?: (id: string) => void;
+  limitRules?: Record<string, SignalLimitRule>;
+  limitStates?: Record<string, SignalLimitState>;
+  alarmsMuted?: boolean;
+  onUpdateLimitRule?: (key: string, patch: Partial<SignalLimitRule>) => void;
+  onToggleAlarmsMuted?: () => void;
   dbcDetails?: Record<string, DbcDetail>;
   channels?: Record<string, ChannelConfig>;
   status?: EngineStatusSnapshot;
@@ -122,7 +165,18 @@ function drawRoundedRect(
 
 export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   signalBuffersRef,
+  bufferSessionEpoch = 0,
   availableSignals,
+  activeWindowSeconds,
+  onChangeActiveWindowSeconds,
+  derivedSignals: controlledDerivedSignals,
+  onUpsertDerivedSignal,
+  onRemoveDerivedSignal,
+  limitRules: controlledLimitRules,
+  limitStates: controlledLimitStates,
+  alarmsMuted: controlledAlarmsMuted,
+  onUpdateLimitRule,
+  onToggleAlarmsMuted,
   dbcDetails,
   channels,
   status,
@@ -155,6 +209,127 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     width: 720,
     height: 360,
   });
+
+  // Feature 12: Signal Browser Enhancements (Favorites, Group by Channel, Last Seen, Adjustable Active Window)
+  const [localActiveWindowSec, setLocalActiveWindowSec] = useState<number>(
+    ACTIVE_SIGNAL_WINDOW_SECONDS
+  );
+  const effectiveActiveWindowSec = activeWindowSeconds ?? localActiveWindowSec;
+  const handleActiveWindowInput = (nextSec: number) => {
+    const normalized = normalizeActiveWindowSeconds(nextSec);
+    setLocalActiveWindowSec(normalized);
+    onChangeActiveWindowSeconds?.(normalized);
+  };
+
+  const [favoriteKeys, setFavoriteKeys] = useState<Set<string>>(() => {
+    try {
+      if (typeof window === 'undefined') return new Set();
+      const raw = window.localStorage.getItem('macvector.favoriteSignals.v1');
+      if (!raw) return new Set();
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? new Set(arr.filter((x) => typeof x === 'string')) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+  const [favoritesOnly, setFavoritesOnly] = useState<boolean>(false);
+  const [groupByChannel, setGroupByChannel] = useState<boolean>(false);
+
+  const toggleFavoriteKey = (key: string) => {
+    setFavoriteKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      try {
+        window.localStorage.setItem('macvector.favoriteSignals.v1', JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Feature 7: Signal Watch Table state (sample scope + clean reset)
+  const [watchScope, setWatchScope] = useState<SignalWatchScope>('since_reset');
+  const [globalWatchResetRelTime, setGlobalWatchResetRelTime] = useState<number | null>(null);
+  const [watchResetByKey, setWatchResetByKey] = useState<Record<string, number>>({});
+  const lastSeenLatestBufferTimeRef = useRef<number>(0);
+
+  // Clear stale watch reset cutoffs whenever buffers/measurement session restart
+  useEffect(() => {
+    setGlobalWatchResetRelTime(null);
+    setWatchResetByKey({});
+    lastSeenLatestBufferTimeRef.current = 0;
+  }, [bufferSessionEpoch]);
+
+  // Feature 9: Signal Limit Alarms & Audible Warning state (controlled from App workspace when provided, with standalone fallback)
+  const [localLimitRules, setLocalLimitRules] = useState<Record<string, SignalLimitRule>>(() => {
+    try {
+      if (typeof window === 'undefined') return {};
+      const raw = window.localStorage.getItem('macvector.signalLimitRules.v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, SignalLimitRule>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [localAlarmsMuted, setLocalAlarmsMuted] = useState<boolean>(false);
+  const [localLimitStates, setLocalLimitStates] = useState<Record<string, SignalLimitState>>({});
+  const localLimitStatesRef = useRef<Record<string, SignalLimitState>>({});
+  const localLastBeepAtMsRef = useRef<number>(0);
+
+  const limitRules = controlledLimitRules ?? localLimitRules;
+  const alarmsMuted = controlledAlarmsMuted ?? localAlarmsMuted;
+  const limitStates = controlledLimitStates ?? localLimitStates;
+
+  const handleToggleAlarmsMuted = () => {
+    if (onToggleAlarmsMuted) {
+      onToggleAlarmsMuted();
+    } else {
+      setLocalAlarmsMuted((m) => !m);
+    }
+  };
+
+  const updateLimitRule = (key: string, patch: Partial<SignalLimitRule>) => {
+    if (onUpdateLimitRule) {
+      onUpdateLimitRule(key, patch);
+      return;
+    }
+    setLocalLimitRules((prev) => {
+      const curr = prev[key] || { key, enabled: false, min: null, max: null };
+      const updated: SignalLimitRule = { ...curr, ...patch, key };
+      const next = { ...prev, [key]: updated };
+      try {
+        window.localStorage.setItem('macvector.signalLimitRules.v1', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Feature 10: Export status feedback
+  const [exportNotice, setExportNotice] = useState<{
+    text: string;
+    kind: 'ok' | 'info' | 'error';
+  } | null>(null);
+
+  // Feature 11: Derived Math Signals state
+  const [localDerivedSignals, setLocalDerivedSignals] = useState<DerivedSignalDefinition[]>([]);
+  const derivedSignals = controlledDerivedSignals ?? localDerivedSignals;
+  const [mathName, setMathName] = useState<string>('PackPower');
+  const [mathOpA, setMathOpA] = useState<string>('');
+  const [mathOperator, setMathOperator] = useState<DerivedSignalOperator>('*');
+  const [mathOpB, setMathOpB] = useState<string>('');
+  const [mathUnit, setMathUnit] = useState<string>('');
+  const [mathScaleText, setMathScaleText] = useState<string>('1');
+  const [mathError, setMathError] = useState<string | null>(null);
+
+  // Bottom Workspace Inspector Dock Tabs: Watch & Limits | Cursors | Trigger | Math | Log Compare
+  const [inspectorTab, setInspectorTab] = useState<
+    'watch' | 'cursors' | 'limits' | 'math' | 'trigger' | 'compare'
+  >('watch');
 
   const [settings, setSettings] = useState<GraphicsDisplaySettings>(() => loadGraphicsSettings());
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
@@ -319,17 +494,88 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     }
   };
 
-  // Signal Catalog strictly reflects live/replayed decoded numeric signals active within the last 5 seconds
+  // Signal Catalog strictly reflects live/replayed decoded numeric signals active within the adjustable active window
   const catalogSignals = useMemo(
-    () => filterActiveCatalogSignals(availableSignals, signalSearch),
-    [availableSignals, signalSearch]
+    () =>
+      filterAndSortCatalogSignals(availableSignals, {
+        searchQuery: signalSearch,
+        favorites: favoriteKeys,
+        favoritesOnly,
+      }),
+    [availableSignals, signalSearch, favoriteKeys, favoritesOnly]
   );
 
-  const hasSearchFilter = signalSearch.trim().length > 0;
+  const groupedCatalogSignals = useMemo(
+    () => (groupByChannel ? groupCatalogSignalsByChannel(catalogSignals, favoriteKeys) : []),
+    [groupByChannel, catalogSignals, favoriteKeys]
+  );
+
+  const hasSearchFilter = signalSearch.trim().length > 0 || favoritesOnly;
   const hasAnyBoundDbc = useMemo(() => {
     if (!channels || !dbcDetails) return Object.keys(dbcDetails || {}).length > 0;
     return Object.values(channels).some((ch) => ch.enabled && ch.dbc_ids.length > 0);
   }, [channels, dbcDetails]);
+
+  // Candidate operand signals for Derived Math Plots (active signals + plotted signals + DBC signals)
+  const mathOperandOptions = useMemo(() => {
+    const map = new Map<string, { key: string; unit: string }>();
+    for (const s of availableSignals) {
+      map.set(s.key, { key: s.key, unit: s.unit || '' });
+    }
+    for (const s of selectedSignals) {
+      if (!s.key.startsWith('MATH.') && !map.has(s.key)) {
+        map.set(s.key, { key: s.key, unit: s.unit || '' });
+      }
+    }
+    if (channels && dbcDetails) {
+      for (const ch of Object.values(channels)) {
+        for (const dbcId of ch.dbc_ids || []) {
+          const dbc = dbcDetails[dbcId];
+          if (!dbc) continue;
+          for (const msg of dbc.messages) {
+            for (const sig of msg.signals) {
+              const key = `${ch.id}.${msg.name}.${sig.name}`;
+              if (!map.has(key)) {
+                map.set(key, { key, unit: sig.unit || '' });
+              }
+            }
+          }
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.key.localeCompare(b.key, undefined, { numeric: true })
+    );
+  }, [availableSignals, selectedSignals, channels, dbcDetails]);
+
+  useEffect(() => {
+    if (!mathOpA && mathOperandOptions.length > 0) {
+      const volt = mathOperandOptions.find((o) => /volt/i.test(o.key));
+      setMathOpA((volt || mathOperandOptions[0]).key);
+    }
+    if (!mathOpB && mathOperandOptions.length > 0) {
+      const curr = mathOperandOptions.find((o) => /curr|amp|torque/i.test(o.key));
+      const fallback = mathOperandOptions[1] || mathOperandOptions[0];
+      setMathOpB((curr || fallback).key);
+    }
+  }, [mathOpA, mathOpB, mathOperandOptions]);
+
+  const inferredMathUnit = useMemo(() => {
+    const uA = mathOperandOptions.find((o) => o.key === mathOpA)?.unit || '';
+    const uB = mathOperandOptions.find((o) => o.key === mathOpB)?.unit || '';
+    return inferDerivedUnit(uA, mathOperator, uB);
+  }, [mathOperandOptions, mathOpA, mathOpB, mathOperator]);
+
+  // Keep local derived signal buffers updated when GraphicsWindow manages localDerivedSignals
+  useEffect(() => {
+    if (controlledDerivedSignals !== undefined) return;
+    if (localDerivedSignals.length === 0) return;
+    for (const def of localDerivedSignals) {
+      const ptsA = signalBuffersRef.current.get(def.operandAKey) || [];
+      const ptsB = signalBuffersRef.current.get(def.operandBKey) || [];
+      signalBuffersRef.current.set(def.key, computeDerivedSeriesFromBuffers(def, ptsA, ptsB));
+    }
+  }, [controlledDerivedSignals, localDerivedSignals, readoutTick, signalBuffersRef]);
 
   // Periodic readout refresh at 5 Hz for semantic HTML Cursor Delta Measurement table
   useEffect(() => {
@@ -941,7 +1187,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     fitTick,
   ]);
 
-  // Compute semantic cursor delta measurements
+  // Compute semantic cursor delta measurements & current chart window bounds
   const cursorMetrics = useMemo(() => {
     void readoutTick;
     let maxT = 0;
@@ -974,8 +1220,106 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       };
     });
 
-    return { tA, tB, dt, rows };
+    return { tMin, tMax, tA, tB, dt, rows };
   }, [selectedSignals, signalBuffersRef, windowSec, panOffsetSec, cursorAPct, cursorBPct, readoutTick]);
+
+  // Feature 7: Signal Watch Table (current, min, max, mean, units, sample scope, reset)
+  const watchRows = useMemo(() => {
+    void readoutTick;
+    return computeSignalWatchTable(
+      selectedSignals.map((s) => ({
+        key: s.key,
+        label: s.label,
+        unit: s.unit,
+        color: s.color,
+      })),
+      signalBuffersRef.current,
+      watchScope,
+      {
+        windowBounds: { tMin: cursorMetrics.tMin, tMax: cursorMetrics.tMax },
+        resetAtByKey: watchResetByKey,
+        globalResetRelTime: globalWatchResetRelTime,
+      }
+    );
+  }, [
+    selectedSignals,
+    signalBuffersRef,
+    watchScope,
+    cursorMetrics.tMin,
+    cursorMetrics.tMax,
+    watchResetByKey,
+    globalWatchResetRelTime,
+    readoutTick,
+  ]);
+
+  // Feature 7: Also detect spontaneous buffer clearance or rel_time rewind (e.g. standalone tests or measurement restart)
+  useEffect(() => {
+    const currLatest = latestSignalBufferTime(signalBuffersRef.current);
+    const prevLatest = lastSeenLatestBufferTimeRef.current;
+    if (
+      (prevLatest > 0 && currLatest === 0) ||
+      (prevLatest > 0 && currLatest > 0 && currLatest + 0.25 < prevLatest)
+    ) {
+      setGlobalWatchResetRelTime(null);
+      setWatchResetByKey({});
+    }
+    lastSeenLatestBufferTimeRef.current = currLatest;
+  }, [readoutTick, signalBuffersRef]);
+
+  const handleResetAllWatchStats = () => {
+    const latest = latestSignalBufferTime(
+      signalBuffersRef.current,
+      selectedSignals.map((s) => s.key)
+    );
+    setWatchScope('since_reset');
+    setGlobalWatchResetRelTime(latest);
+    setWatchResetByKey({});
+  };
+
+  const handleResetSingleWatchRow = (key: string) => {
+    const latest = latestSignalBufferTime(signalBuffersRef.current, [key]);
+    setWatchScope('since_reset');
+    setWatchResetByKey((prev) => ({ ...prev, [key]: latest }));
+  };
+
+  // Standalone fallback limit evaluation only when App does not pass controlled limitStates
+  useEffect(() => {
+    if (controlledLimitStates !== undefined) return;
+    const latestMap = new Map<string, number | null>();
+    for (const s of selectedSignals) {
+      const pts = signalBuffersRef.current.get(s.key);
+      latestMap.set(s.key, pts && pts.length > 0 ? pts[pts.length - 1].v : null);
+    }
+    for (const key of Object.keys(limitRules)) {
+      if (!latestMap.has(key)) {
+        const pts = signalBuffersRef.current.get(key);
+        latestMap.set(key, pts && pts.length > 0 ? pts[pts.length - 1].v : null);
+      }
+    }
+
+    const nowMs = Date.now();
+    const evalRes = evaluateSignalLimits({
+      rules: limitRules,
+      latestValues: latestMap,
+      prevStates: localLimitStatesRef.current,
+      nowMs,
+      muted: alarmsMuted,
+      lastBeepAtMs: localLastBeepAtMsRef.current,
+    });
+
+    localLimitStatesRef.current = evalRes.states;
+    localLastBeepAtMsRef.current = evalRes.nextLastBeepAtMs;
+    setLocalLimitStates(evalRes.states);
+
+    if (evalRes.shouldPlaySound) {
+      playWarningTone();
+    }
+  }, [controlledLimitStates, readoutTick, selectedSignals, limitRules, alarmsMuted, signalBuffersRef]);
+
+  const visibleLimitAlerts = useMemo(
+    () => Object.values(limitStates).filter((st) => st.breached || st.transientBreach),
+    [limitStates]
+  );
 
   // Pointer interaction helpers for smooth direct dragging of BOTH Cursor A and Cursor B
   const computePctFromClientX = (clientX: number, rect: DOMRect) => {
@@ -1078,30 +1422,106 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     setFitTick((t) => t + 1);
   };
 
-  const handleExportPng = () => {
+  const handleExportPng = async () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const link = document.createElement('a');
-    link.download = `macvector_oscilloscope_${Date.now()}.png`;
-    link.href = canvas.toDataURL('image/png');
-    link.click();
+    try {
+      const bytes = await canvasToPngBytes(canvas);
+      const filename = `macvector_oscilloscope_${Date.now()}.png`;
+      const res = await saveExportBytes(filename, bytes, 'image/png');
+      if (!res.cancelled) {
+        setExportNotice({
+          text: `Saved chart PNG (${filename}).`,
+          kind: 'ok',
+        });
+      }
+    } catch (err) {
+      setExportNotice({
+        text: `PNG export failed: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
+    }
   };
 
-  const handleExportCsv = () => {
-    const lines = ['signal_key,rel_time_s,physical_value,unit'];
-    for (const sig of selectedSignals) {
-      const pts = signalBuffersRef.current.get(sig.key) || [];
-      for (const p of pts) {
-        lines.push(`${sig.key},${p.t.toFixed(6)},${p.v},${sig.unit}`);
+  const handleExportCsv = async () => {
+    try {
+      const csvText = buildPlottedSignalsCsv(selectedSignals, signalBuffersRef.current);
+      const bytes = encodeUtf8Bytes(csvText);
+      const filename = `macvector_signals_${Date.now()}.csv`;
+      const res = await saveExportBytes(filename, bytes, 'text/csv;charset=utf-8');
+      if (!res.cancelled) {
+        setExportNotice({
+          text: `Saved plotted signal data CSV (${filename}).`,
+          kind: 'ok',
+        });
       }
+    } catch (err) {
+      setExportNotice({
+        text: `CSV export failed: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `macvector_signals_${Date.now()}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  };
+
+  const handleCreateDerivedSignal = () => {
+    const scaleNum = Number(mathScaleText);
+    const err = validateDerivedSignalDraft({
+      name: mathName,
+      operandAKey: mathOpA,
+      operator: mathOperator,
+      operandBKey: mathOpB,
+      scale: scaleNum,
+    });
+    if (err) {
+      setMathError(err);
+      return;
+    }
+    setMathError(null);
+    const id = `derived_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const existingKeys = new Set<string>([
+      ...derivedSignals.map((d) => d.key),
+      ...selectedSignals.map((s) => s.key),
+      ...Array.from(signalBuffersRef.current.keys()),
+    ]);
+    const key = makeDerivedSignalKey(mathName, undefined, existingKeys);
+    const resolvedUnit = mathUnit.trim() || inferredMathUnit;
+    const def: DerivedSignalDefinition = {
+      id,
+      key,
+      name: mathName.trim(),
+      operandAKey: mathOpA,
+      operator: mathOperator,
+      operandBKey: mathOpB,
+      scale: Number.isFinite(scaleNum) ? scaleNum : 1,
+      offset: 0,
+      unit: resolvedUnit,
+    };
+
+    const ptsA = signalBuffersRef.current.get(def.operandAKey) || [];
+    const ptsB = signalBuffersRef.current.get(def.operandBKey) || [];
+    signalBuffersRef.current.set(def.key, computeDerivedSeriesFromBuffers(def, ptsA, ptsB));
+
+    if (onUpsertDerivedSignal) {
+      onUpsertDerivedSignal(def);
+    } else {
+      setLocalDerivedSignals((prev) => [...prev, def]);
+    }
+
+    if (!selectedSignals.some((s) => s.key === def.key)) {
+      onToggleSignal(def.key, def.unit);
+    }
+  };
+
+  const handleDeleteDerivedSignal = (def: DerivedSignalDefinition) => {
+    if (selectedSignals.some((s) => s.key === def.key)) {
+      onToggleSignal(def.key, def.unit);
+    }
+    signalBuffersRef.current.delete(def.key);
+    if (onRemoveDerivedSignal) {
+      onRemoveDerivedSignal(def.id);
+    } else {
+      setLocalDerivedSignals((prev) => prev.filter((d) => d.id !== def.id));
+    }
   };
 
   const renderLayoutToggle = (idPrefix: string) => (
@@ -1259,14 +1679,110 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             )}
           </div>
 
-          <button id="btn-graphics-export-png" type="button" className="btn btn-xs" onClick={handleExportPng}>
+          <button
+            id="btn-graphics-mute-alarms"
+            type="button"
+            className={`btn btn-xs ${alarmsMuted ? 'btn-active' : ''}`}
+            onClick={handleToggleAlarmsMuted}
+            title={
+              alarmsMuted
+                ? 'Audible limit breach warnings are muted — click to unmute'
+                : 'Mute audible signal limit warnings'
+            }
+          >
+            {alarmsMuted ? '🔇 Muted' : '🔔 Sound'}
+          </button>
+
+          <button id="btn-graphics-export-png" type="button" className="btn btn-xs" onClick={() => void handleExportPng()}>
             PNG
           </button>
-          <button id="btn-graphics-export-csv" type="button" className="btn btn-xs" onClick={handleExportCsv}>
+          <button id="btn-graphics-export-csv" type="button" className="btn btn-xs" onClick={() => void handleExportCsv()}>
             CSV
           </button>
         </div>
       </div>
+
+      {/* Active & Transient Signal Limit Breach Warning Banner (clears automatically upon recovery / transient hold expiry) */}
+      {visibleLimitAlerts.length > 0 && (
+        <div
+          id="graphics-limit-breach-banner"
+          role="alert"
+          className="notice-banner notice-banner-error"
+          style={{
+            margin: '6px 10px 0 10px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '10px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div className="mono text-xs" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+            <strong>⚠ LIMIT ALERT ({visibleLimitAlerts.length}):</strong>
+            {visibleLimitAlerts.map((b) => {
+              const sigMeta = selectedSignals.find((s) => s.key === b.key);
+              const unit = sigMeta?.unit ? ` ${sigMeta.unit}` : '';
+              if (b.breached) {
+                return (
+                  <span key={b.key} className="badge badge-coral">
+                    {sigMeta?.label || b.key}: {b.value !== null ? b.value.toFixed(2) : '—'}
+                    {unit} ({b.direction === 'high' ? `> ${b.threshold}` : `< ${b.threshold}`}
+                    {unit})
+                  </span>
+                );
+              }
+              return (
+                <span key={b.key} className="badge badge-amber">
+                  {sigMeta?.label || b.key}: transient spike{' '}
+                  {b.transientPeakValue != null ? b.transientPeakValue.toFixed(2) : '—'}
+                  {unit} ({b.transientDirection === 'high' ? `> ${b.transientThreshold}` : `< ${b.transientThreshold}`}
+                  {unit} · recovered)
+                </span>
+              );
+            })}
+          </div>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={handleToggleAlarmsMuted}
+            >
+              {alarmsMuted ? 'Unmute Sound' : 'Mute Sound'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => setInspectorTab('limits')}
+            >
+              Edit Limits
+            </button>
+          </div>
+        </div>
+      )}
+
+      {exportNotice && (
+        <div
+          className={`notice-banner ${
+            exportNotice.kind === 'error' ? 'notice-banner-error' : 'notice-banner-ok'
+          }`}
+          style={{
+            margin: '6px 10px 0 10px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+          }}
+        >
+          <span className="text-xs">{exportNotice.text}</span>
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={() => setExportNotice(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <div className="graphics-layout">
         {/* Left Sidebar: Active Plotted Signals Manager + DBC Signal Catalog */}
@@ -1579,13 +2095,67 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             </h3>
             <span
               className={`badge ${availableSignals.length > 0 ? 'badge-emerald' : ''}`}
-              title={`Shows decoded numeric signals sampled on the bus or replay stream within the last ${ACTIVE_SIGNAL_WINDOW_SECONDS} seconds`}
+              title={`Shows decoded numeric signals sampled on the bus or replay stream within the last ${effectiveActiveWindowSec} seconds`}
             >
-              Active · {ACTIVE_SIGNAL_WINDOW_SECONDS}s window
+              Active · {effectiveActiveWindowSec}s window
             </span>
           </div>
-          <div className="text-muted-xs" style={{ marginTop: '-4px' }}>
-            Only decoded numeric signals seen in the last {ACTIVE_SIGNAL_WINDOW_SECONDS}s appear here.
+
+          {/* Signal Browser Enhancements: Adjustable Active Time (default 5s), Favorites Filter & Group by Channel */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '4px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <label
+              htmlFor="inp-active-window-sec"
+              className="text-muted-xs"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+              title="Adjustable active signal retention window in seconds (default 5s)"
+            >
+              Active window:
+              <input
+                id="inp-active-window-sec"
+                type="number"
+                min={1}
+                max={120}
+                step={1}
+                className="input input-xs mono"
+                style={{ width: '52px', padding: '1px 5px', height: '21px' }}
+                value={effectiveActiveWindowSec}
+                onChange={(e) => handleActiveWindowInput(Number(e.target.value))}
+              />
+              <span>s</span>
+            </label>
+
+            <div style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
+              <button
+                id="btn-catalog-favorites-only"
+                type="button"
+                className={`btn btn-xs ${favoritesOnly ? 'btn-active' : ''}`}
+                onClick={() => setFavoritesOnly((f) => !f)}
+                title="Filter catalog to starred favorite signals"
+              >
+                ★ Favs{favoriteKeys.size > 0 ? ` (${favoriteKeys.size})` : ''}
+              </button>
+              <button
+                id="btn-catalog-group-channel"
+                type="button"
+                className={`btn btn-xs ${groupByChannel ? 'btn-primary' : ''}`}
+                onClick={() => setGroupByChannel((g) => !g)}
+                title="Group active signals by CAN channel"
+              >
+                By Ch
+              </button>
+            </div>
+          </div>
+
+          <div className="text-muted-xs" style={{ marginTop: '-2px' }}>
+            Only decoded numeric signals seen in the last {effectiveActiveWindowSec}s appear here.
           </div>
           <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
             <input
@@ -1604,8 +2174,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 id="btn-graphics-clear-signal-search"
                 type="button"
                 className="btn btn-xs"
-                onClick={() => setSignalSearch('')}
-                title="Clear signal catalog search filter"
+                onClick={() => {
+                  setSignalSearch('');
+                  setFavoritesOnly(false);
+                }}
+                title="Clear signal catalog search and favorites filter"
               >
                 ×
               </button>
@@ -1623,7 +2196,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 style={{ padding: '12px 10px', textAlign: 'left', lineHeight: 1.45 }}
               >
                 <div style={{ fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                  No active signals in the last {ACTIVE_SIGNAL_WINDOW_SECONDS}s
+                  No active signals in the last {effectiveActiveWindowSec}s
                 </div>
                 {!wsConnected ? (
                   <div className="text-muted-xs">
@@ -1642,7 +2215,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 ) : (
                   <div className="text-muted-xs">
                     Listening for decoded numeric CAN / J1939 signals on connected channels. Signals appear
-                    automatically on arrival and expire after {ACTIVE_SIGNAL_WINDOW_SECONDS}s of inactivity (existing
+                    automatically on arrival and expire after {effectiveActiveWindowSec}s of inactivity (existing
                     plots above stay intact).
                   </div>
                 )}
@@ -1654,67 +2227,136 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 style={{ padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'center' }}
               >
                 <div className="text-muted-xs">
-                  No active signals match <strong className="mono">&ldquo;{signalSearch.trim()}&rdquo;</strong> ({availableSignals.length}{' '}
-                  active in last {ACTIVE_SIGNAL_WINDOW_SECONDS}s).
+                  {favoritesOnly && !signalSearch.trim() ? (
+                    <>No starred favorite signals active in the last {effectiveActiveWindowSec}s.</>
+                  ) : (
+                    <>
+                      No active signals match <strong className="mono">&ldquo;{signalSearch.trim()}&rdquo;</strong> ({availableSignals.length}{' '}
+                      active in last {effectiveActiveWindowSec}s).
+                    </>
+                  )}
                 </div>
                 <button
                   type="button"
                   className="btn btn-xs"
-                  onClick={() => setSignalSearch('')}
+                  onClick={() => {
+                    setSignalSearch('');
+                    setFavoritesOnly(false);
+                  }}
                 >
                   Clear Filter
                 </button>
               </div>
             ) : (
-              catalogSignals.map((item) => {
-                const active = selectedSignals.find((s) => s.key === item.key);
-                return (
-                  <div
-                    key={item.key}
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData('text/plain', JSON.stringify({ key: item.key, unit: item.unit }));
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '6px',
-                      padding: '5px 7px',
-                      borderRadius: 'var(--radius-xs)',
-                      background: active ? 'var(--bg-row-selected)' : 'var(--bg-panel)',
-                      border: `1px solid ${active ? hexToRgba(active.color, 0.45) : 'var(--border-subtle)'}`,
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div
-                        className="mono text-sm"
+              (() => {
+                const nowMono = typeof performance !== 'undefined' ? performance.now() : 0;
+                const renderCatalogRow = (item: ActiveCatalogSignal) => {
+                  const active = selectedSignals.find((s) => s.key === item.key);
+                  const isFav = favoriteKeys.has(item.key);
+                  const seenLabel =
+                    typeof item.lastSeenMonoMs === 'number'
+                      ? formatSignalLastSeenAge(item.lastSeenMonoMs, nowMono)
+                      : null;
+
+                  return (
+                    <div
+                      key={item.key}
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData('text/plain', JSON.stringify({ key: item.key, unit: item.unit }));
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '5px',
+                        padding: '5px 7px',
+                        borderRadius: 'var(--radius-xs)',
+                        background: active ? 'var(--bg-row-selected)' : 'var(--bg-panel)',
+                        border: `1px solid ${active ? hexToRgba(active.color, 0.45) : 'var(--border-subtle)'}`,
+                      }}
+                    >
+                      <button
+                        id={`btn-fav-${item.channel}-${item.message}-${item.signal}`}
+                        type="button"
+                        className="btn btn-xs trace-icon-btn"
                         style={{
-                          fontWeight: 600,
-                          color: active ? active.color : 'var(--text-primary)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          padding: '1px 4px',
+                          color: isFav ? 'var(--accent-amber)' : 'var(--text-muted)',
+                          borderColor: 'transparent',
+                          background: 'transparent',
+                        }}
+                        onClick={() => toggleFavoriteKey(item.key)}
+                        title={isFav ? `Unstar ${item.key}` : `Star ${item.key} as favorite`}
+                      >
+                        {isFav ? '★' : '☆'}
+                      </button>
+
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div
+                          className="mono text-sm"
+                          style={{
+                            fontWeight: 600,
+                            color: active ? active.color : 'var(--text-primary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {item.signal} {item.unit ? `(${item.unit})` : ''}
+                        </div>
+                        <div className="text-muted-xs" style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          <span>
+                            {item.channel} · {item.message}
+                          </span>
+                          {seenLabel && (
+                            <span className="mono" style={{ color: 'var(--accent-teal)' }}>
+                              seen {seenLabel}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        id={`btn-toggle-plot-${item.channel}-${item.message}-${item.signal}`}
+                        type="button"
+                        className={`btn btn-xs ${active ? 'btn-primary' : ''}`}
+                        onClick={() => onToggleSignal(item.key, item.unit)}
+                      >
+                        {active ? 'Plotted' : '+ Plot'}
+                      </button>
+                    </div>
+                  );
+                };
+
+                if (groupByChannel) {
+                  return groupedCatalogSignals.map((group) => (
+                    <div
+                      key={group.channel}
+                      style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}
+                    >
+                      <div
+                        className="mono text-xs"
+                        style={{
+                          padding: '3px 6px',
+                          background: 'var(--bg-panel-header)',
+                          borderRadius: 'var(--radius-xs)',
+                          color: 'var(--accent-sky)',
+                          fontWeight: 700,
+                          display: 'flex',
+                          justifyContent: 'space-between',
                         }}
                       >
-                        {item.signal} {item.unit ? `(${item.unit})` : ''}
+                        <span>{group.channel}</span>
+                        <span>{group.signals.length}</span>
                       </div>
-                      <div className="text-muted-xs">
-                        {item.channel} · {item.message}
-                      </div>
+                      {group.signals.map(renderCatalogRow)}
                     </div>
+                  ));
+                }
 
-                    <button
-                      id={`btn-toggle-plot-${item.channel}-${item.message}-${item.signal}`}
-                      type="button"
-                      className={`btn btn-xs ${active ? 'btn-primary' : ''}`}
-                      onClick={() => onToggleSignal(item.key, item.unit)}
-                    >
-                      {active ? 'Plotted' : '+ Plot'}
-                    </button>
-                  </div>
-                );
-              })
+                return catalogSignals.map(renderCatalogRow);
+              })()
             )}
           </div>
         </aside>
@@ -1883,165 +2525,710 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             </div>
           </div>
 
-          {/* Cursor Position Controls & Delta-Time / Delta-Value Readout Table */}
-          {cursorsEnabled && (
+          {/* Graphics Workspace Inspector Dock: Signal Watch, Cursors A/B, Limit Alarms, Math Signals, Trigger, Log Compare */}
+          <div
+            role="region"
+            aria-label="Graphics Signal Analysis Dock"
+            style={{
+              background: 'var(--bg-canvas)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 'var(--radius-sm)',
+              padding: '8px 10px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+              maxHeight: inspectorTab === 'compare' ? '440px' : '270px',
+              overflowY: 'auto',
+              flexShrink: 0,
+            }}
+          >
             <div
-              role="region"
-              aria-label="Cursor Delta Measurement Readout"
               style={{
-                background: 'var(--bg-canvas)',
-                border: '1px solid var(--border-subtle)',
-                borderRadius: 'var(--radius-sm)',
-                padding: '8px 10px',
                 display: 'flex',
-                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'space-between',
                 gap: '8px',
+                flexWrap: 'wrap',
               }}
             >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '12px',
-                }}
-              >
-                <div className="mono text-sm" style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
-                  <span>
-                    Cursor A:{' '}
-                    <strong style={{ color: settings.cursorAColor }}>
-                      {cursorMetrics.tA.toFixed(3)} s
-                    </strong>
-                  </span>
-                  <span>
-                    Cursor B:{' '}
-                    <strong style={{ color: settings.cursorBColor }}>
-                      {cursorMetrics.tB.toFixed(3)} s
-                    </strong>
-                  </span>
-                  <span>
-                    Δt:{' '}
-                    <strong style={{ color: 'var(--accent-emerald)' }}>
-                      {cursorMetrics.dt.toFixed(3)} s ({(cursorMetrics.dt * 1000).toFixed(1)} ms)
-                    </strong>
-                  </span>
-                  <span className="text-muted-xs" style={{ fontFamily: 'var(--font-sans)' }}>
-                    Drag A / B handles on graph · Shift+Click for B
-                  </span>
+              <div className="segmented-toggle" role="tablist" aria-label="Signal Analysis Tools">
+                <button
+                  id="tab-graphics-watch"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'watch'}
+                  className={`segmented-btn ${inspectorTab === 'watch' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('watch')}
+                >
+                  Signal Watch ({selectedSignals.length})
+                </button>
+                <button
+                  id="tab-graphics-cursors"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'cursors'}
+                  className={`segmented-btn ${inspectorTab === 'cursors' ? 'active' : ''}`}
+                  onClick={() => {
+                    setInspectorTab('cursors');
+                    if (!cursorsEnabled) setCursorsEnabled(true);
+                  }}
+                >
+                  Cursors A/B
+                </button>
+                <button
+                  id="tab-graphics-limits"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'limits'}
+                  className={`segmented-btn ${inspectorTab === 'limits' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('limits')}
+                >
+                  Limits &amp; Alarms{visibleLimitAlerts.length > 0 ? ` (${visibleLimitAlerts.length}!)` : ''}
+                </button>
+                <button
+                  id="tab-graphics-math"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'math'}
+                  className={`segmented-btn ${inspectorTab === 'math' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('math')}
+                >
+                  Derived Math ({derivedSignals.length})
+                </button>
+                <button
+                  id="tab-graphics-trigger"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'trigger'}
+                  className={`segmented-btn ${inspectorTab === 'trigger' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('trigger')}
+                >
+                  Record Trigger
+                </button>
+                <button
+                  id="tab-graphics-compare"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'compare'}
+                  className={`segmented-btn ${inspectorTab === 'compare' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('compare')}
+                >
+                  Compare 2 Logs
+                </button>
+              </div>
+            </div>
+
+            {/* 1. Feature 7: Signal Watch Table */}
+            {inspectorTab === 'watch' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <span className="text-xs" style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      Sample Scope:
+                    </span>
+                    <select
+                      id="sel-watch-scope"
+                      aria-label="Signal Watch Sample Scope"
+                      className="select select-xs mono"
+                      value={watchScope}
+                      onChange={(e) => setWatchScope(e.target.value as SignalWatchScope)}
+                    >
+                      <option value="since_reset">Buffered Samples Since Reset</option>
+                      <option value="visible_window">
+                        Visible Chart Window ({windowSec}s: {cursorMetrics.tMin.toFixed(1)}s..{cursorMetrics.tMax.toFixed(1)}s)
+                      </option>
+                      <option value="buffered_all">All Buffered Samples (≤ 3,600 pts)</option>
+                    </select>
+                    <span className="badge badge-sky">
+                      {describeWatchScope(watchScope, windowSec)}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {watchScope !== 'since_reset' && (
+                      <span className="text-muted-xs">
+                        (Reset switches scope to &ldquo;Since Reset&rdquo;)
+                      </span>
+                    )}
+                    <button
+                      id="btn-watch-reset-all"
+                      type="button"
+                      className="btn btn-xs"
+                      disabled={selectedSignals.length === 0}
+                      onClick={handleResetAllWatchStats}
+                      title="Set reset timestamp to now and measure post-reset samples in Since Reset scope"
+                    >
+                      {watchScope === 'since_reset' ? '↺ Reset All' : '↺ Reset & Use Since Reset'}
+                    </button>
+                  </div>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                  <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                    <span style={{ color: settings.cursorAColor, fontWeight: 700 }}>A</span> (%):
-                    <input
-                      id="inp-cursor-a-pos"
-                      name="cursor_a_pct"
-                      title="Cursor A Time Position Percent"
-                      type="number"
-                      min={0}
-                      max={100}
-                      step={0.5}
-                      className="input mono"
-                      style={{ width: '64px', padding: '2px 6px' }}
-                      value={cursorAPct}
-                      onChange={(e) =>
-                        setCursorAPct(Math.max(0, Math.min(100, Number(e.target.value))))
-                      }
-                    />
-                  </label>
-                  <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                    <span style={{ color: settings.cursorBColor, fontWeight: 700 }}>B</span> (%):
-                    <input
-                      id="inp-cursor-b-pos"
-                      name="cursor_b_pct"
-                      title="Cursor B Time Position Percent"
-                      type="number"
-                      min={0}
-                      max={100}
-                      step={0.5}
-                      className="input mono"
-                      style={{ width: '64px', padding: '2px 6px' }}
-                      value={cursorBPct}
-                      onChange={(e) =>
-                        setCursorBPct(Math.max(0, Math.min(100, Number(e.target.value))))
-                      }
-                    />
-                  </label>
+                {watchRows.length === 0 ? (
+                  <div className="text-muted-xs" style={{ padding: '6px 2px' }}>
+                    Select signals from the catalog to monitor live Current, Min, Max, and Mean statistics.
+                  </div>
+                ) : (
+                  <table className="data-table" aria-label="Signal Watch Statistics Table">
+                    <thead>
+                      <tr>
+                        <th>Signal</th>
+                        <th>Current</th>
+                        <th>Min</th>
+                        <th>Max</th>
+                        <th>Mean</th>
+                        <th>Unit</th>
+                        <th>Samples</th>
+                        <th>Since Reset</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {watchRows.map((row) => {
+                        const breach = limitStates[row.key];
+                        const isBreached = Boolean(breach?.breached);
+                        const isTransient = !isBreached && Boolean(breach?.transientBreach);
+                        return (
+                          <tr
+                            key={row.key}
+                            style={
+                              isBreached
+                                ? { background: 'var(--accent-coral-dim)' }
+                                : isTransient
+                                ? { background: 'var(--accent-amber-dim)' }
+                                : undefined
+                            }
+                          >
+                            <td className="mono" style={{ fontWeight: 600 }}>
+                              <span style={{ color: row.color || 'var(--text-primary)' }}>
+                                {row.label}
+                              </span>
+                              {isBreached && (
+                                <span className="badge badge-coral" style={{ marginLeft: '6px' }}>
+                                  {breach.direction === 'high' ? 'HIGH' : 'LOW'}
+                                </span>
+                              )}
+                              {isTransient && (
+                                <span className="badge badge-amber" style={{ marginLeft: '6px' }}>
+                                  SPIKE ({breach.transientDirection === 'high' ? 'HIGH' : 'LOW'})
+                                </span>
+                              )}
+                            </td>
+                            <td className="mono" style={{ fontWeight: 700 }}>
+                              {row.current !== null ? row.current.toFixed(3) : '—'}
+                            </td>
+                            <td className="mono">
+                              {row.min !== null ? row.min.toFixed(3) : '—'}
+                            </td>
+                            <td className="mono">
+                              {row.max !== null ? row.max.toFixed(3) : '—'}
+                            </td>
+                            <td className="mono">
+                              {row.mean !== null ? row.mean.toFixed(3) : '—'}
+                            </td>
+                            <td className="mono">{row.unit || '—'}</td>
+                            <td className="mono">{row.sampleCount}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                onClick={() => handleResetSingleWatchRow(row.key)}
+                                title={
+                                  watchScope === 'since_reset'
+                                    ? `Reset "Since Reset" cutoff for ${row.label}`
+                                    : `Switch to "Since Reset" scope and reset ${row.label}`
+                                }
+                              >
+                                {watchScope === 'since_reset' ? 'Reset Row' : 'Reset → Since'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+
+            {/* 2. Existing Cursor Position Controls & Delta-Time / Delta-Value Readout Table */}
+            {inspectorTab === 'cursors' && (
+              <div
+                role="region"
+                aria-label="Cursor Delta Measurement Readout"
+                style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '12px',
+                  }}
+                >
+                  <div className="mono text-sm" style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span>
+                      Cursor A:{' '}
+                      <strong style={{ color: settings.cursorAColor }}>
+                        {cursorMetrics.tA.toFixed(3)} s
+                      </strong>
+                    </span>
+                    <span>
+                      Cursor B:{' '}
+                      <strong style={{ color: settings.cursorBColor }}>
+                        {cursorMetrics.tB.toFixed(3)} s
+                      </strong>
+                    </span>
+                    <span>
+                      Δt:{' '}
+                      <strong style={{ color: 'var(--accent-emerald)' }}>
+                        {cursorMetrics.dt.toFixed(3)} s ({(cursorMetrics.dt * 1000).toFixed(1)} ms)
+                      </strong>
+                    </span>
+                    <span className="text-muted-xs" style={{ fontFamily: 'var(--font-sans)' }}>
+                      Drag A / B handles on graph · Shift+Click for B
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                      <span style={{ color: settings.cursorAColor, fontWeight: 700 }}>A</span> (%):
+                      <input
+                        id="inp-cursor-a-pos"
+                        name="cursor_a_pct"
+                        title="Cursor A Time Position Percent"
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={0.5}
+                        className="input mono"
+                        style={{ width: '64px', padding: '2px 6px' }}
+                        value={cursorAPct}
+                        onChange={(e) =>
+                          setCursorAPct(Math.max(0, Math.min(100, Number(e.target.value))))
+                        }
+                      />
+                    </label>
+                    <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                      <span style={{ color: settings.cursorBColor, fontWeight: 700 }}>B</span> (%):
+                      <input
+                        id="inp-cursor-b-pos"
+                        name="cursor_b_pct"
+                        title="Cursor B Time Position Percent"
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={0.5}
+                        className="input mono"
+                        style={{ width: '64px', padding: '2px 6px' }}
+                        value={cursorBPct}
+                        onChange={(e) =>
+                          setCursorBPct(Math.max(0, Math.min(100, Number(e.target.value))))
+                        }
+                      />
+                    </label>
+                    <button
+                      id="btn-cursors-reset"
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setCursorAPct(30);
+                        setCursorBPct(75);
+                      }}
+                      title="Reset Cursors A and B to 30% and 75%"
+                    >
+                      Reset A/B
+                    </button>
+                  </div>
+                </div>
+
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Signal</th>
+                      <th>
+                        {settings.layoutMode === 'separate'
+                          ? 'Plot / Scale'
+                          : settings.layoutMode === 'grouped'
+                          ? 'Pane'
+                          : 'Axis'}
+                      </th>
+                      <th>Value @ Cursor A</th>
+                      <th>Value @ Cursor B</th>
+                      <th>Delta (ΔY = B − A)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cursorMetrics.rows.map((r, rIdx) => (
+                      <tr key={r.key} style={{ opacity: r.visible === false ? 0.5 : 1 }}>
+                        <td className="mono" style={{ fontWeight: 600 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                            <input
+                              type="color"
+                              className="color-swatch-input compact"
+                              value={r.color}
+                              title={`Change color for ${r.label}`}
+                              onChange={(e) => onChangeColor(r.key, e.target.value)}
+                            />
+                            <span style={{ color: r.color }}>{r.label}</span>
+                          </span>
+                        </td>
+                        <td className="mono">
+                          {settings.layoutMode === 'separate'
+                            ? autoScale
+                              ? `Plot #${rIdx + 1} (Auto)`
+                              : r.yMin != null && r.yMax != null
+                                ? `Plot #${rIdx + 1} (${r.yMin}..${r.yMax})`
+                                : `Plot #${rIdx + 1} (Held)`
+                            : settings.layoutMode === 'grouped'
+                              ? `Plot ${r.resolvedPane}`
+                              : r.axis}
+                        </td>
+                        <td className="mono">
+                          {r.valA !== null ? `${r.valA.toFixed(2)} ${r.unit}` : 'No sample'}
+                        </td>
+                        <td className="mono">
+                          {r.valB !== null ? `${r.valB.toFixed(2)} ${r.unit}` : 'No sample'}
+                        </td>
+                        <td className="mono" style={{ fontWeight: 600, color: 'var(--accent-emerald)' }}>
+                          {r.dy !== null
+                            ? `${r.dy >= 0 ? '+' : ''}${r.dy.toFixed(2)} ${r.unit}`
+                            : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* 3. Feature 9: Configurable Signal Limits & Non-Spam Audible Warnings */}
+            {inspectorTab === 'limits' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span className="text-muted-xs">
+                    Enable per-signal Min / Max bounds. Audible tone plays once per breach transition (2.5s cooldown) and clears automatically when the signal recovers.
+                  </span>
                   <button
-                    id="btn-cursors-reset"
+                    id="btn-limits-mute-toggle"
                     type="button"
-                    className="btn btn-xs"
-                    onClick={() => {
-                      setCursorAPct(30);
-                      setCursorBPct(75);
-                    }}
-                    title="Reset Cursors A and B to 30% and 75%"
+                    className={`btn btn-xs ${alarmsMuted ? 'btn-active' : ''}`}
+                    onClick={handleToggleAlarmsMuted}
                   >
-                    Reset A/B
+                    {alarmsMuted ? '🔇 Sound Muted (Click to Unmute)' : '🔔 Audible Warning Active'}
                   </button>
                 </div>
-              </div>
 
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Signal</th>
-                    <th>
-                      {settings.layoutMode === 'separate'
-                        ? 'Plot / Scale'
-                        : settings.layoutMode === 'grouped'
-                        ? 'Pane'
-                        : 'Axis'}
-                    </th>
-                    <th>Value @ Cursor A</th>
-                    <th>Value @ Cursor B</th>
-                    <th>Delta (ΔY = B − A)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {cursorMetrics.rows.map((r, rIdx) => (
-                    <tr key={r.key} style={{ opacity: r.visible === false ? 0.5 : 1 }}>
-                      <td className="mono" style={{ fontWeight: 600 }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                          <input
-                            type="color"
-                            className="color-swatch-input compact"
-                            value={r.color}
-                            title={`Change color for ${r.label}`}
-                            onChange={(e) => onChangeColor(r.key, e.target.value)}
-                          />
-                          <span style={{ color: r.color }}>{r.label}</span>
-                        </span>
-                      </td>
-                      <td className="mono">
-                        {settings.layoutMode === 'separate'
-                          ? autoScale
-                            ? `Plot #${rIdx + 1} (Auto)`
-                            : r.yMin != null && r.yMax != null
-                              ? `Plot #${rIdx + 1} (${r.yMin}..${r.yMax})`
-                              : `Plot #${rIdx + 1} (Held)`
-                          : settings.layoutMode === 'grouped'
-                            ? `Plot ${r.resolvedPane}`
-                            : r.axis}
-                      </td>
-                      <td className="mono">
-                        {r.valA !== null ? `${r.valA.toFixed(2)} ${r.unit}` : 'No sample'}
-                      </td>
-                      <td className="mono">
-                        {r.valB !== null ? `${r.valB.toFixed(2)} ${r.unit}` : 'No sample'}
-                      </td>
-                      <td className="mono" style={{ fontWeight: 600, color: 'var(--accent-emerald)' }}>
-                        {r.dy !== null
-                          ? `${r.dy >= 0 ? '+' : ''}${r.dy.toFixed(2)} ${r.unit}`
-                          : '—'}
-                      </td>
-                    </tr>
+                {selectedSignals.length === 0 ? (
+                  <div className="text-muted-xs">Select plotted signals first to configure limit thresholds.</div>
+                ) : (
+                  <table className="data-table" aria-label="Signal Limit Thresholds">
+                    <thead>
+                      <tr>
+                        <th>Monitor</th>
+                        <th>Signal</th>
+                        <th>Current</th>
+                        <th>Min Limit</th>
+                        <th>Max Limit</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selectedSignals.map((sig) => {
+                        const rule = limitRules[sig.key] || {
+                          key: sig.key,
+                          enabled: false,
+                          min: null,
+                          max: null,
+                        };
+                        const st = limitStates[sig.key];
+                        const pts = signalBuffersRef.current.get(sig.key) || [];
+                        const currVal = pts.length > 0 ? pts[pts.length - 1].v : null;
+                        const boundsErr = validateSignalLimitBounds(rule.min, rule.max);
+
+                        return (
+                          <tr key={sig.key}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                aria-label={`Enable limit alarm for ${sig.label}`}
+                                checked={rule.enabled}
+                                onChange={(e) =>
+                                  updateLimitRule(sig.key, { enabled: e.target.checked })
+                                }
+                              />
+                            </td>
+                            <td className="mono" style={{ color: sig.color, fontWeight: 600 }}>
+                              {sig.label} {sig.unit ? `(${sig.unit})` : ''}
+                            </td>
+                            <td className="mono">
+                              {currVal !== null ? `${currVal.toFixed(2)} ${sig.unit}` : '—'}
+                            </td>
+                            <td>
+                              <input
+                                type="number"
+                                step="any"
+                                aria-label={`Min limit for ${sig.label}`}
+                                className="input input-xs mono"
+                                style={{ width: '88px' }}
+                                placeholder="No min"
+                                value={rule.min ?? ''}
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const num = raw === '' ? null : Number(raw);
+                                  updateLimitRule(sig.key, {
+                                    min: num !== null && Number.isFinite(num) ? num : null,
+                                    enabled: raw !== '' ? true : rule.enabled,
+                                  });
+                                }}
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="number"
+                                step="any"
+                                aria-label={`Max limit for ${sig.label}`}
+                                className="input input-xs mono"
+                                style={{ width: '88px' }}
+                                placeholder="No max"
+                                value={rule.max ?? ''}
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const num = raw === '' ? null : Number(raw);
+                                  updateLimitRule(sig.key, {
+                                    max: num !== null && Number.isFinite(num) ? num : null,
+                                    enabled: raw !== '' ? true : rule.enabled,
+                                  });
+                                }}
+                              />
+                            </td>
+                            <td>
+                              {boundsErr ? (
+                                <span className="badge badge-amber" title={boundsErr}>
+                                  Min ≥ Max
+                                </span>
+                              ) : !rule.enabled ? (
+                                <span className="badge">Off</span>
+                              ) : st?.breached ? (
+                                <span className="badge badge-coral">
+                                  ⚠ BREACH ({st.direction === 'high' ? `> ${st.threshold}` : `< ${st.threshold}`})
+                                </span>
+                              ) : st?.transientBreach ? (
+                                <span className="badge badge-amber">
+                                  ⚡ SPIKE ({st.transientPeakValue != null ? st.transientPeakValue.toFixed(2) : '—'}{' '}
+                                  {st.transientDirection === 'high' ? `> ${st.transientThreshold}` : `< ${st.transientThreshold}`} · recovered)
+                                </span>
+                              ) : (
+                                <span className="badge badge-emerald">OK</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+
+            {/* 4. Feature 11: Live Derived Signal Plots (Arithmetic without eval) */}
+            {inspectorTab === 'math' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div className="text-muted-xs">
+                  Create live derived signals (e.g. Voltage × Current = Power) from any two numeric CAN signals using safe arithmetic (no <code className="mono">eval</code>). Missing or divide-by-zero samples are skipped cleanly.
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(115px, 1fr) minmax(150px, 1.4fr) 62px minmax(150px, 1.4fr) 74px 72px auto',
+                    gap: '6px',
+                    alignItems: 'end',
+                  }}
+                >
+                  <div className="form-field">
+                    <label htmlFor="inp-math-name">Name</label>
+                    <input
+                      id="inp-math-name"
+                      type="text"
+                      className="input input-xs mono"
+                      placeholder="PackPower"
+                      value={mathName}
+                      onChange={(e) => setMathName(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="sel-math-op-a">Operand A</label>
+                    <input
+                      id="sel-math-op-a"
+                      list="datalist-math-operands"
+                      type="text"
+                      className="input input-xs mono"
+                      placeholder="CAN1.BMS_Pack.PackVoltage"
+                      value={mathOpA}
+                      onChange={(e) => setMathOpA(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="sel-math-operator">Op</label>
+                    <select
+                      id="sel-math-operator"
+                      className="select select-xs mono"
+                      value={mathOperator}
+                      onChange={(e) => setMathOperator(e.target.value as DerivedSignalOperator)}
+                    >
+                      <option value="*">× (Mul)</option>
+                      <option value="/">÷ (Div)</option>
+                      <option value="+">+ (Add)</option>
+                      <option value="-">− (Sub)</option>
+                    </select>
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="sel-math-op-b">Operand B</label>
+                    <input
+                      id="sel-math-op-b"
+                      list="datalist-math-operands"
+                      type="text"
+                      className="input input-xs mono"
+                      placeholder="CAN1.BMS_Pack.PackCurrent"
+                      value={mathOpB}
+                      onChange={(e) => setMathOpB(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="inp-math-scale">Scale</label>
+                    <input
+                      id="inp-math-scale"
+                      type="number"
+                      step="any"
+                      className="input input-xs mono"
+                      value={mathScaleText}
+                      onChange={(e) => setMathScaleText(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="inp-math-unit">Unit</label>
+                    <input
+                      id="inp-math-unit"
+                      type="text"
+                      className="input input-xs mono"
+                      placeholder={inferredMathUnit || 'W'}
+                      value={mathUnit}
+                      onChange={(e) => setMathUnit(e.target.value)}
+                    />
+                  </div>
+
+                  <button
+                    id="btn-add-derived-signal"
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    style={{ height: '25px' }}
+                    onClick={handleCreateDerivedSignal}
+                  >
+                    + Add &amp; Plot
+                  </button>
+                </div>
+
+                <datalist id="datalist-math-operands">
+                  {mathOperandOptions.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.key} {opt.unit ? `(${opt.unit})` : ''}
+                    </option>
                   ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+                </datalist>
+
+                {mathError && (
+                  <div className="notice-banner notice-banner-error text-xs">{mathError}</div>
+                )}
+
+                {derivedSignals.length > 0 && (
+                  <table className="data-table" aria-label="Derived Math Signals">
+                    <thead>
+                      <tr>
+                        <th>Derived Signal</th>
+                        <th>Formula</th>
+                        <th>Unit</th>
+                        <th>Latest</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {derivedSignals.map((def) => {
+                        const pts = signalBuffersRef.current.get(def.key) || [];
+                        const latest = pts.length > 0 ? pts[pts.length - 1].v : null;
+                        const isPlotted = selectedSignals.some((s) => s.key === def.key);
+                        return (
+                          <tr key={def.id}>
+                            <td className="mono" style={{ fontWeight: 600 }}>
+                              {def.name} <span className="text-muted-xs">({def.key})</span>
+                            </td>
+                            <td className="mono">
+                              ({def.operandAKey} {def.operator} {def.operandBKey})
+                              {def.scale && def.scale !== 1 ? ` × ${def.scale}` : ''}
+                            </td>
+                            <td className="mono">{def.unit || '—'}</td>
+                            <td className="mono">
+                              {latest !== null ? `${latest.toFixed(2)} ${def.unit}` : 'waiting…'}
+                            </td>
+                            <td style={{ display: 'flex', gap: '5px' }}>
+                              <button
+                                type="button"
+                                className={`btn btn-xs ${isPlotted ? 'btn-primary' : ''}`}
+                                onClick={() => onToggleSignal(def.key, def.unit)}
+                              >
+                                {isPlotted ? 'Plotted' : '+ Plot'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-danger-ghost"
+                                onClick={() => handleDeleteDerivedSignal(def)}
+                              >
+                                Remove
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+
+            {/* 5. Feature 8: Configurable Recording Trigger */}
+            {inspectorTab === 'trigger' && (
+              <RecordingTriggerControl
+                compact
+                status={status}
+                availableSignals={availableSignals}
+                channels={channels}
+                dbcDetails={dbcDetails}
+              />
+            )}
+
+            {/* 6. Feature 13: Two-Log Comparison Overlay */}
+            {inspectorTab === 'compare' && <LogComparisonPanel settings={settings} />}
+          </div>
         </div>
       </div>
     </section>

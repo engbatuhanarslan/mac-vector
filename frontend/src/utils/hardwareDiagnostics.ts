@@ -23,6 +23,7 @@ export function isPhysicalHardwareInterface(interfaceName: string): boolean {
 
 export function getInterfaceModeLabel(cfg: ChannelConfig): string {
   const kind = getBusTransportKind(cfg.interface);
+  if (cfg.listen_only) return cfg.interface.toUpperCase() + ' · LISTEN ONLY';
   if (kind === 'virtual') {
     return cfg.simulator_profile === 'none'
       ? 'VIRTUAL (MANUAL / LOOPBACK)'
@@ -40,6 +41,13 @@ export function getInterfaceShortBadge(cfg: ChannelConfig): {
   isPhysical: boolean;
 } {
   const kind = getBusTransportKind(cfg.interface);
+  if (cfg.listen_only) {
+    return {
+      label: cfg.interface.toUpperCase() + ' · RX ONLY',
+      badgeClass: 'badge-sky',
+      isPhysical: isPhysicalHardwareInterface(cfg.interface),
+    };
+  }
   if (kind === 'virtual') {
     return {
       label: cfg.simulator_profile === 'none' ? 'VIRTUAL' : 'SIM',
@@ -169,6 +177,15 @@ export function summarizeChannelConnection(
       badgeClass: 'badge-coral',
       canTransmit: false,
       reasonIfBlocked: 'Controller is bus-off. Check the bus and wait for recovery before starting a new transmission.',
+    };
+  }
+
+  if (cfg.listen_only) {
+    return {
+      stateLabel: 'CONNECTED · RX ONLY',
+      badgeClass: 'badge-sky',
+      canTransmit: false,
+      reasonIfBlocked: `${cfg.id} is in Listen Only mode. Stop measurement before changing the channel mode.`,
     };
   }
 

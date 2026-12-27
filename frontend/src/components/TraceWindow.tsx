@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CanFrameRecord } from '../types';
+import { timingKey, type MessageStat } from './BusStatistics';
 import { TraceColumnsSidebar } from './TraceColumnsSidebar';
 import {
   TRACE_COLUMN_DEFINITIONS,
@@ -25,7 +26,24 @@ export interface OverwriteEntry {
   changedByteMask: boolean[];
 }
 
+export interface TraceFilters {
+  dirFilter: 'ALL' | 'Rx' | 'Tx';
+  canIdFilter: string;
+  pgnFilter: string;
+  cycleFilter: CycleFilterPreset;
+  customCycleMin: string;
+  customCycleMax: string;
+}
+
+export const initialFilters: TraceFilters = {
+  dirFilter: 'ALL', canIdFilter: '', pgnFilter: 'ALL', cycleFilter: 'ALL',
+  customCycleMin: '', customCycleMax: '',
+};
+
 interface TraceWindowProps {
+  alerts?: Map<string, MessageStat>;
+  filters?: TraceFilters;
+  setFilters?: React.Dispatch<React.SetStateAction<TraceFilters>>;
   scrollFrames: CanFrameRecord[];
   overwriteMap: Map<string, OverwriteEntry>;
   displayMode?: 'overwrite' | 'scroll';
@@ -173,6 +191,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   overwriteMap,
   displayMode: controlledDisplayMode,
   onChangeDisplayMode,
+  alerts, filters, setFilters,
   filterText: controlledFilterText,
   onChangeFilterText,
   channelFilter: controlledChannelFilter,
@@ -192,12 +211,10 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   const setChannelFilter = onChangeChannelFilter ?? setInternalChannelFilter;
 
   // Structured Filters
-  const [dirFilter, setDirFilter] = useState<'ALL' | 'Rx' | 'Tx'>('ALL');
-  const [canIdFilter, setCanIdFilter] = useState('');
-  const [pgnFilter, setPgnFilter] = useState('ALL');
-  const [cycleFilter, setCycleFilter] = useState<CycleFilterPreset>('ALL');
-  const [customCycleMin, setCustomCycleMin] = useState('');
-  const [customCycleMax, setCustomCycleMax] = useState('');
+  const [local, setLocal] = useState(initialFilters);
+  const update = setFilters ?? setLocal;
+  const {dirFilter, canIdFilter, pgnFilter, cycleFilter, customCycleMin, customCycleMax} = filters ?? local;
+  const change = (patch: Partial<TraceFilters>) => update(prev => ({ ...prev, ...patch }));
 
   // Sorting State
   const [sortField, setSortField] = useState<TraceSortField>(
@@ -375,12 +392,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
 
   const handleResetAllFilters = () => {
     setChannelFilter('ALL');
-    setDirFilter('ALL');
-    setCanIdFilter('');
-    setPgnFilter('ALL');
-    setCycleFilter('ALL');
-    setCustomCycleMin('');
-    setCustomCycleMax('');
+    update(initialFilters);
     setFilterText('');
   };
 
@@ -636,7 +648,17 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
         );
       }
 
-      case 'cycle':
+      case 'cycle': {
+        const alert = !paused && displayMode === 'overwrite' && !frame.j1939?.is_tp_reassembled
+          ? alerts?.get(timingKey(frame)) : undefined;
+        if (alert?.state) return (
+          <td key="cycle" className="mono"
+            title={`Expected ${alert.period_ms} ms · last seen ${Math.round(alert.age_ms)} ms ago`}>
+            <span className={'badge ' + (alert.state === 'missing' ? 'badge-coral' : 'badge-amber')}>
+              {alert.state.toUpperCase()}
+            </span>
+          </td>
+        );
         return (
           <td key="cycle" className="mono">
             <span className={getCycleTierClass(avgCycleMs)} title={buildCycleTooltip(entry)}>
@@ -644,6 +666,8 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             </span>
           </td>
         );
+
+      }
 
       case 'channel':
         return (
@@ -884,7 +908,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             name="trace_dir_filter"
             className="select select-xs"
             value={dirFilter}
-            onChange={(e) => setDirFilter(e.target.value as 'ALL' | 'Rx' | 'Tx')}
+            onChange={(e) => change({ dirFilter: e.target.value as 'ALL' | 'Rx' | 'Tx' })}
             title="Filter by Frame Direction (Rx / Tx)"
           >
             <option value="ALL">All Dir</option>
@@ -900,7 +924,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             style={{ width: '178px' }}
             placeholder="CAN ID (0x100 / 0x100-2FF)"
             value={canIdFilter}
-            onChange={(e) => setCanIdFilter(e.target.value)}
+            onChange={(e) => change({ canIdFilter: e.target.value })}
             title="Filter by exact CAN ID, comma-separated IDs, hex prefix, or ID range (e.g. 0x100-0x300)"
           />
 
@@ -910,7 +934,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             className="select select-xs"
             style={{ maxWidth: '215px' }}
             value={pgnFilter}
-            onChange={(e) => setPgnFilter(e.target.value)}
+            onChange={(e) => change({ pgnFilter: e.target.value })}
             title="Filter by SAE J1939 PGN or protocol class"
           >
             <option value="ALL">All Protocols / PGNs</option>
@@ -929,7 +953,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             name="trace_cycle_filter"
             className="select select-xs"
             value={cycleFilter}
-            onChange={(e) => setCycleFilter(e.target.value as CycleFilterPreset)}
+            onChange={(e) => change({ cycleFilter: e.target.value as CycleFilterPreset })}
             title="Filter by Cycle Time / Δt period tier"
           >
             <option value="ALL">All Cycle Times</option>
@@ -950,7 +974,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
                 className="input input-xs mono"
                 style={{ width: '72px' }}
                 value={customCycleMin}
-                onChange={(e) => setCustomCycleMin(e.target.value)}
+                onChange={(e) => change({ customCycleMin: e.target.value })}
               />
               <span className="text-muted-xs">–</span>
               <input
@@ -961,7 +985,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
                 className="input input-xs mono"
                 style={{ width: '72px' }}
                 value={customCycleMax}
-                onChange={(e) => setCustomCycleMax(e.target.value)}
+                onChange={(e) => change({ customCycleMax: e.target.value })}
               />
             </span>
           )}
@@ -1042,7 +1066,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             filterText === '61444' || pgnFilter === 'PGN:61444' ? 'btn-primary' : ''
           }`}
           onClick={() => {
-            setPgnFilter('PGN:61444');
+            change({ pgnFilter: 'PGN:61444' });
             setFilterText('');
           }}
           title="Filter SAE J1939 PGN 61444 Electronic Engine Controller 1 (EEC1)"
@@ -1056,7 +1080,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             filterText === '65265' || pgnFilter === 'PGN:65265' ? 'btn-primary' : ''
           }`}
           onClick={() => {
-            setPgnFilter('PGN:65265');
+            change({ pgnFilter: 'PGN:65265' });
             setFilterText('');
           }}
           title="Filter SAE J1939 PGN 65265 Cruise Control / Vehicle Speed 1 (CCVS1)"
@@ -1070,7 +1094,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             filterText === 'tp' || pgnFilter === 'J1939_TP' ? 'btn-primary' : ''
           }`}
           onClick={() => {
-            setPgnFilter('J1939_TP');
+            change({ pgnFilter: 'J1939_TP' });
             setFilterText('');
           }}
           title="Filter Multi-Packet J1939 Transport Protocol (BAM & RTS/CTS)"
@@ -1084,8 +1108,8 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
             canIdFilter === '0x100' || filterText === '0x100' ? 'btn-primary' : ''
           }`}
           onClick={() => {
-            setPgnFilter('ALL');
-            setCanIdFilter('0x100');
+            change({ pgnFilter: 'ALL' });
+            change({ canIdFilter: '0x100' });
             setFilterText('');
           }}
           title="Filter EV VCU_DriveCommand (0x100)"
@@ -1096,7 +1120,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
           id="btn-preset-fast-cycle"
           type="button"
           className={`btn btn-xs ${cycleFilter === 'FAST' ? 'btn-primary' : ''}`}
-          onClick={() => setCycleFilter((prev) => (prev === 'FAST' ? 'ALL' : 'FAST'))}
+          onClick={() => change({ cycleFilter: cycleFilter === 'FAST' ? 'ALL' : 'FAST' })}
           title="Filter high-frequency control messages (< 50 ms cycle time)"
         >
           Fast Cycle (&lt;50ms)

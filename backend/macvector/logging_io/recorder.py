@@ -47,14 +47,22 @@ class BusSessionLogger:
         self,
         fmt: Literal["asc", "blf", "csv"] = "asc",
         filename: str | None = None,
+        prefix: str = "macvector_capture",
     ) -> RecordingStatus:
         self.stop()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         ext = fmt.lower()
-        clean_name = filename or f"macvector_capture_{stamp}.{ext}"
-        if not clean_name.endswith(f".{ext}"):
-            clean_name = f"{clean_name}.{ext}"
-        path = self.recordings_dir / Path(clean_name).name
+        if filename:
+            clean_name = filename
+            if not clean_name.endswith(f".{ext}"):
+                clean_name = f"{clean_name}.{ext}"
+            path = self.recordings_dir / Path(clean_name).name
+        else:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            path = self.recordings_dir / f"{prefix}_{stamp}.{ext}"
+            counter = 1
+            while path.exists():
+                path = self.recordings_dir / f"{prefix}_{stamp}_{counter}.{ext}"
+                counter += 1
 
         if ext == "asc":
             self._writer = can.ASCWriter(str(path))
@@ -172,16 +180,42 @@ class BusSessionLogger:
             )
         return files
 
+    def resolve_recording_path(self, filename: str) -> Path:
+        """Validate and resolve a recording filename strictly inside recordings_dir."""
+        if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+            raise ValueError(f"Invalid recording filename: {filename!r}")
+        if Path(filename).name != filename:
+            raise ValueError(f"Invalid recording filename: {filename!r}")
+        ext = Path(filename).suffix.lstrip(".").lower()
+        if ext not in ("asc", "blf", "csv"):
+            raise ValueError(f"Unsupported log format for '{filename}'")
+        base_dir = self.recordings_dir.resolve()
+        candidate = (self.recordings_dir / filename).resolve()
+        try:
+            candidate.relative_to(base_dir)
+        except ValueError as exc:
+            raise ValueError(f"Recording path escapes recordings directory: {filename!r}") from exc
+        if not candidate.exists() or not candidate.is_file():
+            raise FileNotFoundError(f"Recording '{filename}' not found")
+        return candidate
+
     @staticmethod
-    def read_log_frames(path: str | Path) -> list[dict[str, Any]]:
-        """Parse frames from .asc, .blf, or .csv log file into normalized dicts."""
+    def read_log_frames_bounded(
+        path: str | Path,
+        max_frames: int | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Parse frames from .asc, .blf, or .csv log file, optionally bounded by max_frames."""
         p = Path(path)
         ext = p.suffix.lstrip(".").lower()
         frames: list[dict[str, Any]] = []
+        truncated = False
         if ext == "csv":
             with p.open("r", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
+                    if max_frames is not None and len(frames) >= max_frames:
+                        truncated = True
+                        break
                     arb_str = (row.get("arbitration_id_hex") or "0").strip()
                     arb_id = int(arb_str, 16) if arb_str.lower().startswith("0x") else int(arb_str)
                     raw_hex = (row.get("data_hex") or "").replace(" ", "")
@@ -196,18 +230,24 @@ class BusSessionLogger:
                             "data": bytes.fromhex(raw_hex) if raw_hex else b"",
                         }
                     )
-            return frames
+            return frames, truncated
+
+        if ext not in ("asc", "blf"):
+            raise ValueError(f"Unsupported log format: {ext}")
 
         reader_obj = can.ASCReader(str(p)) if ext == "asc" else can.BLFReader(str(p))
         try:
             for msg in reader_obj:
                 if msg.is_error_frame and msg.arbitration_id == 0 and not msg.data:
                     continue
+                if max_frames is not None and len(frames) >= max_frames:
+                    truncated = True
+                    break
                 ch_val = msg.channel
                 if isinstance(ch_val, int):
                     ch_name = f"CAN{ch_val + 1}"
                 elif isinstance(ch_val, str) and ch_val:
-                    ch_name = ch_val if ch_val.upper().startswith("CAN") else f"CAN1"
+                    ch_name = ch_val if ch_val.upper().startswith("CAN") else "CAN1"
                 else:
                     ch_name = "CAN1"
                 frames.append(
@@ -225,6 +265,12 @@ class BusSessionLogger:
             stop_fn = getattr(reader_obj, "stop", None)
             if callable(stop_fn):
                 stop_fn()
+        return frames, truncated
+
+    @staticmethod
+    def read_log_frames(path: str | Path) -> list[dict[str, Any]]:
+        """Parse frames from .asc, .blf, or .csv log file into normalized dicts."""
+        frames, _ = BusSessionLogger.read_log_frames_bounded(path, max_frames=None)
         return frames
 
 

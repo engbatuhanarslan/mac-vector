@@ -36,6 +36,15 @@ It also integrates **[`neuhai/UXAgent`](https://github.com/neuhai/uxagent)** ins
    - Single-shot and cyclic periodic CAN frame transmission in **DBC Engineering Signals Mode** (physical units & enum dropdowns) or **Raw Hex Mode**.
    - Native Vector-compatible `.asc`, binary `.blf`, and `.csv` recording and timed offline log replay.
 
+## Everyday measurement workflow
+
+1. In **Transmit & Logging**, choose a raw frame or DBC message and use **Add to TX List**. Saving a row sends nothing. With measurement running, send a row once or start its cycle. Stop a running row before editing or removing it. Hardware sends require confirmation. Accepted TX counts indicate driver submissions only.
+2. **Save Project** downloads a portable `.mvproj` containing channel settings, embedded DBCs, saved TX definitions, plot selections, chart appearance and trace filters. **Open Project** replaces the workspace after confirmation. Stop measurement, recording and replay first. Trace samples, recordings, active jobs and hardware confirmations are excluded.
+3. Enable **Listen Only** before starting measurement on PCAN or a virtual channel. This blocks transmission and pauses that channel's virtual simulator. PCAN requires explicit driver support and fails to open if passive mode is unsupported.
+4. **Bus Statistics** shows per-channel rates and estimated load, message frequency over the last second and the latest 200 errors. Replay and synthetic reassemblies are excluded. Starting a measurement resets the statistics.
+5. RX timing uses the DBC cycle if present, otherwise at least three stable intervals from observed messages. **Late** starts at the larger of 1.5 cycles and one cycle plus 50 ms. **Missing** starts at the larger of three cycles and one cycle plus 150 ms. Filter these in Bus Statistics or check the Cycle column in live Trace overwrite mode.
+6. **Bus & Hardware Config** scans for adapters every three seconds while visible. If a PCAN channel is lost, its jobs stop. After the adapter returns, use **Reconnect** on that channel and restart any required transmissions explicitly.
+
 ---
 
 ## Quick Start (Development & Desktop App)

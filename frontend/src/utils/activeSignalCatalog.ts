@@ -3,6 +3,8 @@ import { isPhysicalHardwareInterface } from './hardwareDiagnostics';
 
 export const ACTIVE_SIGNAL_WINDOW_MS = 5000;
 export const ACTIVE_SIGNAL_WINDOW_SECONDS = ACTIVE_SIGNAL_WINDOW_MS / 1000;
+export const MIN_ACTIVE_SIGNAL_WINDOW_SECONDS = 1;
+export const MAX_ACTIVE_SIGNAL_WINDOW_SECONDS = 120;
 
 export interface ActiveCatalogSignal {
   key: string;
@@ -10,10 +12,16 @@ export interface ActiveCatalogSignal {
   message: string;
   signal: string;
   unit: string;
+  lastSeenMonoMs?: number;
 }
 
 export interface ActiveSignalTrackerEntry extends ActiveCatalogSignal {
   lastSeenMonoMs: number;
+}
+
+export interface ChannelSignalGroup {
+  channel: string;
+  signals: ActiveCatalogSignal[];
 }
 
 export interface ActiveSignalBatchContext {
@@ -114,25 +122,114 @@ export function pruneExpiredActiveSignals(
 
 /**
  * Exports deterministic sorted catalog items from the active signal tracker.
+ * Optional `nowMonoMs` and `windowMs` filter active entries cleanly without destroying recent timestamps when the user adjusts the active window.
  */
 export function snapshotActiveCatalogSignals(
-  tracker: Map<string, ActiveSignalTrackerEntry>
+  tracker: Map<string, ActiveSignalTrackerEntry>,
+  nowMonoMs?: number,
+  windowMs?: number
 ): ActiveCatalogSignal[] {
-  return Array.from(tracker.values())
-    .map(({ key, channel, message, signal, unit }) => ({
-      key,
+  const result: ActiveCatalogSignal[] = [];
+  for (const entry of tracker.values()) {
+    if (
+      typeof nowMonoMs === 'number' &&
+      typeof windowMs === 'number' &&
+      nowMonoMs - entry.lastSeenMonoMs > windowMs
+    ) {
+      continue;
+    }
+    const item: ActiveCatalogSignal = {
+      key: entry.key,
+      channel: entry.channel,
+      message: entry.message,
+      signal: entry.signal,
+      unit: entry.unit,
+    };
+    if (typeof entry.lastSeenMonoMs === 'number') {
+      item.lastSeenMonoMs = entry.lastSeenMonoMs;
+    }
+    result.push(item);
+  }
+  return result.sort((a, b) => {
+    const chCmp = a.channel.localeCompare(b.channel, undefined, { numeric: true });
+    if (chCmp !== 0) return chCmp;
+    const msgCmp = a.message.localeCompare(b.message, undefined, { numeric: true });
+    if (msgCmp !== 0) return msgCmp;
+    return a.signal.localeCompare(b.signal, undefined, { numeric: true });
+  });
+}
+
+export function normalizeActiveWindowSeconds(seconds: number): number {
+  if (!Number.isFinite(seconds)) return ACTIVE_SIGNAL_WINDOW_SECONDS;
+  return Math.max(
+    MIN_ACTIVE_SIGNAL_WINDOW_SECONDS,
+    Math.min(MAX_ACTIVE_SIGNAL_WINDOW_SECONDS, Math.round(seconds))
+  );
+}
+
+export function formatSignalLastSeenAge(
+  lastSeenMonoMs: number | undefined,
+  nowMonoMs: number
+): string {
+  if (typeof lastSeenMonoMs !== 'number' || !Number.isFinite(lastSeenMonoMs)) {
+    return '—';
+  }
+  const ageMs = Math.max(0, nowMonoMs - lastSeenMonoMs);
+  if (ageMs < 250) return 'just now';
+  if (ageMs < 10_000) return `${(ageMs / 1000).toFixed(1)}s ago`;
+  return `${Math.round(ageMs / 1000)}s ago`;
+}
+
+export function filterAndSortCatalogSignals(
+  signals: ActiveCatalogSignal[],
+  options: {
+    searchQuery?: string;
+    favorites?: ReadonlySet<string>;
+    favoritesOnly?: boolean;
+  } = {}
+): ActiveCatalogSignal[] {
+  const base = filterActiveCatalogSignals(signals, options.searchQuery || '');
+  const favs = options.favorites;
+  const filtered = options.favoritesOnly && favs ? base.filter((s) => favs.has(s.key)) : base;
+  if (!favs || favs.size === 0) return filtered;
+  return [...filtered].sort((a, b) => {
+    const favA = favs.has(a.key) ? 0 : 1;
+    const favB = favs.has(b.key) ? 0 : 1;
+    if (favA !== favB) return favA - favB;
+    const chCmp = a.channel.localeCompare(b.channel, undefined, { numeric: true });
+    if (chCmp !== 0) return chCmp;
+    const msgCmp = a.message.localeCompare(b.message, undefined, { numeric: true });
+    if (msgCmp !== 0) return msgCmp;
+    return a.signal.localeCompare(b.signal, undefined, { numeric: true });
+  });
+}
+
+export function groupCatalogSignalsByChannel(
+  signals: ActiveCatalogSignal[],
+  favorites?: ReadonlySet<string>
+): ChannelSignalGroup[] {
+  const byChannel = new Map<string, ActiveCatalogSignal[]>();
+  for (const sig of signals) {
+    const list = byChannel.get(sig.channel);
+    if (list) list.push(sig);
+    else byChannel.set(sig.channel, [sig]);
+  }
+  return Array.from(byChannel.entries())
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    .map(([channel, list]) => ({
       channel,
-      message,
-      signal,
-      unit,
-    }))
-    .sort((a, b) => {
-      const chCmp = a.channel.localeCompare(b.channel, undefined, { numeric: true });
-      if (chCmp !== 0) return chCmp;
-      const msgCmp = a.message.localeCompare(b.message, undefined, { numeric: true });
-      if (msgCmp !== 0) return msgCmp;
-      return a.signal.localeCompare(b.signal, undefined, { numeric: true });
-    });
+      signals:
+        favorites && favorites.size > 0
+          ? [...list].sort((a, b) => {
+              const favA = favorites.has(a.key) ? 0 : 1;
+              const favB = favorites.has(b.key) ? 0 : 1;
+              if (favA !== favB) return favA - favB;
+              const msgCmp = a.message.localeCompare(b.message, undefined, { numeric: true });
+              if (msgCmp !== 0) return msgCmp;
+              return a.signal.localeCompare(b.signal, undefined, { numeric: true });
+            })
+          : list,
+    }));
 }
 
 /**

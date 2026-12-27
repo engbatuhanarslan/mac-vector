@@ -27,6 +27,7 @@ interface BusConfigPanelProps {
   onDeleteDbc: (dbcId: string) => Promise<void>;
   onInspectDbc: (dbcId: string) => void;
   onRefreshHardware: () => Promise<void>;
+  onReconnect: (id: string) => Promise<EngineStatusSnapshot>;
 }
 
 const BITRATES = [125000, 250000, 500000, 1000000];
@@ -42,7 +43,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
   onUploadDbc,
   onDeleteDbc,
   onInspectDbc,
-  onRefreshHardware,
+  onRefreshHardware, onReconnect,
 }) => {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [deletingDbcId, setDeletingDbcId] = useState<string | null>(null);
@@ -53,6 +54,44 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
   const pendingTargetChannelRef = useRef<string | undefined>(undefined);
 
   const channelList = Object.values(channels);
+  const [scanError, setScanError] = useState(false);
+  const [reconnecting, setReconnecting] = useState<string | null>(null);
+  const refreshRef = useRef(onRefreshHardware);
+  refreshRef.current = onRefreshHardware;
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number;
+    const scan = async () => {
+      if (!document.hidden) {
+        try {
+          await refreshRef.current();
+          if (!cancelled) setScanError(false);
+        } catch {
+          if (!cancelled) setScanError(true);
+        }
+      }
+      if (!cancelled) timer = window.setTimeout(scan, 3000);
+    };
+    void scan();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, []);
+
+  const reconnect = async (cfg: ChannelConfig) => {
+    if (reconnecting) return;
+    setReconnecting(cfg.id);
+    try {
+      const snapshot = await onReconnect(cfg.id);
+      const channel = snapshot.channels[cfg.id];
+      const connected = channel?.status === 'connected';
+      setFeedback({
+        text: connected ? `${cfg.id} reconnected. TX jobs remain stopped.` :
+          `Could not reconnect ${cfg.id}. ${channel?.error_message || 'Check the PCAN adapter.'}`,
+        kind: connected ? 'ok' : 'error',
+      });
+    } catch (e) {
+      setFeedback({text: e instanceof Error ? e.message : 'Reconnect failed.', kind:'error'});
+    } finally { setReconnecting(null); }
+  };
 
   useEffect(() => {
     setHwDrafts((prev) => {
@@ -122,6 +161,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
     setHwDrafts((prev) => ({ ...prev, [cfg.id]: nextHwChannel }));
     await handleFieldChange(cfg, {
       interface: nextIface,
+      listen_only: (nextIface === 'pcan' || nextIface === 'virtual') && Boolean(cfg.listen_only),
       hardware_channel: nextHwChannel,
       simulator_profile: nextSimProfile,
     });
@@ -269,6 +309,8 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
   };
 
   const pcanInfo = interfaces.find((i) => i.interface === 'pcan');
+  const openPcan = channelList.filter(c => c.interface === 'pcan' && status.running &&
+    status.channels[c.id]?.status === 'connected').map(c => c.hardware_channel);
   const activePhysicalChannels = channelList.filter(
     (c) => c.enabled && isPhysicalHardwareInterface(c.interface)
   );
@@ -396,13 +438,17 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
               className={`diag-callout ${
                 !pcanInfo.driver_available
                   ? 'diag-callout-error'
-                  : pcanInfo.detected_channels.length === 0
+                  : !openPcan.length && pcanInfo.detected_channels.length === 0
                   ? 'diag-callout-warn'
                   : 'diag-callout-ok'
               }`}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <strong className="mono">PEAK PCAN-USB (pcan)</strong>
+                <span className="text-muted-xs" role="status">
+                  {scanError ? 'Scan failed · last known devices shown' : 'Auto-scan every 3 s'}
+                </span>
+                {!!openPcan.length && <span className="badge badge-emerald">Open: {openPcan.join(', ')}</span>}
                 <span className={`badge ${pcanInfo.driver_available ? 'badge-emerald' : 'badge-coral'}`}>
                   {pcanInfo.driver_available ? 'PCBUSB Driver Library Loaded' : 'PCBUSB Unavailable'}
                 </span>
@@ -413,13 +459,13 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                 >
                   {pcanInfo.detected_channels.length > 0
                     ? `Detected: ${pcanInfo.detected_channels.join(', ')}`
-                    : '0 PCAN Channels Detected'}
+                    : openPcan.length ? 'No additional channels listed' : '0 PCAN Channels Detected'}
                 </span>
               </div>
               <div>
                 {!pcanInfo.driver_available
                   ? 'USB detection alone is insufficient. Install or repair MacCAN PCBUSB, then rescan.'
-                  : pcanInfo.detected_channels.length === 0
+                  : !openPcan.length && pcanInfo.detected_channels.length === 0
                   ? pcanInfo.notes
                   : 'Select a channel and verify its bitrate before starting measurement. Check Rx for incoming frames.'}
               </div>
@@ -604,6 +650,40 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                   </label>
                 </div>
 
+                {(cfg.interface === 'pcan' || cfg.interface === 'virtual') && (
+                  <div style={{display:'flex', alignItems:'center', gap:10, flexWrap:'wrap'}}>
+                    <label style={{display:'flex', alignItems:'center', gap:6}}>
+                      <input id={`listen-only-${cfg.id}`} type="checkbox" checked={!!cfg.listen_only}
+                        disabled={status.running || savingId === cfg.id}
+                        onChange={e => void handleFieldChange(cfg, {listen_only:e.target.checked})} />
+                      Listen Only
+                    </label>
+                    <span className="text-muted-xs">
+                      {status.running ? 'Stop measurement to change this mode.' :
+                        cfg.interface === 'virtual' ? 'Receive only. Pauses the simulator and blocks TX.' :
+                        'Passive PCAN reception. Blocks single and cyclic TX.'}
+                    </span>
+                  </div>
+                )}
+
+                {cfg.interface === 'pcan' && (
+                  <div style={{display:'flex', alignItems:'center', gap:8, flexWrap:'wrap'}}>
+                    <strong className="mono">{cfg.hardware_channel || 'No channel selected'}</strong>
+                    <span className="text-muted-xs" role="status">
+                      {st?.status === 'connected' ? 'Open in MacVector' : !cfg.hardware_channel ? 'Choose an adapter below.' :
+                        isCurrentDetected ? 'Detected · ready to open' : 'Not listed · unplugged or in use'}
+                    </span>
+                    {status.running && cfg.enabled && st?.status !== 'connected' && (
+                      <button type="button" className="btn btn-primary btn-xs"
+                        disabled={!!reconnecting || !cfg.hardware_channel.trim() || !!savingId}
+                        title="Reopen only this channel. TX jobs stay stopped."
+                        onClick={() => void reconnect(cfg)}>
+                        {reconnecting === cfg.id ? 'Connecting…' : 'Reconnect ' + cfg.id}
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* Clear diagnostic callouts for driver / detection / connection errors */}
                 {st?.status === 'error' && (
                   <div className="diag-callout diag-callout-error" role="alert">
@@ -697,7 +777,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       Adapter / Device Channel{' '}
                       {cfg.interface !== 'virtual' && (
                         <span className="mono" style={{ color: isCurrentDetected ? 'var(--accent-emerald)' : 'var(--accent-amber)' }}>
-                          ({detectedChannels.length > 0 ? `${detectedChannels.length} detected` : 'none detected'})
+                          ({st?.status === 'connected' ? 'open' : detectedChannels.length > 0 ? `${detectedChannels.length} detected` : 'none detected'})
                         </span>
                       )}
                     </label>
@@ -833,7 +913,8 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                         id={`sel-sim-${cfg.id}`}
                         name={`${cfg.id}_simulator`}
                         className="select"
-                        value={cfg.simulator_profile}
+                        disabled={!!cfg.listen_only}
+                        value={cfg.listen_only ? 'none' : cfg.simulator_profile}
                         onChange={(e) =>
                           handleFieldChange(cfg, {
                             simulator_profile: e.target.value as ChannelConfig['simulator_profile'],
@@ -843,7 +924,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                         <option value="ev_powertrain">EV Powertrain & Chassis (11-bit + Mux + Motorola)</option>
                         <option value="j1939_fleet">SAE J1939 Heavy-Duty + BAM/RTS-CTS Multi-Packet TP</option>
                         <option value="mixed">Mixed EV + SAE J1939 Traffic</option>
-                        <option value="none">Silent Virtual Bus (Manual Transmit Only)</option>
+                        <option value="none">{cfg.listen_only ? 'Simulator paused (Listen Only)' : 'Silent Virtual Bus (Manual Transmit Only)'}</option>
                       </select>
                     </div>
                   ) : (

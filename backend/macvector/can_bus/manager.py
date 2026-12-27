@@ -5,8 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import inspect
+import json
+import math
 from pathlib import Path
 import time
+import re
 from typing import Any, Callable
 import uuid
 
@@ -20,11 +24,18 @@ from ..models import (
     ChannelConfig,
     ChannelStats,
     J1939FrameInfo,
+    LoggingTriggerConfig,
+    LoggingTriggerState,
     TransmitJobInfo,
+    TransmitPayload,
     TransmitRequest,
+    TxMessage,
+    TxMessageDraft,
 )
+from ..project import EmbeddedDbc, Project
 from ..protocol_base import BusProtocolFamily, BusTransport, RawBusEvent
 from ..sim.traffic import AutomotiveTrafficSimulator
+from .monitor import LiveBusMonitor
 
 
 def _format_ascii(data: bytes) -> str:
@@ -40,7 +51,62 @@ _PCAN_ERROR_BUSHEAVY = 0x00008
 _PCAN_ERROR_BUSOFF = 0x00010
 _PCAN_ERROR_QOVERRUN = 0x00040
 _PCAN_ERROR_QXMTFULL = 0x00080
+_PCAN_ERROR_NODRIVER = 0x00200
+_PCAN_ERROR_ILLHW = 0x01400
+_PCAN_ERROR_ILLNET = 0x01800
+_PCAN_ERROR_ILLCLIENT = 0x01C00
 _PCAN_ERROR_BUSPASSIVE = 0x40000
+_PCAN_ERROR_INITIALIZE = 0x4000000
+
+_PCAN_INVALID_HANDLES = {_PCAN_ERROR_ILLHW, _PCAN_ERROR_ILLNET, _PCAN_ERROR_ILLCLIENT}
+
+_LISTEN_ONLY_INTERFACES = {"pcan", "virtual"}
+
+
+def _validate_listen_only(cfg: ChannelConfig) -> None:
+    if cfg.listen_only and cfg.interface not in _LISTEN_ONLY_INTERFACES:
+        raise ValueError(
+            f"listen_only is only supported on 'pcan' and 'virtual' interfaces, not '{cfg.interface}'"
+        )
+
+
+def _ensure_pcan_listen_only_supported() -> None:
+    try:
+        from can.interfaces.pcan.pcan import PcanBus
+    except Exception as exc:
+        raise RuntimeError(f"PCAN listen_only unsupported: cannot import PcanBus ({exc})") from exc
+    params = inspect.signature(PcanBus.__init__).parameters
+    if "listen_only" not in params:
+        raise RuntimeError(
+            "Installed python-can PcanBus.__init__ does not declare listen_only support"
+        )
+
+
+def _is_pcan_loss_status(status_code: int) -> bool:
+    # HWINUSE and NETINUSE share bits with the invalid-handle codes.
+    return (bool(status_code & (_PCAN_ERROR_INITIALIZE | _PCAN_ERROR_NODRIVER))
+            or (status_code & _PCAN_ERROR_ILLCLIENT) in _PCAN_INVALID_HANDLES)
+
+
+def _is_disconnect_exception(exc: Exception) -> bool:
+    lower = (str(exc) or "").lower()
+    return any(
+        tok in lower
+        for tok in (
+            "not connected",
+            "disconnected",
+            "closed",
+            "shutdown",
+            "uninitialized",
+            "initialize",
+            "illhw",
+            "illnet",
+            "illclient",
+            "unplugged",
+            "no such device",
+            "device not found",
+        )
+    )
 
 _STATUS_POLL_INTERVAL_S = 0.5
 _STATUS_POLL_MIN_GAP_S = 0.25
@@ -152,6 +218,7 @@ class PythonCanChannelTransport(BusTransport):
         self._callback = callback
 
     async def connect(self) -> None:
+        _validate_listen_only(self.config)
         loop = asyncio.get_running_loop()
         kwargs: dict[str, Any] = {
             "interface": self.config.interface,
@@ -164,13 +231,20 @@ class PythonCanChannelTransport(BusTransport):
             if self.config.fd:
                 kwargs["fd"] = True
                 kwargs["data_bitrate"] = self.config.data_bitrate
+            if self.config.interface == "pcan" and self.config.listen_only:
+                _ensure_pcan_listen_only_supported()
+                kwargs["listen_only"] = True
 
         self._bus = can.Bus(**kwargs)
         self._reader = can.AsyncBufferedReader()
         self._notifier = can.Notifier(self._bus, [self._reader], timeout=0.2, loop=loop)
         self._rx_task = asyncio.create_task(self._consume_loop())
 
-        if self.config.interface == "virtual" and self.config.simulator_profile != "none":
+        if (
+            self.config.interface == "virtual"
+            and not self.config.listen_only
+            and self.config.simulator_profile != "none"
+        ):
             self._sim = AutomotiveTrafficSimulator(
                 virtual_channel=self.config.hardware_channel,
                 profile=self.config.simulator_profile,  # type: ignore[arg-type]
@@ -212,6 +286,10 @@ class PythonCanChannelTransport(BusTransport):
         is_fd: bool = False,
         is_remote: bool = False,
     ) -> None:
+        if self.config.listen_only:
+            raise RuntimeError(
+                f"Channel '{self.config.id}' is in listen-only mode; transmit is disabled"
+            )
         if self._bus is None:
             raise RuntimeError(f"Channel {self.config.id} is not connected")
         ts = time.time()
@@ -247,11 +325,8 @@ class PythonCanChannelTransport(BusTransport):
         status_fn = getattr(self._bus, "status", None)
         if not callable(status_fn):
             return None
-        try:
-            code = status_fn()
-            return int(code) if code is not None else None
-        except Exception:
-            return None
+        code = status_fn()
+        return int(code) if code is not None else None
 
     async def disconnect(self) -> None:
         if self._sim is not None:
@@ -283,12 +358,15 @@ class _WindowCounter:
 
     def add(self, now: float, bits_on_wire: int) -> None:
         self.samples.append((now, bits_on_wire))
-        self.prune(now)
+        self._discard_old(now)
 
-    def prune(self, now: float) -> tuple[int, int]:
+    def _discard_old(self, now: float) -> None:
         cutoff = now - 1.0
         while self.samples and self.samples[0][0] < cutoff:
             self.samples.popleft()
+
+    def prune(self, now: float) -> tuple[int, int]:
+        self._discard_old(now)
         total_frames = len(self.samples)
         total_bits = sum(b for _, b in self.samples)
         return total_frames, total_bits
@@ -354,11 +432,16 @@ class WorkspaceSessionCoordinator:
             "CAN1": _WindowCounter(),
             "CAN2": _WindowCounter(),
         }
+        self.tx_messages: dict[str, TxMessage] = {}
         self._tx_jobs: dict[str, _PeriodicTxTask] = {}
+        self.bus_monitor = LiveBusMonitor()
         self._status_poll_task: asyncio.Task[None] | None = None
         self._last_status_poll_ts: dict[str, float] = {}
         self._last_bus_warning: dict[str, str | None] = {}
         self._bus_off_channels: set[str] = set()
+        self._disconnect_tasks: dict[str, asyncio.Task[None]] = {}
+        self._reconnecting: set[str] = set()
+        self._measurement_gen = 0
 
         self.running = False
         self._measurement_t0 = time.time()
@@ -366,6 +449,8 @@ class WorkspaceSessionCoordinator:
         self._last_ts_by_key: dict[tuple[str, int], float] = {}
         self._recent_frames: deque[CanFrameRecord] = deque(maxlen=4000)
         self._ws_queues: set[asyncio.Queue[CanFrameRecord]] = set()
+        self._trigger_state = LoggingTriggerState()
+        self._trigger_prev_value: float | None = None
 
     def subscribe(self) -> asyncio.Queue[CanFrameRecord]:
         q: asyncio.Queue[CanFrameRecord] = asyncio.Queue(maxsize=4096)
@@ -380,6 +465,7 @@ class WorkspaceSessionCoordinator:
         return items[-limit:]
 
     def upsert_channel(self, cfg: ChannelConfig) -> ChannelConfig:
+        _validate_listen_only(cfg)
         self.channels[cfg.id] = cfg
         if cfg.id not in self.stats:
             self.stats[cfg.id] = ChannelStats(id=cfg.id)
@@ -398,6 +484,7 @@ class WorkspaceSessionCoordinator:
         if self.running:
             return self.get_status_snapshot()
 
+        self._measurement_gen += 1
         self._measurement_t0 = time.time()
         self._seq = 0
         self._last_ts_by_key.clear()
@@ -405,7 +492,9 @@ class WorkspaceSessionCoordinator:
         self._last_status_poll_ts.clear()
         self._last_bus_warning.clear()
         self._bus_off_channels.clear()
+        self.bus_monitor.reset()
         self.tp_reassembler.reset()
+        self._trigger_prev_value = None
 
         for ch_id, cfg in self.channels.items():
             self._counters[ch_id] = _WindowCounter()
@@ -420,8 +509,11 @@ class WorkspaceSessionCoordinator:
                 self._transports[ch_id] = transport
                 st.status = "connected"
             except Exception as exc:
+                await transport.disconnect()
                 st.status = "error"
                 st.error_message = str(exc)
+                st.error_count += 1
+                self.bus_monitor.record_error(ch_id, f"Connect failed: {exc}")
 
         self.running = True
         self._poll_connected_bus_statuses(force=True)
@@ -429,6 +521,8 @@ class WorkspaceSessionCoordinator:
         return self.get_status_snapshot()
 
     async def stop_measurement(self) -> dict[str, Any]:
+        self._measurement_gen += 1
+        self.running = False
         if self._status_poll_task is not None:
             self._status_poll_task.cancel()
             await asyncio.gather(self._status_poll_task, return_exceptions=True)
@@ -436,6 +530,11 @@ class WorkspaceSessionCoordinator:
 
         for job_id in list(self._tx_jobs.keys()):
             await self.stop_transmit_job(job_id)
+
+        pending_disconnects = list(self._disconnect_tasks.values())
+        self._disconnect_tasks.clear()
+        if pending_disconnects:
+            await asyncio.gather(*pending_disconnects, return_exceptions=True)
 
         for ch_id, transport in list(self._transports.items()):
             await transport.disconnect()
@@ -448,6 +547,7 @@ class WorkspaceSessionCoordinator:
         self._last_status_poll_ts.clear()
         self._last_bus_warning.clear()
         self._bus_off_channels.clear()
+        self._trigger_prev_value = None
         self.running = False
         return self.get_status_snapshot()
 
@@ -471,6 +571,117 @@ class WorkspaceSessionCoordinator:
                 if job.task is not None and not job.task.done():
                     job.task.cancel()
 
+    def _handle_pcan_loss(self, ch_id: str, reason: str) -> None:
+        """Stop jobs and disconnect only the affected PCAN channel on hardware loss."""
+        st = self.stats.get(ch_id)
+        if ch_id not in self._transports:
+            return
+        stop_reason = f"Cyclic TX stopped: {reason}"
+        for job in self._tx_jobs.values():
+            if job.info.channel == ch_id and job.info.active:
+                job.info.active = False
+                job.info.last_error = stop_reason
+                if job.task is not None and not job.task.done():
+                    job.task.cancel()
+
+        transport = self._transports.pop(ch_id, None)
+        if transport is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                prev_task = self._disconnect_tasks.get(ch_id)
+                async def _do_disconnect(t=transport, prev=prev_task) -> None:
+                    if prev is not None and not prev.done():
+                        await asyncio.gather(prev, return_exceptions=True)
+                    await t.disconnect()
+                self._disconnect_tasks[ch_id] = loop.create_task(_do_disconnect())
+            except RuntimeError:
+                pass
+
+        self._bus_off_channels.discard(ch_id)
+        self._last_bus_warning.pop(ch_id, None)
+        if st is not None:
+            st.status = "error"
+            st.error_message = reason
+            st.bus_warning = None
+            st.fps = 0.0
+            st.bus_load_pct = 0.0
+            st.error_count += 1
+        self.bus_monitor.record_error(ch_id, reason)
+
+    async def reconnect_channel(self, ch_id: str) -> dict[str, Any]:
+        """Manually reconnect a single enabled PCAN channel while measurement is running."""
+        if ch_id in self._reconnecting:
+            raise RuntimeError("This channel is already reconnecting.")
+        self._reconnecting.add(ch_id)
+        try:
+            return await self._reopen_channel(ch_id)
+        finally:
+            self._reconnecting.discard(ch_id)
+
+    async def _reopen_channel(self, ch_id: str) -> dict[str, Any]:
+        if not self.running:
+            raise RuntimeError("Measurement must be running to reconnect a channel.")
+        gen = self._measurement_gen
+        cfg = self.channels.get(ch_id)
+        if cfg is None:
+            raise KeyError(f"Unknown channel '{ch_id}'")
+        if not cfg.enabled:
+            raise ValueError(f"Channel '{ch_id}' is disabled")
+        if cfg.interface != "pcan":
+            raise ValueError(f"Manual reconnect is only supported for PCAN channels, not '{cfg.interface}'")
+
+        # Stop active TX jobs for this channel only (no auto-TX recovery)
+        for job in list(self._tx_jobs.values()):
+            if job.info.channel == ch_id and job.info.active:
+                job.info.active = False
+                job.info.last_error = f"Cyclic TX stopped: manual reconnect on '{ch_id}'"
+                if job.task is not None and not job.task.done():
+                    job.task.cancel()
+                    await asyncio.gather(job.task, return_exceptions=True)
+
+        pending = self._disconnect_tasks.pop(ch_id, None)
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+
+        old_transport = self._transports.pop(ch_id, None)
+        if old_transport is not None:
+            await old_transport.disconnect()
+
+        if not self.running or self._measurement_gen != gen:
+            raise RuntimeError("Measurement stopped during reconnect.")
+
+        self._bus_off_channels.discard(ch_id)
+        self._last_bus_warning.pop(ch_id, None)
+        self._last_status_poll_ts.pop(ch_id, None)
+        self._counters[ch_id] = _WindowCounter()
+
+        st = self.stats.setdefault(ch_id, ChannelStats(id=ch_id))
+        transport = PythonCanChannelTransport(cfg)
+        transport.set_receive_callback(self._handle_raw_event)
+        try:
+            await transport.connect()
+            if not self.running or self._measurement_gen != gen:
+                await transport.disconnect()
+                raise RuntimeError("Measurement stopped during reconnect.")
+            self._transports[ch_id] = transport
+            st.status = "connected"
+            st.error_message = None
+            st.bus_warning = None
+            st.last_tx_error = None
+            self._poll_channel_bus_status(ch_id, force=True)
+        except Exception as exc:
+            if not self.running or self._measurement_gen != gen:
+                raise
+            await transport.disconnect()
+            st.status = "error"
+            st.error_message = str(exc)
+            st.fps = 0.0
+            st.bus_load_pct = 0.0
+            st.error_count += 1
+            self.bus_monitor.record_error(ch_id, f"Reconnect failed: {exc}")
+
+        return self.get_status_snapshot()
+
     def _poll_channel_bus_status(self, ch_id: str, force: bool = False) -> int | None:
         cfg = self.channels.get(ch_id)
         transport = self._transports.get(ch_id)
@@ -490,9 +701,20 @@ class WorkspaceSessionCoordinator:
             return None
 
         self._last_status_poll_ts[ch_id] = now
-        status_code = transport.poll_bus_status()
+        try:
+            status_code = transport.poll_bus_status()
+        except Exception as exc:
+            if _is_disconnect_exception(exc):
+                self._handle_pcan_loss(ch_id, f"PCAN device lost: {exc}")
+            return None
         if status_code is None:
             return None
+
+        if _is_pcan_loss_status(status_code):
+            self._handle_pcan_loss(
+                ch_id, f"PCAN channel lost (status 0x{status_code:X})"
+            )
+            return status_code
 
         warning, is_bus_off = _decode_pcan_status(status_code)
         prev_warning = self._last_bus_warning.get(ch_id)
@@ -505,6 +727,7 @@ class WorkspaceSessionCoordinator:
             if warning != prev_warning:
                 st.error_count += 1
                 self._last_bus_warning[ch_id] = warning
+                self.bus_monitor.record_error(ch_id, warning)
             if is_bus_off:
                 self._bus_off_channels.add(ch_id)
                 self._stop_channel_tx_jobs_for_bus_off(ch_id, warning)
@@ -541,6 +764,37 @@ class WorkspaceSessionCoordinator:
             "channels": channels_out,
         }
 
+    def _lookup_dbc_cycle_ms(self, ch_id: str, arbitration_id: int, is_extended: bool) -> float | None:
+        cfg = self.channels.get(ch_id)
+        if cfg is None:
+            return None
+        for dbc_id in cfg.dbc_ids:
+            loaded = self.dbc_engine.get_loaded(dbc_id)
+            if loaded is None:
+                continue
+            try:
+                msg = loaded.db.get_message_by_frame_id(arbitration_id, force_extended_id=is_extended)
+            except KeyError:
+                continue
+            if bool(msg.is_extended_frame) == is_extended and msg.cycle_time and msg.cycle_time > 0:
+                return float(msg.cycle_time)
+        return None
+
+    def get_statistics_snapshot(self, now_mono: float | None = None) -> dict[str, Any]:
+        if self.running:
+            self._poll_connected_bus_statuses(force=False)
+        return self.bus_monitor.snapshot(
+            running=self.running,
+            channel_active_fn=lambda ch_id: (
+                ch_id in self.channels
+                and self.channels[ch_id].enabled
+                and ch_id in self.stats
+                and self.stats[ch_id].status == "connected"
+            ),
+            dbc_cycle_fn=self._lookup_dbc_cycle_ms,
+            now_mono=now_mono,
+        )
+
     def _on_replayed_frame(self, item: dict[str, Any]) -> None:
         ch = str(item.get("channel") or "CAN1")
         if ch not in self.channels:
@@ -557,27 +811,43 @@ class WorkspaceSessionCoordinator:
                 is_fd=bool(item.get("is_fd", False)),
             ),
             record_to_logger=False,
+            is_live=False,
         )
 
-    def _handle_raw_event(self, evt: RawBusEvent, record_to_logger: bool = True) -> None:
+    def _handle_raw_event(
+        self, evt: RawBusEvent, record_to_logger: bool = True, is_live: bool = True
+    ) -> None:
         cfg = self.channels.get(evt.channel)
         st = self.stats.get(evt.channel)
         now = time.time()
 
-        overhead = 67 if evt.is_extended else 47
-        wire_bits = int((overhead + 8 * len(evt.payload)) * 1.15)
-        if evt.channel in self._counters:
-            self._counters[evt.channel].add(now, wire_bits)
+        if is_live:
+            overhead = 67 if evt.is_extended else 47
+            wire_bits = int((overhead + 8 * len(evt.payload)) * 1.15)
+            if evt.channel in self._counters:
+                self._counters[evt.channel].add(now, wire_bits)
 
-        if st is not None:
-            if evt.is_error:
-                st.error_count += 1
-            elif evt.direction == "Tx":
-                st.tx_count += 1
-            else:
-                st.rx_count += 1
+            if st is not None:
+                if evt.is_error:
+                    st.error_count += 1
+                    self.bus_monitor.record_error(
+                        evt.channel, f"CAN error frame (0x{evt.identifier:X})"
+                    )
+                elif evt.direction == "Tx":
+                    st.tx_count += 1
+                else:
+                    st.rx_count += 1
 
-        if record_to_logger and self.logger.status.active:
+            if not evt.is_error:
+                self.bus_monitor.record_frame(
+                    channel=evt.channel,
+                    arbitration_id=evt.identifier,
+                    is_extended=evt.is_extended,
+                    direction="Tx" if evt.direction == "Tx" else "Rx",
+                )
+
+        was_recording = self.logger.status.active
+        if record_to_logger and was_recording:
             self.logger.record_frame(
                 timestamp=evt.timestamp,
                 channel=evt.channel,
@@ -600,7 +870,7 @@ class WorkspaceSessionCoordinator:
                 data=evt.payload,
             )
 
-        self._emit_processed_frame(
+        record = self._emit_processed_frame(
             channel=evt.channel,
             dbc_ids=cfg.dbc_ids if cfg else [],
             timestamp=evt.timestamp,
@@ -616,8 +886,9 @@ class WorkspaceSessionCoordinator:
 
         # If this TP.DT packet completed a multi-packet BAM or RTS/CTS message (>8 bytes),
         # emit the reassembled PGN message so Trace and Graphics decode & plot it seamlessly!
+        reassembled_record: CanFrameRecord | None = None
         if reassembled is not None:
-            self._emit_processed_frame(
+            reassembled_record = self._emit_processed_frame(
                 channel=reassembled.channel,
                 dbc_ids=cfg.dbc_ids if cfg else [],
                 timestamp=reassembled.timestamp,
@@ -630,6 +901,23 @@ class WorkspaceSessionCoordinator:
                 is_error=False,
                 j1939_info=reassembled.j1939_info,
             )
+
+        if is_live and not evt.is_error and not evt.is_remote:
+            triggered = self._evaluate_logging_trigger(record, len(evt.payload))
+            if not triggered and reassembled_record is not None and reassembled is not None:
+                triggered = self._evaluate_logging_trigger(reassembled_record, len(reassembled.payload))
+            if triggered and record_to_logger and not was_recording and self.logger.status.active:
+                self.logger.record_frame(
+                    timestamp=evt.timestamp,
+                    channel=evt.channel,
+                    direction=evt.direction,
+                    arbitration_id=evt.identifier,
+                    data=evt.payload,
+                    is_extended=evt.is_extended,
+                    is_fd=evt.is_fd,
+                    is_remote=evt.is_remote,
+                    is_error=evt.is_error,
+                )
 
     def _emit_processed_frame(
         self,
@@ -644,7 +932,7 @@ class WorkspaceSessionCoordinator:
         is_remote: bool,
         is_error: bool,
         j1939_info: J1939FrameInfo | None,
-    ) -> None:
+    ) -> CanFrameRecord:
         self._seq += 1
         key = (channel, arbitration_id)
         prev_ts = self._last_ts_by_key.get(key)
@@ -708,10 +996,313 @@ class WorkspaceSessionCoordinator:
                 q.put_nowait(record)
             except asyncio.QueueFull:
                 pass
+        return record
 
-    async def transmit(self, req: TransmitRequest) -> TransmitJobInfo:
-        """Send a single-shot frame or start/update a periodic cyclic transmit job."""
-        cfg = self.channels.get(req.channel)
+    def get_logging_trigger(self) -> LoggingTriggerState:
+        return self._trigger_state.model_copy()
+
+    def set_logging_trigger(self, cfg: LoggingTriggerConfig) -> LoggingTriggerState:
+        if not math.isfinite(cfg.threshold):
+            raise ValueError("Trigger threshold must be a finite number.")
+        clean_key = cfg.key.strip()
+        if cfg.enabled and not clean_key:
+            raise ValueError("Trigger signal key is required when enabled.")
+        self._trigger_state = LoggingTriggerState(
+            enabled=cfg.enabled,
+            key=clean_key,
+            op=cfg.op,
+            threshold=float(cfg.threshold),
+            format=cfg.format,
+            fired=False,
+            error=None,
+        )
+        self._trigger_prev_value = None
+        return self._trigger_state.model_copy()
+
+    def _evaluate_logging_trigger(self, record: CanFrameRecord, payload_len: int) -> bool:
+        trig = self._trigger_state
+        if (
+            not trig.enabled
+            or trig.fired
+            or record.is_error
+            or record.is_remote
+            or not record.message_name
+            or not record.signals
+        ):
+            return False
+
+        if record.j1939 is not None and (record.j1939.is_tp_control or record.j1939.is_tp_data):
+            return False
+
+        prefix = f"{record.channel}.{record.message_name}."
+        if not trig.key.startswith(prefix):
+            return False
+        sig_name = trig.key[len(prefix):]
+        sig = record.signals.get(sig_name)
+        if sig is None:
+            return False
+
+        cfg = self.channels.get(record.channel)
+        dbc_ids = cfg.dbc_ids if cfg is not None else []
+        pgn = record.j1939.pgn if record.j1939 is not None else None
+        expected_len = self.dbc_engine.get_message_length(
+            dbc_ids=dbc_ids,
+            arbitration_id=record.arbitration_id,
+            is_extended=record.is_extended,
+            pgn=pgn,
+        )
+        if expected_len is not None and payload_len < expected_len:
+            return False
+
+        raw_val = sig.value
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            return False
+        val = float(raw_val)
+        if not math.isfinite(val):
+            return False
+
+        prev = self._trigger_prev_value
+        self._trigger_prev_value = val
+        if prev is None:
+            return False
+
+        crossed = (
+            (prev <= trig.threshold and val > trig.threshold)
+            if trig.op == ">"
+            else (prev >= trig.threshold and val < trig.threshold)
+        )
+        if not crossed:
+            return False
+
+        if self.logger.status.active:
+            return False
+
+        try:
+            self.logger.start(fmt=trig.format, prefix="macvector_trigger")
+            trig.fired = True
+            trig.error = None
+            return True
+        except Exception as exc:
+            trig.error = str(exc)
+            return False
+
+    def snapshot_compare_context(self) -> tuple[dict[str, list[str]], DbcEngine]:
+        """Capture consistent channel->DBC bindings and DBC engine snapshot on the event loop."""
+        channel_dbc_ids = {ch_id: list(cfg.dbc_ids) for ch_id, cfg in self.channels.items()}
+        return channel_dbc_ids, self.dbc_engine.snapshot()
+
+    def compare_logs_json(
+        self,
+        filenames: list[str],
+        *,
+        channel_dbc_ids: dict[str, list[str]] | None = None,
+        dbc_engine: DbcEngine | None = None,
+    ) -> str:
+        """Decode and JSON-encode comparison payload (safe to run off the event loop)."""
+        return json.dumps(
+            self.compare_logs(
+                filenames,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_engine,
+            )
+        )
+
+    def compare_logs(
+        self,
+        filenames: list[str],
+        *,
+        channel_dbc_ids: dict[str, list[str]] | None = None,
+        dbc_engine: DbcEngine | None = None,
+    ) -> dict[str, Any]:
+        """Decode two existing recordings offline via current DBC bindings."""
+        if len(filenames) != 2:
+            raise ValueError("Exactly two recording filenames are required for comparison.")
+
+        active_bindings = (
+            channel_dbc_ids
+            if channel_dbc_ids is not None
+            else {ch_id: list(cfg.dbc_ids) for ch_id, cfg in self.channels.items()}
+        )
+        active_dbc = dbc_engine if dbc_engine is not None else self.dbc_engine
+
+        max_file_bytes = 50 * 1024 * 1024
+        max_frames = 50_000
+        max_series = 200
+        max_points_per_series = 2_000
+
+        resolved_paths: list[tuple[str, Path]] = []
+        for fname in filenames:
+            path = self.logger.resolve_recording_path(fname)
+            if path.stat().st_size > max_file_bytes:
+                raise ValueError(f"Recording '{fname}' exceeds the 50 MB comparison limit.")
+            resolved_paths.append((fname, path))
+
+        logs_out: list[dict[str, Any]] = []
+        for fname, path in resolved_paths:
+            try:
+                frames, truncated = BusSessionLogger.read_log_frames_bounded(
+                    path, max_frames=max_frames
+                )
+            except Exception as exc:
+                raise ValueError(f"Failed to read recording '{fname}': {exc}") from exc
+
+            tp = J1939TransportReassembler()
+            series_map: dict[str, dict[str, Any]] = {}
+            t0 = frames[0]["timestamp"] if frames else 0.0
+
+            def _collect_decoded(
+                ch_name: str,
+                ts: float,
+                arb_id: int,
+                data: bytes,
+                is_ext: bool,
+                pgn: int | None,
+            ) -> None:
+                nonlocal truncated
+                dbc_ids = active_bindings.get(ch_name, [])
+                if not dbc_ids:
+                    return
+                msg_name, _sender, signals = active_dbc.decode_frame(
+                    dbc_ids=dbc_ids,
+                    arbitration_id=arb_id,
+                    data=data,
+                    is_extended=is_ext,
+                    pgn=pgn,
+                )
+                if not msg_name or not signals:
+                    return
+                rel_t = round(max(0.0, ts - t0), 6)
+                for sig_name, sig_val in signals.items():
+                    v = sig_val.value
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        continue
+                    fv = float(v)
+                    if not math.isfinite(fv):
+                        continue
+                    key = f"{ch_name}.{msg_name}.{sig_name}"
+                    entry = series_map.get(key)
+                    if entry is None:
+                        if len(series_map) >= max_series:
+                            truncated = True
+                            continue
+                        entry = {"key": key, "unit": sig_val.unit or "", "points": []}
+                        series_map[key] = entry
+                    if len(entry["points"]) >= max_points_per_series:
+                        truncated = True
+                        continue
+                    entry["points"].append({"t": rel_t, "v": fv})
+
+            for item in frames:
+                ch_name = str(item.get("channel") or "CAN1")
+                ts = float(item["timestamp"])
+                arb_id = int(item["arbitration_id"])
+                data = bytes(item["data"])
+                is_ext = bool(item.get("is_extended", False))
+
+                j1939_info = None
+                reassembled = None
+                if is_ext:
+                    j1939_info, reassembled = tp.feed(
+                        channel=ch_name,
+                        timestamp=ts,
+                        arbitration_id=arb_id,
+                        data=data,
+                    )
+                pgn = j1939_info.pgn if j1939_info is not None else None
+                _collect_decoded(ch_name, ts, arb_id, data, is_ext, pgn)
+                if reassembled is not None:
+                    _collect_decoded(
+                        reassembled.channel,
+                        reassembled.timestamp,
+                        reassembled.synthetic_can_id,
+                        reassembled.payload,
+                        True,
+                        reassembled.j1939_info.pgn,
+                    )
+
+            series_list = sorted(series_map.values(), key=lambda s: s["key"])
+            logs_out.append(
+                {
+                    "filename": fname,
+                    "series": series_list,
+                    "truncated": truncated,
+                }
+            )
+
+        return {"logs": logs_out}
+
+    def export_project(self) -> Project:
+        databases = [
+            EmbeddedDbc(dbc_id=item["dbc_id"], filename=item["filename"],
+                        content=self.dbc_engine.export_dbc_string(item["dbc_id"]))
+            for item in self.dbc_engine.list_databases()
+        ]
+        for row in self.tx_messages.values():
+            self._validate_saved_encoding(row, self.channels, self.dbc_engine)
+        return Project(format="macvector", version=1, channels=list(self.channels.values()),
+                       databases=databases, tx_messages=list(self.tx_messages.values()))
+
+    def load_project(self, project: Project) -> None:
+        if (self.running or self._transports or self.logger.status.active or self.replayer.status.active
+                or any(job.info.active for job in self._tx_jobs.values())):
+            raise RuntimeError("Stop measurement, recording and replay before opening a project.")
+
+        # Validate the complete replacement before changing anything in the live coordinator.
+        engine = DbcEngine()
+        for db in project.databases:
+            if engine.get_loaded(db.dbc_id) or db.dbc_id in {"__proto__", "constructor", "prototype"}:
+                raise ValueError(f"Invalid or duplicate DBC ID: {db.dbc_id}")
+            try:
+                engine.load_dbc_string(db.content, db.filename, dbc_id=db.dbc_id)
+            except Exception as exc:
+                raise ValueError(f"Cannot load {db.filename}: {exc}") from exc
+        channels: dict[str, ChannelConfig] = {}
+        for cfg in project.channels:
+            if (cfg.id in channels or not re.fullmatch(r"[A-Za-z0-9 _-]{1,100}", cfg.id)
+                    or cfg.id in {"__proto__", "constructor", "prototype"}
+                    or cfg.interface not in {"virtual", "pcan", "slcan", "gs_usb", "canalystii",
+                                             "udp_multicast", "socketcan", "iscan"}
+                    or cfg.bitrate <= 0 or cfg.data_bitrate <= 0):
+                raise ValueError(f"Invalid or duplicate channel: {cfg.id}")
+            if any(not engine.get_loaded(d) for d in cfg.dbc_ids):
+                raise ValueError(f"Missing database for {cfg.id}.")
+            _validate_listen_only(cfg)
+            channels[cfg.id] = cfg
+        rows: dict[str, TxMessage] = {}
+        for row in project.tx_messages:
+            if row.id in rows or not re.fullmatch(r"msg_[0-9a-f]{32}", row.id):
+                raise ValueError("Invalid or duplicate TX message ID.")
+            self._validate_saved_encoding(row, channels, engine)
+            rows[row.id] = row
+
+        self.channels, self.dbc_engine, self.tx_messages = channels, engine, rows
+        self.stats = {k: ChannelStats(id=k) for k in channels}
+        self._counters = {k: _WindowCounter() for k in channels}
+        self._tx_jobs.clear()
+        self.bus_monitor.reset()
+        self.tp_reassembler.reset()
+        self._recent_frames.clear()
+        self._last_ts_by_key.clear()
+        self._seq = 0
+        for queue in self._ws_queues:
+            while not queue.empty():
+                queue.get_nowait()
+
+    @classmethod
+    def _validate_saved_encoding(cls, row: TxMessage, channels: dict[str, ChannelConfig], engine: DbcEngine) -> None:
+        if row.mode == "signals" and not row.dbc_id:
+            raise ValueError("A signal message requires a DBC.")
+        payload, _, extended, fd = cls._encode_tx(row, channels, engine)
+        if (payload.hex(" ").upper(), extended, fd) != (row.data_hex, row.is_extended, row.is_fd):
+            raise ValueError(f"Review and re-save TX message '{row.name}': encoding changed.")
+
+    def prepare_tx(self, req: TransmitPayload) -> tuple[bytes, str | None, bool, bool]:
+        return self._encode_tx(req, self.channels, self.dbc_engine)
+
+    @staticmethod
+    def _encode_tx(req: TransmitPayload, channels: dict[str, ChannelConfig], engine: DbcEngine) -> tuple[bytes, str | None, bool, bool]:
+        """Validate and encode a draft without opening a bus or scheduling a write."""
+        cfg = channels.get(req.channel)
         if cfg is None:
             raise ValueError(f"Channel '{req.channel}' is not configured")
 
@@ -722,11 +1313,16 @@ class WorkspaceSessionCoordinator:
 
         msg_name: str | None = None
         if req.mode == "signals":
-            payload, msg = self.dbc_engine.encode_frame(
-                dbc_id=req.dbc_id,
-                arbitration_id=req.arbitration_id,
-                signal_values=req.signal_values,
-            )
+            if req.dbc_id and not engine.get_loaded(req.dbc_id):
+                raise ValueError(f"Database '{req.dbc_id}' is unavailable. Select a loaded DBC.")
+            try:
+                payload, msg = engine.encode_frame(
+                    dbc_id=req.dbc_id,
+                    arbitration_id=req.arbitration_id,
+                    signal_values=req.signal_values,
+                )
+            except Exception as exc:
+                raise ValueError(f"Cannot encode TX signals: {exc}") from exc
             msg_name = msg.name
             is_extended = bool(req.is_extended) or bool(msg.is_extended_frame)
             is_fd = bool(req.is_fd) or bool(getattr(msg, "is_fd", False))
@@ -751,6 +1347,59 @@ class WorkspaceSessionCoordinator:
             raise ValueError(f"CAN FD payload length {len(payload)} exceeds maximum of 64 bytes")
         if not is_fd and len(payload) > 8:
             raise ValueError(f"Classic CAN payload length {len(payload)} exceeds maximum of 8 bytes")
+
+        return payload, msg_name, is_extended, is_fd
+
+    def _editable_message(self, message_id: str) -> TxMessage:
+        if message_id not in self.tx_messages:
+            raise KeyError(f"Unknown TX message '{message_id}'")
+        job = self._tx_jobs.get(message_id)
+        if job and job.info.active:
+            raise RuntimeError("Stop the running message first.")
+        return self.tx_messages[message_id]
+
+    def save_tx_message(self, draft: TxMessageDraft, message_id: str | None = None) -> TxMessage:
+        if message_id is not None:
+            self._editable_message(message_id)
+        if draft.mode == "signals" and not draft.dbc_id:
+            raise ValueError("Select a DBC for signal mode.")
+        payload, msg_name, extended, fd = self.prepare_tx(draft)
+        row = TxMessage(id=message_id or f"msg_{uuid.uuid4().hex}", **draft.model_dump(exclude={"id"}))
+        row.name = row.name.strip() or msg_name or f"0x{row.arbitration_id:X}"
+        row.data_hex = payload.hex(" ").upper()
+        row.is_extended, row.is_fd = extended, fd
+        self._tx_jobs.pop(row.id, None)
+        self.tx_messages[row.id] = row
+        return row
+
+    def delete_tx_message(self, message_id: str) -> None:
+        self._editable_message(message_id)
+        self._tx_jobs.pop(message_id, None)
+        del self.tx_messages[message_id]
+
+    async def start_tx_message(self, message_id: str) -> TransmitJobInfo:
+        row = self._editable_message(message_id)
+        if not self.running:
+            raise RuntimeError("Start measurement before sending a saved message.")
+        request = TransmitRequest(job_id=row.id, **row.model_dump(exclude={"id", "name"}))
+        return await self.transmit(request, saved=row)
+
+    async def transmit(self, req: TransmitRequest, *, saved: TxMessage | None = None) -> TransmitJobInfo:
+        """Start a validated send. A saved message owns its job identifier."""
+        payload, msg_name, is_extended, is_fd = self.prepare_tx(req)
+        cfg = self.channels[req.channel]
+        if not cfg.enabled:
+            raise ValueError(f"Channel '{req.channel}' is disabled")
+        if cfg.listen_only:
+            raise RuntimeError(
+                f"Channel '{req.channel}' is in listen-only mode; transmit is disabled"
+            )
+        if saved and (payload.hex(" ").upper(), is_extended, is_fd) != (
+            saved.data_hex, saved.is_extended, saved.is_fd
+        ):
+            raise ValueError("The DBC encoding changed. Review and save this message before sending.")
+        if req.job_id in self.tx_messages and saved is None:
+            raise ValueError("Use the saved message start action for this ID.")
 
         if not self.running:
             has_enabled_hardware = any(
@@ -779,10 +1428,30 @@ class WorkspaceSessionCoordinator:
                 if st is not None:
                     st.last_tx_error = reason
                 raise RuntimeError(reason)
+            transport = self._transports.get(req.channel)
+            st = self.stats.get(req.channel)
+            if transport is None or (st is not None and st.status != "connected"):
+                reason = (
+                    st.error_message
+                    if st is not None and st.error_message
+                    else f"Channel '{req.channel}' is not connected"
+                )
+                if st is not None:
+                    st.last_tx_error = reason
+                raise RuntimeError(reason)
 
         job_id = req.job_id or f"tx_{uuid.uuid4().hex[:8]}"
+        if req.periodic:
+            for job in self._tx_jobs.values():
+                other = job.info
+                if (other.active and other.job_id != job_id and other.channel == req.channel
+                        and other.arbitration_id == req.arbitration_id and other.is_extended == is_extended):
+                    raise ValueError("A cyclic message with this channel, ID and format is already active.")
         if job_id in self._tx_jobs:
-            await self.stop_transmit_job(job_id)
+            if saved is None:
+                await self.stop_transmit_job(job_id)
+            else:
+                self._tx_jobs.pop(job_id)  # Only inactive jobs pass _editable_message.
 
         info = TransmitJobInfo(
             job_id=job_id,
@@ -822,6 +1491,10 @@ class WorkspaceSessionCoordinator:
                 info.last_error = reason
                 if st is not None:
                     st.last_tx_error = reason
+                if cfg.interface == "pcan" and _is_disconnect_exception(exc):
+                    self._handle_pcan_loss(req.channel, reason)
+                else:
+                    self.bus_monitor.record_error(req.channel, reason)
                 raise RuntimeError(reason) from exc
 
             info.sent_count = 1
@@ -843,6 +1516,14 @@ class WorkspaceSessionCoordinator:
             while job.info.active and self.running:
                 transport = self._transports.get(job.info.channel)
                 st = self.stats.get(job.info.channel)
+                cfg = self.channels.get(job.info.channel)
+                if cfg is not None and cfg.listen_only:
+                    reason = f"Cyclic TX stopped: channel '{job.info.channel}' is in listen-only mode"
+                    job.info.last_error = reason
+                    if st is not None:
+                        st.last_tx_error = reason
+                    break
+
                 if transport is None or (st is not None and st.status != "connected"):
                     reason = f"Cyclic TX stopped: channel '{job.info.channel}' is disconnected"
                     job.info.last_error = reason
@@ -891,6 +1572,10 @@ class WorkspaceSessionCoordinator:
                         job.info.last_error = stop_reason
                         if st is not None:
                             st.last_tx_error = stop_reason
+                        if cfg is not None and cfg.interface == "pcan" and _is_disconnect_exception(exc):
+                            self._handle_pcan_loss(job.info.channel, reason)
+                        else:
+                            self.bus_monitor.record_error(job.info.channel, stop_reason)
                         break
                     if consecutive_failures >= _CYCLIC_TX_MAX_CONSECUTIVE_FAILURES:
                         stop_reason = (
@@ -899,10 +1584,12 @@ class WorkspaceSessionCoordinator:
                         job.info.last_error = stop_reason
                         if st is not None:
                             st.last_tx_error = stop_reason
+                        self.bus_monitor.record_error(job.info.channel, stop_reason)
                         break
                     job.info.last_error = reason
                     if st is not None:
                         st.last_tx_error = reason
+                    self.bus_monitor.record_error(job.info.channel, reason)
                     backoff_s = max(
                         interval_s,
                         _CYCLIC_TX_BACKOFF_SCHEDULE_S[

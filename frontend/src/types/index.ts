@@ -8,6 +8,7 @@ export interface HardwareInterfaceInfo {
 }
 
 export interface ChannelConfig {
+  listen_only?: boolean;
   id: string;
   enabled: boolean;
   interface: string;
@@ -183,6 +184,37 @@ export interface DbcDetail {
   messages: DbcMessageSchema[];
 }
 
+export interface TransmitMessagePayload {
+  name?: string;
+  channel: string;
+  arbitration_id: number;
+  is_extended?: boolean;
+  is_fd?: boolean;
+  periodic: boolean;
+  period_ms: number;
+  mode: 'raw' | 'signals';
+  data_hex?: string;
+  dbc_id?: string;
+  signal_values?: Record<string, number | string>;
+}
+
+export interface TransmitMessageDefinition {
+  id: string;
+  name: string;
+  channel: string;
+  arbitration_id: number;
+  id_hex?: string;
+  message_name?: string | null;
+  is_extended?: boolean;
+  is_fd?: boolean;
+  periodic: boolean;
+  period_ms: number;
+  mode: 'raw' | 'signals';
+  data_hex?: string;
+  dbc_id?: string | null;
+  signal_values?: Record<string, number | string>;
+}
+
 export interface TransmitJobInfo {
   job_id: string;
   channel: string;
@@ -204,4 +236,47 @@ export interface TransmitJobInfo {
 export interface SignalSamplePoint {
   t: number;
   v: number;
+}
+
+export type RecordingTriggerOperator = '>' | '<';
+export type RecordingLogFormat = 'asc' | 'blf' | 'csv';
+
+export interface RecordingTriggerConfig {
+  enabled: boolean;
+  key: string;
+  op: RecordingTriggerOperator;
+  threshold: number;
+  format: RecordingLogFormat;
+}
+
+export interface RecordingTriggerState extends RecordingTriggerConfig {
+  fired: boolean;
+  error: string | null;
+}
+
+export interface LogFileMetadata {
+  filename: string;
+  format: string;
+  size_bytes: number;
+  modified_at: number;
+}
+
+export interface LogCompareSeries {
+  key: string;
+  unit: string;
+  points: SignalSamplePoint[];
+}
+
+export interface LogCompareEntry {
+  filename: string;
+  series: LogCompareSeries[];
+  truncated: boolean;
+}
+
+export interface LogCompareRequest {
+  files: [string, string];
+}
+
+export interface LogCompareResponse {
+  logs: LogCompareEntry[];
 }

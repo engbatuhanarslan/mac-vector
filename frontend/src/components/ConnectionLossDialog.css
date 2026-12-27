@@ -1,0 +1,40 @@
+.connection-loss {
+  width: min(390px, calc(100% - 32px));
+  padding: 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel-header);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-elevated);
+}
+
+.connection-loss::backdrop {
+  background: rgb(0 0 0 / 50%);
+}
+
+.connection-loss h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+  color: var(--accent-amber);
+}
+
+.connection-loss p {
+  margin: 10px 0 0;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.connection-loss strong, .connection-loss b {
+  color: var(--text-primary);
+}
+
+.connection-loss form {
+  margin-top: 18px;
+  text-align: right;
+}
+
+.connection-loss button {
+  min-width: 76px;
+  min-height: 32px;
+}

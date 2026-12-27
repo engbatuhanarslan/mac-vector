@@ -11,10 +11,12 @@ export type WorkspaceTab =
   | 'graphics'
   | 'candb'
   | 'transmit'
+  | 'statistics'
   | 'bus_config'
   | 'split_trace_graphics';
 
 interface TopToolbarProps {
+  projectControls?: React.ReactNode;
   status: EngineStatusSnapshot;
   channels: Record<string, ChannelConfig>;
   activeTab: WorkspaceTab;
@@ -22,9 +24,13 @@ interface TopToolbarProps {
   onToggleMeasurement: () => void;
   onClearBuffers: () => void;
   onUploadDbc: (filename: string, content: string) => void;
+  alarmsMuted?: boolean;
+  activeLimitAlertCount?: number;
+  onToggleAlarmsMuted?: () => void;
 }
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
+  projectControls,
   status,
   channels,
   activeTab,
@@ -32,6 +38,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onToggleMeasurement,
   onClearBuffers,
   onUploadDbc,
+  alarmsMuted = false,
+  activeLimitAlertCount = 0,
+  onToggleAlarmsMuted,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -108,7 +117,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 />
                 <strong className="mono">{cfg.id}</strong>
                 <span className={`badge ${modeBadge.badgeClass}`}>{modeBadge.label}</span>
-                {busAlert && (
+                {st?.status === 'error' ? (
+                  <span className="badge badge-coral">CONNECTION ERROR</span>
+                ) : busAlert && (
                   <span className={`badge ${busAlert.badgeClass}`}>⚠ {busAlert.shortBadge}</span>
                 )}
                 <span className="mono" style={{ color: 'var(--text-muted)' }}>
@@ -137,6 +148,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
 
         <div className="toolbar-controls">
+          {projectControls}
           <button
             id="btn-toggle-measurement"
             type="button"
@@ -225,6 +237,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           >
             Transmit & Logging <span className="kbd-hint">⌘5</span>
           </button>
+          <button type="button" id="tab-statistics"
+            className={`nav-tab ${activeTab === 'statistics' ? 'active' : ''}`}
+            onClick={() => onSelectTab('statistics')}>Bus Statistics</button>
           <button
             id="tab-bus-config"
             type="button"
@@ -237,6 +252,32 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {activeLimitAlertCount > 0 && (
+            <button
+              id="btn-nav-limit-alert-badge"
+              type="button"
+              className="btn btn-xs btn-stop"
+              onClick={() => onSelectTab('graphics')}
+              title="Signal limit violation active — click to open Graphics Limits"
+            >
+              ⚠ Limit Alert ({activeLimitAlertCount})
+            </button>
+          )}
+          {onToggleAlarmsMuted && (
+            <button
+              id="btn-global-mute-alarms"
+              type="button"
+              className={`btn btn-xs ${alarmsMuted ? 'btn-active' : ''}`}
+              onClick={onToggleAlarmsMuted}
+              title={
+                alarmsMuted
+                  ? 'Signal limit audio warnings are muted across the workspace — click to unmute'
+                  : 'Mute signal limit audio warnings across the workspace'
+              }
+            >
+              {alarmsMuted ? '🔇 Alarms Muted' : '🔔 Alarms'}
+            </button>
+          )}
           {status.recording && (
             <span className="badge badge-coral">
               ● REC {status.recording_file} ({status.recording_frames ?? 0})
