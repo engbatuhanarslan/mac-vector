@@ -9,6 +9,8 @@ import pytest
 
 from macvector.api.server import create_app
 from macvector.dbc.engine import DbcEngine
+from macvector.j1939.decoder import build_j1939_id, decode_j1939_id
+from macvector.models import CanFrameRecord, DecodedSignalValue
 from macvector.vss import (
     DbcSignalDescriptor,
     DbcToVssMapper,
@@ -267,3 +269,257 @@ def test_rest_api_suggestions_explicit_mappings_and_evaluate_contract() -> None:
     )
     assert del_res.status_code == 200
     assert del_res.json() == {"removed": True, "mappings": []}
+
+
+def test_evaluate_and_values_handle_j1939_spn190_invalid_bands_and_clear_stale_samples() -> None:
+    """Regression #1208+#1206: evaluate and values reject SPN 190 invalid bands and clear stale samples."""
+    app = create_app()
+    client = TestClient(app)
+
+    assert client.post("/api/vss/load-sample").status_code == 200
+    assert (
+        client.post(
+            "/api/vss/mappings",
+            json={
+                "dbc_message": "EEC1",
+                "dbc_signal": "EngineSpeed",
+                "vss_path": "Vehicle.Powertrain.CombustionEngine.Speed",
+                "source_unit": "rpm",
+            },
+        ).status_code
+        == 200
+    )
+
+    # POST /api/vss/evaluate rejects 8191.875 (0xFFFF), 8128.0 (0xFE00), 8032.0 (0xFB00), and missing
+    for val, expected_code in (
+        (8191.875, "j1939_unavailable"),
+        (8128.0, "j1939_error"),
+        (8032.0, "j1939_reserved"),
+    ):
+        res = client.post(
+            "/api/vss/evaluate",
+            json={"dbc_message": "EEC1", "signals": {"EngineSpeed": val}, "timestamp": 2.0},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["samples"] == []
+        assert len(body["issues"]) == 1
+        assert body["issues"][0]["code"] == expected_code
+
+    res_missing = client.post(
+        "/api/vss/evaluate",
+        json={"dbc_message": "EEC1", "signals": {}, "timestamp": 2.1},
+    )
+    assert res_missing.status_code == 200
+    assert res_missing.json()["samples"] == []
+    assert res_missing.json()["issues"][0]["code"] == "missing_signal"
+
+    # GET /api/vss/values must not return a stale valid sample after a newer invalid/unavailable frame
+    eec1_id = build_j1939_id(pgn=61444, sa=0x00, priority=3)
+    j1939_info = decode_j1939_id(eec1_id)
+
+    def _eec1_frame(seq: int, ts: float, rpm: float | None, data_hex: str, dlc: int = 8) -> CanFrameRecord:
+        sigs = (
+            {
+                "EngineSpeed": DecodedSignalValue(
+                    raw=rpm,
+                    value=rpm,
+                    unit="rpm",
+                    spn=190,
+                )
+            }
+            if rpm is not None
+            else {}
+        )
+        return CanFrameRecord(
+            seq=seq,
+            timestamp=ts,
+            rel_time=ts,
+            dt=0.02,
+            channel="CAN1",
+            direction="Rx",
+            arbitration_id=eec1_id,
+            id_hex=f"0x{eec1_id:08X}",
+            frame_type="Ext",
+            is_extended=True,
+            dlc=dlc,
+            data_hex=data_hex,
+            data_ascii="........",
+            message_name="EEC1",
+            sender="Engine_ECU",
+            signals=sigs,
+            j1939=j1939_info,
+        )
+
+    # 1. Valid frame -> valid sample
+    app.state.coordinator._recent_frames.append(
+        _eec1_frame(1, 10.0, 1850.0, "00 00 00 D0 39 00 00 00")
+    )
+    val1 = client.get("/api/vss/values").json()
+    assert len(val1["samples"]) == 1
+    assert val1["samples"][0]["value"] == pytest.approx(1850.0)
+    assert val1["issues"] == []
+
+    # 2. Newer 0xFFFF unavailable frame -> stale 1850.0 sample MUST be evicted
+    app.state.coordinator._recent_frames.append(
+        _eec1_frame(2, 10.02, 8191.875, "00 00 00 FF FF 00 00 00")
+    )
+    val2 = client.get("/api/vss/values").json()
+    assert val2["samples"] == []
+    assert len(val2["issues"]) == 1
+    assert val2["issues"][0]["code"] == "j1939_unavailable"
+
+    # 3. Newer valid frame -> recovers cleanly
+    app.state.coordinator._recent_frames.append(
+        _eec1_frame(3, 10.04, 2100.0, "00 00 00 A0 41 00 00 00")
+    )
+    val3 = client.get("/api/vss/values").json()
+    assert len(val3["samples"]) == 1
+    assert val3["samples"][0]["value"] == pytest.approx(2100.0)
+    assert val3["issues"] == []
+
+    # 4. Newer truncated EEC1 frame (<5 bytes) -> evicts valid sample and reports missing_signal
+    app.state.coordinator._recent_frames.append(
+        _eec1_frame(4, 10.06, 0.0, "00 00 00 00", dlc=4)
+    )
+    val4 = client.get("/api/vss/values").json()
+    assert val4["samples"] == []
+    assert len(val4["issues"]) == 1
+    assert val4["issues"][0]["code"] == "missing_signal"
+
+
+def test_model_replacement_revalidates_mappings_and_preserves_on_failed_load() -> None:
+    """Regression #1208: replacing VSS model drops stale mappings without 500; failed load preserves state."""
+    app = create_app()
+    client = TestClient(app)
+
+    assert client.post("/api/vss/load-sample").status_code == 200
+    assert (
+        client.post(
+            "/api/vss/mappings",
+            json={
+                "dbc_message": "CCVS1",
+                "dbc_signal": "WheelBasedVehicleSpeed",
+                "vss_path": "Vehicle.Speed",
+                "source_unit": "km/h",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/vss/mappings",
+            json={
+                "dbc_message": "EEC1",
+                "dbc_signal": "EngineSpeed",
+                "vss_path": "Vehicle.Powertrain.CombustionEngine.Speed",
+                "source_unit": "rpm",
+            },
+        ).status_code
+        == 200
+    )
+    assert len(client.get("/api/vss/mappings").json()["mappings"]) == 2
+
+    # Failed POST /api/vss/load must return 400 and preserve existing model and both mappings
+    bad_load = client.post("/api/vss/load", json={"content": {"Vehicle": {"type": "invalid"}}})
+    assert bad_load.status_code == 400
+    assert len(client.get("/api/vss/mappings").json()["mappings"]) == 2
+    assert client.get("/api/vss/model").json()["signal_count"] == 2
+
+    # Valid POST /api/vss/load with Vehicle.Speed-only model drops stale CombustionEngine.Speed mapping
+    speed_only_model = {
+        "Vehicle": {
+            "type": "branch",
+            "description": "Vehicle root",
+            "children": {
+                "Speed": {
+                    "type": "sensor",
+                    "datatype": "float",
+                    "unit": "km/h",
+                    "description": "Vehicle speed.",
+                }
+            },
+        }
+    }
+    ok_load = client.post("/api/vss/load", json={"content": speed_only_model})
+    assert ok_load.status_code == 200
+    remaining = client.get("/api/vss/mappings").json()["mappings"]
+    assert len(remaining) == 1
+    assert remaining[0]["vss_path"] == "Vehicle.Speed"
+
+    # Both /api/vss/values and /api/vss/evaluate return 200 (never 500)
+    vals_res = client.get("/api/vss/values")
+    assert vals_res.status_code == 200
+    assert vals_res.json()["mapping_count"] == 1
+
+    eval_speed = client.post(
+        "/api/vss/evaluate",
+        json={"dbc_message": "CCVS1", "signals": {"WheelBasedVehicleSpeed": 72.5}},
+    )
+    assert eval_speed.status_code == 200
+    assert eval_speed.json()["samples"][0]["value"] == pytest.approx(72.5)
+
+    eval_stale = client.post(
+        "/api/vss/evaluate",
+        json={"dbc_message": "EEC1", "signals": {"EngineSpeed": 1500.0}},
+    )
+    assert eval_stale.status_code == 200
+    assert eval_stale.json() == {"samples": [], "issues": []}
+
+
+def test_suggestions_exclude_unsupported_units_and_datatypes() -> None:
+    """Regression #1208: suggestions only offer unit/datatype conversions supported by converter/mapper."""
+    vss = load_vss_dict(
+        {
+            "Vehicle": {
+                "type": "branch",
+                "children": {
+                    "Speed": {
+                        "type": "sensor",
+                        "datatype": "float",
+                        "unit": "km/h",
+                        "description": "Vehicle speed.",
+                    },
+                    "SpeedHistory": {
+                        "type": "sensor",
+                        "datatype": "float[]",
+                        "unit": "km/h",
+                        "description": "Array datatype not supported by scalar converter.",
+                    },
+                    "EngineTemp": {
+                        "type": "sensor",
+                        "datatype": "float",
+                        "unit": "celsius",
+                        "description": "Temperature unit not supported by speed/RPM converter.",
+                    },
+                    "BrakeActive": {
+                        "type": "sensor",
+                        "datatype": "boolean",
+                        "description": "Boolean datatype not supported by speed/RPM converter.",
+                    },
+                    "VIN": {
+                        "type": "attribute",
+                        "datatype": "string",
+                        "description": "String datatype not supported by speed/RPM converter.",
+                    },
+                },
+            }
+        }
+    )
+
+    signals = [
+        DbcSignalDescriptor(dbc_message="Chassis", dbc_signal="VehicleSpeed", unit="km/h"),
+        DbcSignalDescriptor(dbc_message="Chassis", dbc_signal="SpeedHistory", unit="km/h"),
+        DbcSignalDescriptor(dbc_message="ET1", dbc_signal="EngineTemp", unit="degC"),
+        DbcSignalDescriptor(dbc_message="Brake", dbc_signal="BrakeActive", unit=""),
+        DbcSignalDescriptor(dbc_message="Ident", dbc_signal="VIN", unit=""),
+    ]
+    report = suggest_mappings(vss, signals)
+
+    suggested_paths = {s.vss_path for s in report.suggestions}
+    assert suggested_paths == {"Vehicle.Speed"}
+    assert "Vehicle.SpeedHistory" not in suggested_paths
+    assert "Vehicle.EngineTemp" not in suggested_paths
+    assert "Vehicle.BrakeActive" not in suggested_paths
+    assert "Vehicle.VIN" not in suggested_paths
+

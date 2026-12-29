@@ -14,22 +14,18 @@ from typing import Literal, Sequence
 from pydantic import BaseModel, Field
 
 from ..dbc.engine import DbcEngine
-from .converter import _RPM_TO_RPM, _SPEED_TO_KMH
+from .converter import _INT_BOUNDS, _RPM_TO_RPM, _SPEED_TO_KMH
 from .loader import VssModel, VssNode
 from .mapper import DbcVssMapping, VssMappingError
 
-# Unit families used to determine strict unit compatibility between DBC and VSS signals.
+# Only unit families and datatypes actually supported by macvector.vss.converter / DbcToVssMapper.
+SUPPORTED_VSS_DATATYPES: frozenset[str] = frozenset({"float", "double"}) | frozenset(
+    _INT_BOUNDS.keys()
+)
+
 _UNIT_FAMILIES: dict[str, frozenset[str]] = {
     "velocity": frozenset(_SPEED_TO_KMH.keys()),
     "rotational_speed": frozenset(_RPM_TO_RPM.keys()),
-    "temperature": frozenset({"c", "degc", "°c", "celsius", "k", "kelvin", "f", "degf", "°f"}),
-    "pressure": frozenset({"pa", "kpa", "mpa", "bar", "mbar", "psi"}),
-    "percentage": frozenset({"%", "percent", "pct", "ratio"}),
-    "voltage": frozenset({"v", "mv", "kv", "volt", "volts"}),
-    "current": frozenset({"a", "ma", "amp", "amps"}),
-    "power": frozenset({"w", "kw", "mw"}),
-    "torque": frozenset({"nm", "n*m", "n-m"}),
-    "mass": frozenset({"kg", "g", "lb", "lbs"}),
 }
 
 _UNIT_TO_FAMILY: dict[str, str] = {
@@ -58,13 +54,6 @@ _CANONICAL_UNIT_ALIASES: dict[str, str] = {
     "1/s": "rps",
     "rad/s": "rad/s",
     "rad/sec": "rad/s",
-    "degc": "celsius",
-    "°c": "celsius",
-    "c": "celsius",
-    "celsius": "celsius",
-    "%": "percent",
-    "pct": "percent",
-    "percent": "percent",
 }
 
 _TOKEN_SYNONYMS: dict[str, str] = {
@@ -108,17 +97,33 @@ def get_unit_family(unit: str | None) -> str | None:
     return _UNIT_TO_FAMILY.get(key)
 
 
+def is_supported_vss_node(node: VssNode) -> bool:
+    """Return True iff ``node`` can be converted by ``macvector.vss.converter``."""
+    if node.type == "branch":
+        return False
+    if not node.datatype or node.datatype not in SUPPORTED_VSS_DATATYPES:
+        return False
+    return get_unit_family(node.unit) is not None
+
+
 def check_unit_compatibility(
     dbc_unit: str | None,
     vss_unit: str | None,
 ) -> Literal["exact", "convertible", "incompatible"]:
-    """Classify unit compatibility between a DBC signal unit and a VSS node unit."""
+    """Classify unit compatibility between a DBC signal unit and a VSS node unit.
+
+    Only unit pairs supported by ``macvector.vss.converter`` (velocity and
+    rotational-speed families) are treated as compatible.
+    """
     d_key = normalize_unit_key(dbc_unit)
     v_key = normalize_unit_key(vss_unit)
 
-    if not v_key:
-        return "exact" if not d_key else "incompatible"
-    if not d_key:
+    if not d_key or not v_key:
+        return "incompatible"
+
+    d_fam = _UNIT_TO_FAMILY.get(d_key)
+    v_fam = _UNIT_TO_FAMILY.get(v_key)
+    if d_fam is None or v_fam is None or d_fam != v_fam:
         return "incompatible"
 
     d_canon = _CANONICAL_UNIT_ALIASES.get(d_key, d_key)
@@ -126,12 +131,7 @@ def check_unit_compatibility(
     if d_canon == v_canon:
         return "exact"
 
-    d_fam = _UNIT_TO_FAMILY.get(d_key)
-    v_fam = _UNIT_TO_FAMILY.get(v_key)
-    if d_fam is not None and d_fam == v_fam:
-        return "convertible"
-
-    return "incompatible"
+    return "convertible"
 
 
 def tokenize_identifier(text: str) -> list[str]:
@@ -300,7 +300,7 @@ def suggest_mappings(
     if vss_model.is_empty:
         raise VssMappingError("Cannot generate mapping suggestions with an empty VSS model")
 
-    vss_signals = vss_model.list_signals()
+    vss_signals = [node for node in vss_model.list_signals() if is_supported_vss_node(node)]
     existing_keys = {
         (m.dbc_message, m.dbc_signal, m.vss_path) for m in (existing_mappings or ())
     }

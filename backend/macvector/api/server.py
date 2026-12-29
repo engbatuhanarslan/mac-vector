@@ -18,21 +18,31 @@ from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
 from ..project import Project
 from ..vss import (
+    J1939_EEC1_PGN,
+    J1939_ENGINE_SPEED_SIGNAL,
+    J1939_ENGINE_SPEED_SPN,
+    VSS_ENGINE_SPEED_PATH,
     DbcToVssMapper,
     DbcVssMapping,
+    J1939EngineSpeedMapper,
     MappedVssSample,
     MappingIssue,
+    MappingResult,
     VssMappingError,
     VssModel,
     VssModelError,
+    check_unit_compatibility,
+    is_supported_vss_node,
     load_default_sample_vss,
     load_vss_dict,
     load_vss_json,
     suggest_mappings_from_dbc_engine,
 )
+from ..vss.j1939 import J1939_EEC1_SPN190_MIN_BYTES
 from ..models import (
     ChannelConfig,
     DbcTextUploadRequest,
+    DecodedSignalValue,
     LoggingCompareRequest,
     LoggingStartRequest,
     LoggingTriggerConfig,
@@ -47,6 +57,138 @@ from ..models import (
 def _tx_message_error(exc: Exception) -> HTTPException:
     status = 404 if isinstance(exc, KeyError) else 409 if isinstance(exc, RuntimeError) else 400
     return HTTPException(status_code=status, detail=str(exc))
+
+
+def _revalidate_vss_mappings(
+    vss_model: VssModel,
+    mappings: list[DbcVssMapping],
+) -> list[DbcVssMapping]:
+    """Keep only mappings that remain valid and unit/type-compatible on ``vss_model``."""
+    if vss_model.is_empty or not mappings:
+        return []
+    mapper = DbcToVssMapper(vss_model)
+    for mapping in mappings:
+        node = vss_model.get_node(mapping.vss_path)
+        if node is None or not is_supported_vss_node(node):
+            continue
+        if mapping.source_unit is not None and (
+            check_unit_compatibility(mapping.source_unit, node.unit) == "incompatible"
+        ):
+            continue
+        try:
+            mapper.register(mapping)
+        except VssMappingError:
+            continue
+    return mapper.list_mappings()
+
+
+def _normalize_eval_signals(
+    signals: dict[str, Any],
+) -> dict[str, DecodedSignalValue | int | float | str | None]:
+    normalized: dict[str, DecodedSignalValue | int | float | str | None] = {}
+    for name, entry in signals.items():
+        if isinstance(entry, DecodedSignalValue):
+            normalized[name] = entry
+        elif isinstance(entry, dict) and "value" in entry:
+            normalized[name] = DecodedSignalValue(
+                raw=entry.get("raw", entry["value"]),
+                value=entry["value"],
+                unit=str(entry.get("unit", "") or ""),
+                label=entry.get("label") if isinstance(entry.get("label"), str) else None,
+                spn=entry.get("spn") if isinstance(entry.get("spn"), int) else None,
+            )
+        else:
+            normalized[name] = entry
+    return normalized
+
+
+def _is_j1939_engine_speed_mapping(
+    mapping: DbcVssMapping,
+    signals: dict[str, DecodedSignalValue | int | float | str | None],
+    pgn: int | None,
+) -> bool:
+    if mapping.vss_path != VSS_ENGINE_SPEED_PATH:
+        return False
+    if mapping.scale != 1.0 or mapping.offset != 0.0:
+        return False
+    if mapping.dbc_message == "EEC1" and mapping.dbc_signal == J1939_ENGINE_SPEED_SIGNAL:
+        return True
+    if pgn == J1939_EEC1_PGN:
+        entry = signals.get(mapping.dbc_signal)
+        if isinstance(entry, DecodedSignalValue) and entry.spn == J1939_ENGINE_SPEED_SPN:
+            return True
+    return False
+
+
+def _evaluate_registered_vss_mappings(
+    vss_model: VssModel,
+    mappings: list[DbcVssMapping],
+    dbc_message: str,
+    signals: dict[str, Any],
+    *,
+    timestamp: float | None = None,
+    pgn: int | None = None,
+    raw_payload_len: int | None = None,
+) -> MappingResult:
+    """Evaluate registered mappings, routing J1939 EEC1 SPN 190 through #1206 J1939EngineSpeedMapper."""
+    if vss_model.is_empty or not mappings:
+        return MappingResult()
+
+    normalized_signals = _normalize_eval_signals(signals)
+    matching = [m for m in mappings if m.dbc_message == dbc_message]
+    if not matching:
+        return MappingResult()
+
+    j1939_mappings: list[DbcVssMapping] = []
+    generic_mappings: list[DbcVssMapping] = []
+    for mapping in matching:
+        if _is_j1939_engine_speed_mapping(mapping, normalized_signals, pgn):
+            j1939_mappings.append(mapping)
+        else:
+            generic_mappings.append(mapping)
+
+    samples: list[MappedVssSample] = []
+    issues: list[MappingIssue] = []
+
+    for mapping in j1939_mappings:
+        try:
+            j1939_mapper = J1939EngineSpeedMapper(
+                vss_model,
+                vss_path=mapping.vss_path,
+                signal_name=mapping.dbc_signal,
+            )
+        except VssMappingError:
+            generic_mappings.append(mapping)
+            continue
+
+        effective_signals = (
+            None
+            if (raw_payload_len is not None and raw_payload_len < J1939_EEC1_SPN190_MIN_BYTES)
+            else normalized_signals
+        )
+        res = j1939_mapper.map_decoded_signals(
+            effective_signals,
+            message_name=dbc_message,
+            pgn=pgn,
+            source_unit=mapping.source_unit,
+            timestamp=timestamp,
+            strict=False,
+        )
+        samples.extend(res.samples)
+        issues.extend(res.issues)
+
+    if generic_mappings:
+        generic_mapper = DbcToVssMapper(vss_model, generic_mappings)
+        generic_res = generic_mapper.map_decoded_signals(
+            dbc_message,
+            normalized_signals,
+            timestamp=timestamp,
+            strict=False,
+        )
+        samples.extend(generic_res.samples)
+        issues.extend(generic_res.issues)
+
+    return MappingResult(samples=samples, issues=issues)
 
 
 def _resolve_default_paths() -> tuple[Path, Path, Path | None]:
@@ -444,7 +586,9 @@ def create_app(
 
     @app.post("/api/vss/load-sample")
     async def load_sample_vss_model() -> dict[str, Any]:
-        app.state.vss_model = load_default_sample_vss()
+        model = load_default_sample_vss()
+        app.state.vss_model = model
+        app.state.vss_mappings = _revalidate_vss_mappings(model, app.state.vss_mappings)
         return app.state.vss_model.to_snapshot().model_dump()
 
     @app.post("/api/vss/load")
@@ -471,6 +615,7 @@ def create_app(
         except VssModelError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         app.state.vss_model = model
+        app.state.vss_mappings = _revalidate_vss_mappings(model, app.state.vss_mappings)
         return model.to_snapshot().model_dump()
 
     @app.delete("/api/vss/model")
@@ -564,23 +709,35 @@ def create_app(
                 "samples": [],
                 "issues": [],
             }
-        mapper = DbcToVssMapper(app.state.vss_model, app.state.vss_mappings)
         latest_samples: dict[str, MappedVssSample] = {}
         latest_issues: dict[str, MappingIssue] = {}
         for frame in coordinator.get_recent_frames(limit=min(limit, 2000)):
-            if not frame.message_name or not frame.signals:
+            if not frame.message_name:
                 continue
-            res = mapper.map_decoded_signals(
+            pgn = frame.j1939.pgn if frame.j1939 is not None else None
+            try:
+                raw_len = (
+                    len(bytes.fromhex(frame.data_hex.replace(" ", "")))
+                    if frame.data_hex
+                    else frame.dlc
+                )
+            except ValueError:
+                raw_len = frame.dlc
+            res = _evaluate_registered_vss_mappings(
+                app.state.vss_model,
+                app.state.vss_mappings,
                 frame.message_name,
                 frame.signals,
                 timestamp=frame.timestamp,
-                strict=False,
+                pgn=pgn,
+                raw_payload_len=raw_len,
             )
             for sample in res.samples:
                 latest_samples[sample.vss_path] = sample
                 latest_issues.pop(sample.vss_path, None)
             for issue in res.issues:
                 latest_issues[issue.vss_path] = issue
+                latest_samples.pop(issue.vss_path, None)
         return {
             "loaded": True,
             "mapping_count": len(app.state.vss_mappings),
@@ -595,16 +752,18 @@ def create_app(
         dbc_message = payload.get("dbc_message")
         signals = payload.get("signals")
         timestamp = payload.get("timestamp")
+        pgn = payload.get("pgn")
         if not isinstance(dbc_message, str) or not dbc_message.strip():
             raise HTTPException(status_code=400, detail="dbc_message must be a non-empty string")
         if not isinstance(signals, dict):
             raise HTTPException(status_code=400, detail="signals must be a JSON object")
-        mapper = DbcToVssMapper(app.state.vss_model, app.state.vss_mappings)
-        result = mapper.map_decoded_signals(
+        result = _evaluate_registered_vss_mappings(
+            app.state.vss_model,
+            app.state.vss_mappings,
             dbc_message,
             signals,
             timestamp=timestamp if isinstance(timestamp, (int, float)) else None,
-            strict=False,
+            pgn=pgn if isinstance(pgn, int) and not isinstance(pgn, bool) else None,
         )
         return result.model_dump()
 

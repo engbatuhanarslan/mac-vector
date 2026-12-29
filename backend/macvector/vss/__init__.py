@@ -45,11 +45,13 @@ from .mapper import (
     build_j1939_sample_mappings,
 )
 from .suggestions import (
+    SUPPORTED_VSS_DATATYPES,
     DbcSignalDescriptor,
     MappingSuggestion,
     MappingSuggestionReport,
     check_unit_compatibility,
     extract_dbc_signal_descriptors,
+    is_supported_vss_node,
     suggest_mappings,
     suggest_mappings_from_dbc_engine,
 )
@@ -70,6 +72,7 @@ __all__ = [
     "MappingSuggestion",
     "MappingSuggestionReport",
     "SAMPLE_VSS_FILENAME",
+    "SUPPORTED_VSS_DATATYPES",
     "VSS_ENGINE_SPEED_PATH",
     "VSS_LICENSE",
     "VSS_PINNED_COMMIT",
@@ -92,6 +95,7 @@ __all__ = [
     "convert_speed",
     "extract_dbc_signal_descriptors",
     "get_default_sample_vss_path",
+    "is_supported_vss_node",
     "load_default_sample_vss",
     "load_vss_dict",
     "load_vss_file",
