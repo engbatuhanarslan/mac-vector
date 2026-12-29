@@ -31,9 +31,30 @@ test('converted plot units, limits and invalid samples', () => {
   for (const v of [-1, NaN, Infinity]) assert.deepEqual(rpm.convert({ t: 0, v }), []);
 });
 
-test('J1939 EEC1 reserved and unavailable values cannot spike a VSS chart', () => {
-  const plot = vssPlot('CAN2', { dbc_message: 'EEC1', dbc_signal: 'EngineSpeed', source_unit: 'rpm' },
-    { path: 'Vehicle.Powertrain.CombustionEngine.Speed', datatype: 'float', unit: 'rpm' });
-  assert.equal(plot.convert({ t: 0, v: 8031.875 }).length, 1);
-  for (const v of [8032, 8128, 8160, 8191.875]) assert.deepEqual(plot.convert({ t: 0, v }), []);
+function checkRpmSeries(message, signal, values, expected) {
+  const path = 'Vehicle.Powertrain.CombustionEngine.Speed';
+  const plot = vssPlot('CAN2',
+    { dbc_message: message, dbc_signal: signal, source_unit: 'rpm', vss_path: path },
+    { path, datatype: 'float', unit: 'rpm' });
+  const samples = values.map((v, t) => ({ t, v }));
+  assert.deepEqual(samples.flatMap(plot.convert), expected, 'historical data');
+
+  const buffers = new Map();
+  for (const { t, v } of samples) {
+    appendMappedFrame(plot, {
+      channel: 'CAN2', message_name: message, rel_time: t,
+      signals: { [signal]: { value: v, unit: 'rpm' } },
+    }, buffers, 100);
+  }
+  assert.deepEqual(buffers.get(plot.key), expected, 'live data');
+}
+
+test('EEC1 keeps the last valid SPN 190 value, skips reserved bands and resumes', () => {
+  checkRpmSeries('EEC1', 'EngineSpeed', [8031.875, 8032, 8128, 8160, 8191.875, 1850],
+    [{ t: 0, v: 8031.875 }, { t: 5, v: 1850 }]);
+});
+
+test('non-J1939 motor speed has no SPN 190 cap on the same VSS target', () => {
+  checkRpmSeries('Inverter_Status', 'MotorRPM', [8032, 8128, 12000],
+    [{ t: 0, v: 8032 }, { t: 1, v: 8128 }, { t: 2, v: 12000 }]);
 });
