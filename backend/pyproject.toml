@@ -29,6 +29,9 @@ dev = [
 where = ["."]
 include = ["macvector*"]
 
+[tool.setuptools.package-data]
+"macvector.vss" = ["data/*.json"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

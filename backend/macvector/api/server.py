@@ -17,6 +17,13 @@ from fastapi.staticfiles import StaticFiles
 from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
 from ..project import Project
+from ..vss import (
+    VssModel,
+    VssModelError,
+    load_default_sample_vss,
+    load_vss_dict,
+    load_vss_json,
+)
 from ..models import (
     ChannelConfig,
     DbcTextUploadRequest,
@@ -79,6 +86,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.coordinator = coordinator
+    app.state.vss_model = VssModel.empty()
 
     app.add_middleware(
         CORSMiddleware,
@@ -420,6 +428,55 @@ def create_app(
     async def stop_replay() -> dict[str, Any]:
         st = await coordinator.replayer.stop()
         return st.__dict__
+
+    # ---------------- COVESA VSS Model Endpoints ----------------
+
+    @app.get("/api/vss/model")
+    async def get_vss_model() -> dict[str, Any]:
+        return app.state.vss_model.to_snapshot().model_dump()
+
+    @app.post("/api/vss/load-sample")
+    async def load_sample_vss_model() -> dict[str, Any]:
+        app.state.vss_model = load_default_sample_vss()
+        return app.state.vss_model.to_snapshot().model_dump()
+
+    @app.post("/api/vss/load")
+    async def load_custom_vss_model(payload: dict[str, Any]) -> dict[str, Any]:
+        content = payload.get("content")
+        version = payload.get("version")
+        source = payload.get("source")
+        license_name = payload.get("license")
+        try:
+            if isinstance(content, str):
+                model = load_vss_json(
+                    content,
+                    version=version if isinstance(version, str) else None,
+                    source=source if isinstance(source, str) else None,
+                    license_name=license_name if isinstance(license_name, str) else None,
+                )
+            else:
+                model = load_vss_dict(
+                    content,
+                    version=version if isinstance(version, str) else None,
+                    source=source if isinstance(source, str) else None,
+                    license_name=license_name if isinstance(license_name, str) else None,
+                )
+        except VssModelError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        app.state.vss_model = model
+        return model.to_snapshot().model_dump()
+
+    @app.delete("/api/vss/model")
+    async def clear_vss_model() -> dict[str, Any]:
+        app.state.vss_model = VssModel.empty()
+        return app.state.vss_model.to_snapshot().model_dump()
+
+    @app.get("/api/vss/nodes/{vss_path:path}")
+    async def get_vss_node(vss_path: str) -> dict[str, Any]:
+        node = app.state.vss_model.get_node(vss_path)
+        if node is None:
+            raise HTTPException(status_code=404, detail=f"VSS node '{vss_path}' not found")
+        return node.model_dump()
 
     # ---------------- Real-Time Batched WebSocket Stream ----------------
 
