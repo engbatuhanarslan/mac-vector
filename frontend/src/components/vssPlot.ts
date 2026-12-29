@@ -11,8 +11,12 @@ export function vssPlot(channel: string, row: DbcVssMapping, node: VssTreeNode) 
   const unit = node.unit!.trim();
   const factor = (factors[row.source_unit.toLowerCase()] ?? 1) / (factors[unit.toLowerCase()] ?? 1);
   const rotation = rpmUnits.includes(unit.toLowerCase());
+  const engineSpeed = row.dbc_message === 'EEC1' && row.dbc_signal === 'EngineSpeed'
+    && row.source_unit.toLowerCase() === 'rpm';
   const key = [channel, 'VSS', node.path, row.dbc_message, row.dbc_signal, row.source_unit, unit].join('.');
   const convert = ({ t, v }: SignalSamplePoint) => {
+    // J1939 SPN 190 reserves raw values above 0xFAFF, including error and unavailable.
+    if (engineSpeed && v > 0xfaff / 8) return [];
     const value = v * factor;
     if (!Number.isFinite(value) || (rotation && value < 0) ||
       (node.datatype === 'float' && Math.abs(value) > 3.4028234663852886e38) ||

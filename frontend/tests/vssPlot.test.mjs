@@ -30,3 +30,10 @@ test('converted plot units, limits and invalid samples', () => {
   assert.deepEqual(rpm.convert({ t: 0, v: 25 }), [{ t: 0, v: 1500 }]);
   for (const v of [-1, NaN, Infinity]) assert.deepEqual(rpm.convert({ t: 0, v }), []);
 });
+
+test('J1939 EEC1 reserved and unavailable values cannot spike a VSS chart', () => {
+  const plot = vssPlot('CAN2', { dbc_message: 'EEC1', dbc_signal: 'EngineSpeed', source_unit: 'rpm' },
+    { path: 'Vehicle.Powertrain.CombustionEngine.Speed', datatype: 'float', unit: 'rpm' });
+  assert.equal(plot.convert({ t: 0, v: 8031.875 }).length, 1);
+  for (const v of [8032, 8128, 8160, 8191.875]) assert.deepEqual(plot.convert({ t: 0, v }), []);
+});
