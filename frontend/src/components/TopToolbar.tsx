@@ -10,6 +10,7 @@ export type WorkspaceTab =
   | 'trace'
   | 'graphics'
   | 'candb'
+  | 'vss'
   | 'transmit'
   | 'statistics'
   | 'bus_config'
@@ -237,6 +238,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           >
             Transmit & Logging <span className="kbd-hint">⌘5</span>
           </button>
+          <button type="button" id="tab-vss"
+            className={`nav-tab ${activeTab === 'vss' ? 'active' : ''}`}
+            onClick={() => onSelectTab('vss')}>VSS Signals</button>
           <button type="button" id="tab-statistics"
             className={`nav-tab ${activeTab === 'statistics' ? 'active' : ''}`}
             onClick={() => onSelectTab('statistics')}>Bus Statistics</button>

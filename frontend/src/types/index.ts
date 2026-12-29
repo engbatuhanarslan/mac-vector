@@ -280,3 +280,20 @@ export interface LogCompareRequest {
 export interface LogCompareResponse {
   logs: LogCompareEntry[];
 }
+export interface VssTreeNode {
+  path: string;
+  name: string;
+  type: 'branch' | 'sensor' | 'actuator' | 'attribute';
+  datatype: string | null;
+  unit: string | null;
+  description: string;
+  children: VssTreeNode[];
+}
+
+// Fields used by the read-only tree from GET /api/vss/model.
+export interface VssCatalogSnapshot {
+  loaded: boolean;
+  version: string | null;
+  signal_count: number;
+  roots: VssTreeNode[];
+}

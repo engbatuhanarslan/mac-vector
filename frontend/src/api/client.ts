@@ -1,4 +1,5 @@
 import type {
+  VssCatalogSnapshot,
   ChannelConfig,
   DbcDetail,
   DbcSignalSchema,
@@ -60,6 +61,7 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getVssModel: () => apiJson<VssCatalogSnapshot>('/api/vss/model'),
   getHealth: () => apiJson<EngineStatusSnapshot & { status: string; uptime_s: number }>('/api/health'),
   getHardwareInterfaces: () => apiJson<HardwareInterfaceInfo[]>('/api/hardware/interfaces'),
   getChannels: () =>
