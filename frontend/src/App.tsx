@@ -13,9 +13,39 @@ import {
   pickSignalColor,
 } from './components/GraphicsWindow';
 import {
-  loadSignalColorOverrides, saveGraphicsSettings,
+  adaptGraphicsSettingsForTheme,
+  DEFAULT_GRAPHICS_SETTINGS,
+  loadGraphicsSettings,
+  loadSignalColorOverrides,
+  saveGraphicsSettings,
   saveSignalColorOverrides,
+  type GraphicsDisplaySettings,
 } from './components/graphicsConfig';
+import {
+  getDefaultTraceColumns,
+  loadTraceColumns,
+  saveTraceColumns,
+  type TraceColumnState,
+  type TraceSortDirection,
+  type TraceSortField,
+} from './components/traceConfig';
+import {
+  closeViewById,
+  createGraphicsView,
+  createInitialGraphicsViewCollection,
+  createInitialTraceViewCollection,
+  createTraceView,
+  DEFAULT_GRAPHICS_VIEW_PREFIX,
+  DEFAULT_TRACE_VIEW_PREFIX,
+  getActiveView,
+  renameViewById,
+  selectViewById,
+  shouldShowViewSublist,
+  updateViewById,
+  type GraphicsViewState,
+  type TraceViewState,
+  type ViewCollectionState,
+} from './utils/workspaceViews';
 import { type WorkspaceTab } from './components/TopToolbar';
 import { PulseSidebar } from './components/PulseSidebar';
 import { PulseHeader } from './components/PulseHeader';
@@ -33,7 +63,7 @@ import {
   type PulseTheme,
 } from './utils/pulseTheme';
 import { ProjectControls } from './components/ProjectControls';
-import { initialFilters, TraceWindow, type OverwriteEntry } from './components/TraceWindow';
+import { TraceWindow, type OverwriteEntry, type TraceFilters } from './components/TraceWindow';
 import { TransmitReplay } from './components/TransmitReplay';
 import type {
   CanFrameRecord,
@@ -80,7 +110,6 @@ export const App: React.FC = () => {
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
     loadCollapsedFlag(RAIL_COLLAPSED_KEY)
   );
-  const [graphicsWindowSec, setGraphicsWindowSec] = useState<number>(15);
   const [activity, setActivity] = useState<ActivityEvent[]>(() => [
     {
       id: 'init-ready',
@@ -143,24 +172,31 @@ export const App: React.FC = () => {
 
   const [scrollFrames, setScrollFrames] = useState<CanFrameRecord[]>([]);
   const [overwriteMap, setOverwriteMap] = useState<Map<string, OverwriteEntry>>(new Map());
-  const [traceDisplayMode, setTraceDisplayMode] = useState<'overwrite' | 'scroll'>(() => {
+  const [traceViewCollection, setTraceViewCollection] = useState<
+    ViewCollectionState<TraceViewState>
+  >(() => {
+    let savedMode: 'overwrite' | 'scroll' = 'overwrite';
     try {
       const saved = window.localStorage.getItem('macvector.traceDisplayMode');
-      if (saved === 'scroll' || saved === 'overwrite') return saved;
+      if (saved === 'scroll' || saved === 'overwrite') savedMode = saved;
     } catch {
       // ignore storage errors
     }
-    return 'overwrite';
+    return createInitialTraceViewCollection({
+      displayMode: savedMode,
+      columns: loadTraceColumns(),
+    });
   });
-  const [traceFilters, setTraceFilters] = useState(initialFilters);
+  const activeTraceView = useMemo(
+    () => getActiveView(traceViewCollection),
+    [traceViewCollection]
+  );
   const [projectEpoch, setProjectEpoch] = useState(0);
   const watchTrace = activeTab === 'trace' || activeTab === 'split_trace_graphics';
   const statistics = useBusStatistics(activeTab === 'statistics' ||
-    (watchTrace && status.running && !status.replaying && traceDisplayMode === 'overwrite'),
+    (watchTrace && status.running && !status.replaying && activeTraceView.displayMode === 'overwrite'),
     status.running, projectEpoch);
   const alerts = useMemo(() => timingAlerts(statistics.snapshot.messages), [statistics.snapshot]);
-  const [traceFilterText, setTraceFilterText] = useState('');
-  const [traceChannelFilter, setTraceChannelFilter] = useState('ALL');
   const signalBuffersRef = useRef<Map<string, SignalSamplePoint[]>>(new Map());
   const activeSignalsTrackerRef = useRef<Map<string, ActiveSignalTrackerEntry>>(new Map());
   const [activeCatalogSignals, setActiveCatalogSignals] = useState<ActiveCatalogSignal[]>([]);
@@ -346,34 +382,71 @@ export const App: React.FC = () => {
 
   const signalColorOverridesRef = useRef<Record<string, string>>(loadSignalColorOverrides());
 
-  const [plottedSignals, setPlottedSignals] = useState<PlottedSignalConfig[]>(() => {
+  const [graphicsViewCollection, setGraphicsViewCollection] = useState<
+    ViewCollectionState<GraphicsViewState>
+  >(() => {
     const savedColors = signalColorOverridesRef.current;
-    return [
-      {
-        key: 'CAN1.Inverter_Status.MotorRPM',
-        label: 'CAN1 · MotorRPM',
-        unit: 'rpm',
-        color: savedColors['CAN1.Inverter_Status.MotorRPM'] || pickSignalColor(0),
-        axis: 'Y1',
-        pane: 1,
-        visible: true,
-      },
-      {
-        key: 'CAN2.EEC1.EngineSpeed',
-        label: 'CAN2 · EngineSpeed',
-        unit: 'rpm',
-        color: savedColors['CAN2.EEC1.EngineSpeed'] || pickSignalColor(1),
-        axis: 'Y2',
-        pane: 2,
-        visible: true,
-      },
-    ];
+    return createInitialGraphicsViewCollection({
+      initialSignals: [
+        {
+          key: 'CAN1.Inverter_Status.MotorRPM',
+          label: 'CAN1 · MotorRPM',
+          unit: 'rpm',
+          color: savedColors['CAN1.Inverter_Status.MotorRPM'] || pickSignalColor(0),
+          axis: 'Y1',
+          pane: 1,
+          visible: true,
+        },
+        {
+          key: 'CAN2.EEC1.EngineSpeed',
+          label: 'CAN2 · EngineSpeed',
+          unit: 'rpm',
+          color: savedColors['CAN2.EEC1.EngineSpeed'] || pickSignalColor(1),
+          axis: 'Y2',
+          pane: 2,
+          visible: true,
+        },
+      ],
+      settings: adaptGraphicsSettingsForTheme(loadGraphicsSettings(), loadPulseTheme()),
+      timeWindowSec: 15,
+    });
   });
+
+  const activeGraphicsView = useMemo(
+    () => getActiveView(graphicsViewCollection),
+    [graphicsViewCollection]
+  );
+
+  // Adapt untouched default oscilloscope colors across all plot views on theme switch
+  useEffect(() => {
+    setGraphicsViewCollection((prev) => {
+      let changed = false;
+      const views = prev.views.map((view) => {
+        const adapted = adaptGraphicsSettingsForTheme(view.settings, theme);
+        if (adapted === view.settings) return view;
+        changed = true;
+        return { ...view, settings: adapted };
+      });
+      return changed ? { ...prev, views } : prev;
+    });
+  }, [theme]);
+
+  const plottedSignals = activeGraphicsView.selectedSignals;
 
   const plottedSignalKeys = useMemo(
     () => new Set(plottedSignals.map((s) => s.key)),
     [plottedSignals]
   );
+
+  const allPlottedSignalKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const view of graphicsViewCollection.views) {
+      for (const sig of view.selectedSignals) {
+        keys.add(sig.key);
+      }
+    }
+    return keys;
+  }, [graphicsViewCollection.views]);
 
   const mappedPlots = useRef(new Map<string, ReturnType<typeof vssPlot>>());
   useEffect(() => {
@@ -382,25 +455,300 @@ export const App: React.FC = () => {
     const removed = new Set<string>();
     for (const [key, plot] of mappedPlots.current) {
       const db = sources.find(s => s.message === plot.row.dbc_message && s.signal === plot.row.dbc_signal);
-      if (plottedSignalKeys.has(key) && vssMappings.includes(plot.row) && db &&
+      if (allPlottedSignalKeys.has(key) && vssMappings.includes(plot.row) && db &&
           channels[plot.channel]?.dbc_ids.includes(db.dbcId) &&
           !mappingError(plot.row, sources, [plot.node], [])) continue;
       mappedPlots.current.delete(key);
       signalBuffersRef.current.delete(key);
       removed.add(key);
     }
-    if (removed.size) setPlottedSignals(prev => prev.filter(s => !removed.has(s.key)));
-  }, [plottedSignalKeys, vssMappings, dbcDetails, channels]);
+    if (removed.size) {
+      setGraphicsViewCollection((prev) => ({
+        ...prev,
+        views: prev.views.map((view) => ({
+          ...view,
+          selectedSignals: view.selectedSignals.filter((s) => !removed.has(s.key)),
+        })),
+      }));
+    }
+  }, [allPlottedSignalKeys, vssMappings, dbcDetails, channels]);
 
   const [wsConnected, setWsConnected] = useState<boolean>(false);
 
+  const updateActiveTraceView = useCallback((updater: (view: TraceViewState) => TraceViewState) => {
+    setTraceViewCollection((prev) => updateViewById(prev, prev.activeId, updater));
+  }, []);
+
+  const updateActiveGraphicsView = useCallback(
+    (updater: (view: GraphicsViewState) => GraphicsViewState) => {
+      setGraphicsViewCollection((prev) => updateViewById(prev, prev.activeId, updater));
+    },
+    []
+  );
+
+  const setActivePlottedSignals = useCallback(
+    (updater: (prev: PlottedSignalConfig[]) => PlottedSignalConfig[]) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        selectedSignals: updater(view.selectedSignals),
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
   const handleChangeTraceDisplayMode = useCallback((mode: 'overwrite' | 'scroll') => {
-    setTraceDisplayMode(mode);
-    try {
-      window.localStorage.setItem('macvector.traceDisplayMode', mode);
-    } catch {
-      // ignore storage errors
-    }
+    setTraceViewCollection((prev) => {
+      const isPrimary = prev.views[0]?.id === prev.activeId;
+      if (isPrimary) {
+        try {
+          window.localStorage.setItem('macvector.traceDisplayMode', mode);
+        } catch {
+          // ignore storage errors
+        }
+      }
+      return updateViewById(prev, prev.activeId, (view) => ({ ...view, displayMode: mode }));
+    });
+  }, []);
+
+  const handleChangeTraceFilters = useCallback(
+    (nextOrUpdater: React.SetStateAction<TraceFilters>) => {
+      updateActiveTraceView((view) => ({
+        ...view,
+        filters:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.filters) : nextOrUpdater,
+      }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeTraceFilterText = useCallback(
+    (text: string) => {
+      updateActiveTraceView((view) => ({ ...view, filterText: text }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeTraceChannelFilter = useCallback(
+    (channel: string) => {
+      updateActiveTraceView((view) => ({ ...view, channelFilter: channel }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeTraceColumns = useCallback(
+    (nextOrUpdater: React.SetStateAction<TraceColumnState[]>) => {
+      setTraceViewCollection((prev) => {
+        const isPrimary = prev.views[0]?.id === prev.activeId;
+        return updateViewById(prev, prev.activeId, (view) => {
+          const nextCols =
+            typeof nextOrUpdater === 'function' ? nextOrUpdater(view.columns) : nextOrUpdater;
+          if (isPrimary) {
+            saveTraceColumns(nextCols);
+          }
+          return { ...view, columns: nextCols };
+        });
+      });
+    },
+    []
+  );
+
+  const handleChangeTraceSortField = useCallback(
+    (nextOrUpdater: React.SetStateAction<TraceSortField>) => {
+      updateActiveTraceView((view) => ({
+        ...view,
+        sortField:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.sortField) : nextOrUpdater,
+      }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeTraceSortDir = useCallback(
+    (nextOrUpdater: React.SetStateAction<TraceSortDirection>) => {
+      updateActiveTraceView((view) => ({
+        ...view,
+        sortDir:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.sortDir) : nextOrUpdater,
+      }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeTraceIdFormat = useCallback(
+    (nextOrUpdater: React.SetStateAction<'hex' | 'dec'>) => {
+      updateActiveTraceView((view) => ({
+        ...view,
+        idFormat:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.idFormat) : nextOrUpdater,
+      }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeTraceTimeFormat = useCallback(
+    (nextOrUpdater: React.SetStateAction<'rel' | 'abs' | 'dt'>) => {
+      updateActiveTraceView((view) => ({
+        ...view,
+        timeFormat:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.timeFormat) : nextOrUpdater,
+      }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeTraceShowAscii = useCallback(
+    (nextOrUpdater: React.SetStateAction<boolean>) => {
+      updateActiveTraceView((view) => ({
+        ...view,
+        showAscii:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.showAscii) : nextOrUpdater,
+      }));
+    },
+    [updateActiveTraceView]
+  );
+
+  const handleChangeGraphicsTimeWindow = useCallback(
+    (nextOrUpdater: React.SetStateAction<number>) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        timeWindowSec:
+          typeof nextOrUpdater === 'function'
+            ? nextOrUpdater(view.timeWindowSec)
+            : nextOrUpdater,
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsPanOffset = useCallback(
+    (nextOrUpdater: React.SetStateAction<number>) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        panOffsetSec:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.panOffsetSec) : nextOrUpdater,
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsPaused = useCallback(
+    (nextOrUpdater: React.SetStateAction<boolean>) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        paused: typeof nextOrUpdater === 'function' ? nextOrUpdater(view.paused) : nextOrUpdater,
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsAutoScale = useCallback(
+    (nextOrUpdater: React.SetStateAction<boolean>) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        autoScale:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.autoScale) : nextOrUpdater,
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsCursorsEnabled = useCallback(
+    (nextOrUpdater: React.SetStateAction<boolean>) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        cursorsEnabled:
+          typeof nextOrUpdater === 'function'
+            ? nextOrUpdater(view.cursorsEnabled)
+            : nextOrUpdater,
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsCursorA = useCallback(
+    (nextOrUpdater: React.SetStateAction<number>) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        cursorAPct:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.cursorAPct) : nextOrUpdater,
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsCursorB = useCallback(
+    (nextOrUpdater: React.SetStateAction<number>) => {
+      updateActiveGraphicsView((view) => ({
+        ...view,
+        cursorBPct:
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(view.cursorBPct) : nextOrUpdater,
+      }));
+    },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsDisplaySettings = useCallback((next: GraphicsDisplaySettings) => {
+    setGraphicsViewCollection((prev) => {
+      const isPrimary = prev.views[0]?.id === prev.activeId;
+      if (isPrimary) {
+        saveGraphicsSettings(next);
+      }
+      return updateViewById(prev, prev.activeId, (view) => ({ ...view, settings: next }));
+    });
+  }, []);
+
+  const handleCreateTraceView = useCallback(() => {
+    setTraceViewCollection((prev) =>
+      createTraceView(prev, {
+        displayMode: 'overwrite',
+        columns: getDefaultTraceColumns(),
+      })
+    );
+    setActiveTab('trace');
+  }, []);
+
+  const handleSelectTraceView = useCallback((id: string) => {
+    setTraceViewCollection((prev) => selectViewById(prev, id));
+    setActiveTab('trace');
+  }, []);
+
+  const handleSelectTraceViewInPlace = useCallback((id: string) => {
+    setTraceViewCollection((prev) => selectViewById(prev, id));
+  }, []);
+
+  const handleRenameTraceView = useCallback((id: string, name: string) => {
+    setTraceViewCollection((prev) => renameViewById(prev, id, name));
+  }, []);
+
+  const handleCloseTraceView = useCallback((id: string) => {
+    setTraceViewCollection((prev) => closeViewById(prev, id));
+  }, []);
+
+  const handleCreateGraphicsView = useCallback(() => {
+    setGraphicsViewCollection((prev) =>
+      createGraphicsView(prev, {
+        settings: adaptGraphicsSettingsForTheme(DEFAULT_GRAPHICS_SETTINGS, theme),
+        timeWindowSec: 15,
+      })
+    );
+    setActiveTab('graphics');
+  }, [theme]);
+
+  const handleSelectGraphicsView = useCallback((id: string) => {
+    setGraphicsViewCollection((prev) => selectViewById(prev, id));
+    setActiveTab('graphics');
+  }, []);
+
+  const handleSelectGraphicsViewInPlace = useCallback((id: string) => {
+    setGraphicsViewCollection((prev) => selectViewById(prev, id));
+  }, []);
+
+  const handleRenameGraphicsView = useCallback((id: string, name: string) => {
+    setGraphicsViewCollection((prev) => renameViewById(prev, id, name));
+  }, []);
+
+  const handleCloseGraphicsView = useCallback((id: string) => {
+    setGraphicsViewCollection((prev) => closeViewById(prev, id));
   }, []);
 
   const loadInitialMetadata = useCallback(async () => {
@@ -841,35 +1189,38 @@ export const App: React.FC = () => {
     shortcutDbcInputRef.current?.click();
   }, [handleUploadDbc]);
 
-  const handleTogglePlotSignal = useCallback((key: string, unit = '') => {
-    setPlottedSignals((prev) => {
-      const exists = prev.some((s) => s.key === key);
-      if (exists) {
-        return prev.filter((s) => s.key !== key);
-      }
-      const parts = key.split('.');
-      const shortLabel = `${parts[0]} · ${parts[parts.length - 1]}`;
-      const nextAxis: 'Y1' | 'Y2' = prev.length % 2 === 0 ? 'Y1' : 'Y2';
-      const maxPane = prev.reduce((acc, s, i) => Math.max(acc, s.pane ?? i + 1), 0);
-      const savedColor = signalColorOverridesRef.current[key];
-      return [
-        ...prev,
-        {
-          key,
-          label: shortLabel,
-          unit,
-          color: savedColor || pickSignalColor(prev.length),
-          axis: nextAxis,
-          pane: maxPane + 1,
-          visible: true,
-        },
-      ];
-    });
-  }, []);
+  const handleTogglePlotSignal = useCallback(
+    (key: string, unit = '') => {
+      setActivePlottedSignals((prev) => {
+        const exists = prev.some((s) => s.key === key);
+        if (exists) {
+          return prev.filter((s) => s.key !== key);
+        }
+        const parts = key.split('.');
+        const shortLabel = `${parts[0]} · ${parts[parts.length - 1]}`;
+        const nextAxis: 'Y1' | 'Y2' = prev.length % 2 === 0 ? 'Y1' : 'Y2';
+        const maxPane = prev.reduce((acc, s, i) => Math.max(acc, s.pane ?? i + 1), 0);
+        const savedColor = signalColorOverridesRef.current[key];
+        return [
+          ...prev,
+          {
+            key,
+            label: shortLabel,
+            unit,
+            color: savedColor || pickSignalColor(prev.length),
+            axis: nextAxis,
+            pane: maxPane + 1,
+            visible: true,
+          },
+        ];
+      });
+    },
+    [setActivePlottedSignals]
+  );
 
   const handlePlotFromTrace = useCallback(
     (key: string, unit = '', label?: string) => {
-      setPlottedSignals((prev) => {
+      setActivePlottedSignals((prev) => {
         if (prev.some((s) => s.key === key)) {
           return prev.map((s) =>
             s.key === key ? { ...s, visible: true, unit: s.unit || unit } : s
@@ -895,88 +1246,113 @@ export const App: React.FC = () => {
         setActiveTab('split_trace_graphics');
       }
     },
-    [activeTab]
+    [activeTab, setActivePlottedSignals]
   );
 
-  const handleChangePlotAxis = useCallback((key: string, axis: 'Y1' | 'Y2') => {
-    setPlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, axis } : s)));
-  }, []);
+  const handleChangePlotAxis = useCallback(
+    (key: string, axis: 'Y1' | 'Y2') => {
+      setActivePlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, axis } : s)));
+    },
+    [setActivePlottedSignals]
+  );
 
-  const handleChangePlotColor = useCallback((key: string, color: string) => {
-    signalColorOverridesRef.current = {
-      ...signalColorOverridesRef.current,
-      [key]: color,
-    };
-    saveSignalColorOverrides(signalColorOverridesRef.current);
-    setPlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, color } : s)));
-  }, []);
+  const handleChangePlotColor = useCallback(
+    (key: string, color: string) => {
+      signalColorOverridesRef.current = {
+        ...signalColorOverridesRef.current,
+        [key]: color,
+      };
+      saveSignalColorOverrides(signalColorOverridesRef.current);
+      setActivePlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, color } : s)));
+    },
+    [setActivePlottedSignals]
+  );
 
-  const handleTogglePlotVisible = useCallback((key: string) => {
-    setPlottedSignals((prev) =>
-      prev.map((s) => (s.key === key ? { ...s, visible: s.visible === false ? true : false } : s))
-    );
-  }, []);
+  const handleTogglePlotVisible = useCallback(
+    (key: string) => {
+      setActivePlottedSignals((prev) =>
+        prev.map((s) => (s.key === key ? { ...s, visible: s.visible === false ? true : false } : s))
+      );
+    },
+    [setActivePlottedSignals]
+  );
 
   const handleChangePlotYBounds = useCallback(
     (key: string, yMin: number | null, yMax: number | null) => {
-      setPlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, yMin, yMax } : s)));
+      setActivePlottedSignals((prev) => prev.map((s) => (s.key === key ? { ...s, yMin, yMax } : s)));
     },
-    []
+    [setActivePlottedSignals]
   );
 
-  const handleReorderPlotSignal = useCallback((key: string, delta: -1 | 1) => {
-    setPlottedSignals((prev) => {
-      const idx = prev.findIndex((s) => s.key === key);
-      if (idx < 0) return prev;
-      const targetIdx = idx + delta;
-      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
-      const next = [...prev];
-      const [moved] = next.splice(idx, 1);
-      next.splice(targetIdx, 0, moved);
-      return next;
-    });
-  }, []);
+  const handleReorderPlotSignal = useCallback(
+    (key: string, delta: -1 | 1) => {
+      setActivePlottedSignals((prev) => {
+        const idx = prev.findIndex((s) => s.key === key);
+        if (idx < 0) return prev;
+        const targetIdx = idx + delta;
+        if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(idx, 1);
+        next.splice(targetIdx, 0, moved);
+        return next;
+      });
+    },
+    [setActivePlottedSignals]
+  );
 
-  const handleSoloPlotSignal = useCallback((key: string) => {
-    setPlottedSignals((prev) => {
-      const visibleOnes = prev.filter((s) => s.visible !== false);
-      const isAlreadySolo = visibleOnes.length === 1 && visibleOnes[0].key === key;
-      if (isAlreadySolo) {
-        return prev.map((s) => ({ ...s, visible: true }));
-      }
-      return prev.map((s) => ({ ...s, visible: s.key === key }));
-    });
-  }, []);
+  const handleSoloPlotSignal = useCallback(
+    (key: string) => {
+      setActivePlottedSignals((prev) => {
+        const visibleOnes = prev.filter((s) => s.visible !== false);
+        const isAlreadySolo = visibleOnes.length === 1 && visibleOnes[0].key === key;
+        if (isAlreadySolo) {
+          return prev.map((s) => ({ ...s, visible: true }));
+        }
+        return prev.map((s) => ({ ...s, visible: s.key === key }));
+      });
+    },
+    [setActivePlottedSignals]
+  );
 
-  const handleChangePlotPane = useCallback((key: string, pane: number) => {
-    setPlottedSignals((prev) =>
-      prev.map((s, idx) =>
-        s.key === key ? { ...s, pane: Math.max(1, Math.round(pane)) } : { ...s, pane: s.pane ?? idx + 1 }
-      )
-    );
-  }, []);
+  const handleChangePlotPane = useCallback(
+    (key: string, pane: number) => {
+      setActivePlottedSignals((prev) =>
+        prev.map((s, idx) =>
+          s.key === key
+            ? { ...s, pane: Math.max(1, Math.round(pane)) }
+            : { ...s, pane: s.pane ?? idx + 1 }
+        )
+      );
+    },
+    [setActivePlottedSignals]
+  );
 
-  const handleSeparatePlotSignal = useCallback((key: string, fromOverlay = false) => {
-    setPlottedSignals((prev) => {
-      if (fromOverlay) {
-        return prev.map((s) => ({
+  const handleSeparatePlotSignal = useCallback(
+    (key: string, fromOverlay = false) => {
+      setActivePlottedSignals((prev) => {
+        if (fromOverlay) {
+          return prev.map((s) => ({
+            ...s,
+            pane: s.key === key ? 2 : 1,
+            visible: true,
+          }));
+        }
+        const normalized = prev.map((s, idx) => ({
           ...s,
-          pane: s.key === key ? 2 : 1,
-          visible: true,
+          pane: s.pane && s.pane >= 1 ? s.pane : idx + 1,
         }));
-      }
-      const normalized = prev.map((s, idx) => ({
-        ...s,
-        pane: s.pane && s.pane >= 1 ? s.pane : idx + 1,
-      }));
-      const maxPane = normalized.reduce((acc, s) => Math.max(acc, s.pane), 1);
-      return normalized.map((s) => (s.key === key ? { ...s, pane: maxPane + 1, visible: true } : s));
-    });
-  }, []);
+        const maxPane = normalized.reduce((acc, s) => Math.max(acc, s.pane), 1);
+        return normalized.map((s) =>
+          s.key === key ? { ...s, pane: maxPane + 1, visible: true } : s
+        );
+      });
+    },
+    [setActivePlottedSignals]
+  );
 
   const handleClearPlottedSignals = useCallback(() => {
-    setPlottedSignals([]);
-  }, []);
+    setActivePlottedSignals(() => []);
+  }, [setActivePlottedSignals]);
 
   // macOS Keyboard Shortcuts & Electron Native Menu Bar Commands
   useEffect(() => {
@@ -1064,6 +1440,60 @@ export const App: React.FC = () => {
     prevRecordingRef.current = status.recording;
   }, [status.recording, status.recording_file, pushActivity]);
 
+  const traceViewSummaries = useMemo(
+    () =>
+      traceViewCollection.views.map((view) => ({
+        id: view.id,
+        name: view.name,
+      })),
+    [traceViewCollection.views]
+  );
+
+  const graphicsViewSummaries = useMemo(
+    () =>
+      graphicsViewCollection.views.map((view) => ({
+        id: view.id,
+        name: view.name,
+        count: view.selectedSignals.length,
+      })),
+    [graphicsViewCollection.views]
+  );
+
+  const allPlottedSignalsByKey = useMemo(() => {
+    const map = new Map<string, PlottedSignalConfig>();
+    for (const view of graphicsViewCollection.views) {
+      for (const sig of view.selectedSignals) {
+        if (!map.has(sig.key)) map.set(sig.key, sig);
+      }
+    }
+    return map;
+  }, [graphicsViewCollection.views]);
+
+  const showTraceViewName = shouldShowViewSublist(
+    traceViewCollection.views,
+    `${DEFAULT_TRACE_VIEW_PREFIX} 1`
+  );
+  const showGraphicsViewName = shouldShowViewSublist(
+    graphicsViewCollection.views,
+    `${DEFAULT_GRAPHICS_VIEW_PREFIX} 1`
+  );
+  const compactBadgeName = (name: string) =>
+    name.length > 20 ? `${name.slice(0, 19).trimEnd()}…` : name;
+  const headerActiveViewBadge =
+    activeTab === 'trace'
+      ? showTraceViewName
+        ? activeTraceView.name
+        : undefined
+      : activeTab === 'graphics'
+      ? showGraphicsViewName
+        ? activeGraphicsView.name
+        : undefined
+      : activeTab === 'split_trace_graphics'
+      ? showTraceViewName || showGraphicsViewName
+        ? `${compactBadgeName(activeTraceView.name)} + ${compactBadgeName(activeGraphicsView.name)}`
+        : undefined
+      : undefined;
+
   return (
     <div
       data-macvector-workspace="ready"
@@ -1099,8 +1529,8 @@ export const App: React.FC = () => {
         onOpenDbc={() => void handleOpenDbcShortcut()}
         onClearBuffers={handleClearBuffers}
         searchInputRef={sidebarSearchRef}
-        searchValue={traceFilterText}
-        onSearchChange={setTraceFilterText}
+        searchValue={activeTraceView.filterText}
+        onSearchChange={handleChangeTraceFilterText}
         onSearchSubmit={() => {
           if (activeTab !== 'trace' && activeTab !== 'split_trace_graphics') {
             setActiveTab('trace');
@@ -1109,11 +1539,11 @@ export const App: React.FC = () => {
         projectControls={
           <ProjectControls
             view={{
-              plots: plottedSignals,
-              display: traceDisplayMode,
-              query: traceFilterText,
-              channel: traceChannelFilter,
-              filters: traceFilters,
+              plots: activeGraphicsView.selectedSignals,
+              display: activeTraceView.displayMode,
+              query: activeTraceView.filterText,
+              channel: activeTraceView.channelFilter,
+              filters: activeTraceView.filters,
             }}
             status={status}
             restore={(session, view) => {
@@ -1126,11 +1556,15 @@ export const App: React.FC = () => {
               setDbcDetails(session.details);
               setFocusedDbcId(session.databases[0]?.dbc_id ?? null);
               handleChangeTraceDisplayMode(view.display);
-              setTraceChannelFilter(view.channel);
-              setTraceFilterText(view.query);
-              setTraceFilters(view.filters);
+              handleChangeTraceChannelFilter(view.channel);
+              handleChangeTraceFilterText(view.query);
+              handleChangeTraceFilters(view.filters);
               saveGraphicsSettings(view.graphics);
-              setPlottedSignals(view.plots);
+              updateActiveGraphicsView((curr) => ({
+                ...curr,
+                selectedSignals: view.plots,
+                settings: adaptGraphicsSettingsForTheme(view.graphics, theme),
+              }));
               setProjectEpoch((n) => n + 1);
               setActiveTab('bus_config');
               pushActivity('ok', 'Project restored');
@@ -1142,11 +1576,24 @@ export const App: React.FC = () => {
         timingAlertCount={alerts.size}
         errorFrameCount={errorFrameCount}
         dbcCount={dbcs.length}
+        traceViews={traceViewSummaries}
+        activeTraceViewId={activeTraceView.id}
+        onSelectTraceView={handleSelectTraceView}
+        onCreateTraceView={handleCreateTraceView}
+        onRenameTraceView={handleRenameTraceView}
+        onCloseTraceView={handleCloseTraceView}
+        graphicsViews={graphicsViewSummaries}
+        activeGraphicsViewId={activeGraphicsView.id}
+        onSelectGraphicsView={handleSelectGraphicsView}
+        onCreateGraphicsView={handleCreateGraphicsView}
+        onRenameGraphicsView={handleRenameGraphicsView}
+        onCloseGraphicsView={handleCloseGraphicsView}
       />
 
       <div className="pulse-center">
         <PulseHeader
           activeTab={activeTab}
+          activeViewBadge={headerActiveViewBadge}
           status={status}
           onToggleMeasurement={handleToggleMeasurement}
           onClearBuffers={handleClearBuffers}
@@ -1154,8 +1601,8 @@ export const App: React.FC = () => {
             setInterfaces(await api.getHardwareInterfaces());
             pushActivity('info', 'Refreshed hardware interfaces');
           }}
-          graphicsWindowSec={graphicsWindowSec}
-          onChangeGraphicsWindowSec={setGraphicsWindowSec}
+          graphicsWindowSec={activeGraphicsView.timeWindowSec}
+          onChangeGraphicsWindowSec={handleChangeGraphicsTimeWindow}
           activeLimitAlertCount={activeLimitAlertCount}
           timingAlertCount={alerts.size}
           alarmsMuted={alarmsMuted}
@@ -1193,7 +1640,7 @@ export const App: React.FC = () => {
               >
                 <strong>⚠ SIGNAL LIMIT ALERT ({visibleWorkspaceAlerts.length}):</strong>
                 {visibleWorkspaceAlerts.map((b) => {
-                  const sigMeta = plottedSignals.find((s) => s.key === b.key);
+                  const sigMeta = allPlottedSignalsByKey.get(b.key);
                   const unit = sigMeta?.unit ? ` ${sigMeta.unit}` : '';
                   if (b.breached) {
                     return (
@@ -1240,15 +1687,31 @@ export const App: React.FC = () => {
 
         {activeTab === 'trace' && (
           <TraceWindow
-            alerts={alerts} filters={traceFilters} setFilters={setTraceFilters}
+            key={activeTraceView.id}
+            alerts={alerts}
+            filters={activeTraceView.filters}
+            setFilters={handleChangeTraceFilters}
             scrollFrames={scrollFrames}
             overwriteMap={overwriteMap}
-            displayMode={traceDisplayMode}
+            displayMode={activeTraceView.displayMode}
             onChangeDisplayMode={handleChangeTraceDisplayMode}
-            filterText={traceFilterText}
-            onChangeFilterText={setTraceFilterText}
-            channelFilter={traceChannelFilter}
-            onChangeChannelFilter={setTraceChannelFilter}
+            filterText={activeTraceView.filterText}
+            onChangeFilterText={handleChangeTraceFilterText}
+            channelFilter={activeTraceView.channelFilter}
+            onChangeChannelFilter={handleChangeTraceChannelFilter}
+            columns={activeTraceView.columns}
+            onChangeColumns={handleChangeTraceColumns}
+            sortField={activeTraceView.sortField}
+            onChangeSortField={handleChangeTraceSortField}
+            sortDir={activeTraceView.sortDir}
+            onChangeSortDir={handleChangeTraceSortDir}
+            idFormat={activeTraceView.idFormat}
+            onChangeIdFormat={handleChangeTraceIdFormat}
+            timeFormat={activeTraceView.timeFormat}
+            onChangeTimeFormat={handleChangeTraceTimeFormat}
+            showAscii={activeTraceView.showAscii}
+            onChangeShowAscii={handleChangeTraceShowAscii}
+            viewTitle={showTraceViewName ? activeTraceView.name : undefined}
             onPlotSignal={handlePlotFromTrace}
             plottedSignalKeys={plottedSignalKeys}
           />
@@ -1256,6 +1719,7 @@ export const App: React.FC = () => {
 
         {activeTab === 'graphics' && (
           <GraphicsWindow
+            key={activeGraphicsView.id}
             signalBuffersRef={signalBuffersRef}
             bufferSessionEpoch={bufferSessionEpoch}
             availableSignals={activeCatalogSignals}
@@ -1275,7 +1739,7 @@ export const App: React.FC = () => {
             channels={channels}
             status={status}
             wsConnected={wsConnected}
-            selectedSignals={plottedSignals}
+            selectedSignals={activeGraphicsView.selectedSignals}
             onToggleSignal={handleTogglePlotSignal}
             onChangeAxis={handleChangePlotAxis}
             onChangeColor={handleChangePlotColor}
@@ -1286,8 +1750,23 @@ export const App: React.FC = () => {
             onChangePane={handleChangePlotPane}
             onSeparateSignal={handleSeparatePlotSignal}
             onClearSignals={handleClearPlottedSignals}
-            timeWindowSec={graphicsWindowSec}
-            onChangeTimeWindowSec={setGraphicsWindowSec}
+            timeWindowSec={activeGraphicsView.timeWindowSec}
+            onChangeTimeWindowSec={handleChangeGraphicsTimeWindow}
+            panOffsetSec={activeGraphicsView.panOffsetSec}
+            onChangePanOffsetSec={handleChangeGraphicsPanOffset}
+            paused={activeGraphicsView.paused}
+            onChangePaused={handleChangeGraphicsPaused}
+            autoScale={activeGraphicsView.autoScale}
+            onChangeAutoScale={handleChangeGraphicsAutoScale}
+            cursorsEnabled={activeGraphicsView.cursorsEnabled}
+            onChangeCursorsEnabled={handleChangeGraphicsCursorsEnabled}
+            cursorAPct={activeGraphicsView.cursorAPct}
+            onChangeCursorAPct={handleChangeGraphicsCursorA}
+            cursorBPct={activeGraphicsView.cursorBPct}
+            onChangeCursorBPct={handleChangeGraphicsCursorB}
+            displaySettings={activeGraphicsView.settings}
+            onChangeDisplaySettings={handleChangeGraphicsDisplaySettings}
+            viewTitle={showGraphicsViewName ? activeGraphicsView.name : undefined}
             theme={theme}
           />
         )}
@@ -1296,21 +1775,41 @@ export const App: React.FC = () => {
           <ResizableSplitPane
             left={
               <TraceWindow
-                alerts={alerts} filters={traceFilters} setFilters={setTraceFilters}
+                key={activeTraceView.id}
+                alerts={alerts}
+                filters={activeTraceView.filters}
+                setFilters={handleChangeTraceFilters}
                 scrollFrames={scrollFrames}
                 overwriteMap={overwriteMap}
-                displayMode={traceDisplayMode}
+                displayMode={activeTraceView.displayMode}
                 onChangeDisplayMode={handleChangeTraceDisplayMode}
-                filterText={traceFilterText}
-                onChangeFilterText={setTraceFilterText}
-                channelFilter={traceChannelFilter}
-                onChangeChannelFilter={setTraceChannelFilter}
+                filterText={activeTraceView.filterText}
+                onChangeFilterText={handleChangeTraceFilterText}
+                channelFilter={activeTraceView.channelFilter}
+                onChangeChannelFilter={handleChangeTraceChannelFilter}
+                columns={activeTraceView.columns}
+                onChangeColumns={handleChangeTraceColumns}
+                sortField={activeTraceView.sortField}
+                onChangeSortField={handleChangeTraceSortField}
+                sortDir={activeTraceView.sortDir}
+                onChangeSortDir={handleChangeTraceSortDir}
+                idFormat={activeTraceView.idFormat}
+                onChangeIdFormat={handleChangeTraceIdFormat}
+                timeFormat={activeTraceView.timeFormat}
+                onChangeTimeFormat={handleChangeTraceTimeFormat}
+                showAscii={activeTraceView.showAscii}
+                onChangeShowAscii={handleChangeTraceShowAscii}
+                viewTitle={showTraceViewName ? activeTraceView.name : undefined}
+                viewOptions={traceViewSummaries}
+                activeViewId={activeTraceView.id}
+                onSelectView={handleSelectTraceViewInPlace}
                 onPlotSignal={handlePlotFromTrace}
                 plottedSignalKeys={plottedSignalKeys}
               />
             }
             right={
               <GraphicsWindow
+                key={activeGraphicsView.id}
                 signalBuffersRef={signalBuffersRef}
                 bufferSessionEpoch={bufferSessionEpoch}
                 availableSignals={activeCatalogSignals}
@@ -1330,7 +1829,7 @@ export const App: React.FC = () => {
                 channels={channels}
                 status={status}
                 wsConnected={wsConnected}
-                selectedSignals={plottedSignals}
+                selectedSignals={activeGraphicsView.selectedSignals}
                 onToggleSignal={handleTogglePlotSignal}
                 onChangeAxis={handleChangePlotAxis}
                 onChangeColor={handleChangePlotColor}
@@ -1341,8 +1840,26 @@ export const App: React.FC = () => {
                 onChangePane={handleChangePlotPane}
                 onSeparateSignal={handleSeparatePlotSignal}
                 onClearSignals={handleClearPlottedSignals}
-                timeWindowSec={graphicsWindowSec}
-                onChangeTimeWindowSec={setGraphicsWindowSec}
+                timeWindowSec={activeGraphicsView.timeWindowSec}
+                onChangeTimeWindowSec={handleChangeGraphicsTimeWindow}
+                panOffsetSec={activeGraphicsView.panOffsetSec}
+                onChangePanOffsetSec={handleChangeGraphicsPanOffset}
+                paused={activeGraphicsView.paused}
+                onChangePaused={handleChangeGraphicsPaused}
+                autoScale={activeGraphicsView.autoScale}
+                onChangeAutoScale={handleChangeGraphicsAutoScale}
+                cursorsEnabled={activeGraphicsView.cursorsEnabled}
+                onChangeCursorsEnabled={handleChangeGraphicsCursorsEnabled}
+                cursorAPct={activeGraphicsView.cursorAPct}
+                onChangeCursorAPct={handleChangeGraphicsCursorA}
+                cursorBPct={activeGraphicsView.cursorBPct}
+                onChangeCursorBPct={handleChangeGraphicsCursorB}
+                displaySettings={activeGraphicsView.settings}
+                onChangeDisplaySettings={handleChangeGraphicsDisplaySettings}
+                viewTitle={showGraphicsViewName ? activeGraphicsView.name : undefined}
+                viewOptions={graphicsViewSummaries}
+                activeViewId={activeGraphicsView.id}
+                onSelectView={handleSelectGraphicsViewInPlace}
                 theme={theme}
               />
             }

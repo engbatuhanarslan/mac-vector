@@ -49,6 +49,7 @@ const VIEW_META: Record<WorkspaceTab, { title: string; subtitle: string }> = {
 
 interface PulseHeaderProps {
   activeTab: WorkspaceTab;
+  activeViewBadge?: string;
   status: EngineStatusSnapshot;
   onToggleMeasurement: () => void;
   onClearBuffers: () => void;
@@ -66,6 +67,7 @@ interface PulseHeaderProps {
 
 export const PulseHeader: React.FC<PulseHeaderProps> = ({
   activeTab,
+  activeViewBadge,
   status,
   onToggleMeasurement,
   onClearBuffers,
@@ -89,7 +91,18 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
     <header className="pulse-header" role="banner">
       <div className="pulse-header-left">
         <div className="pulse-header-titles">
-          <h1 className="pulse-header-title">{meta.title}</h1>
+          <div className="pulse-header-title-row">
+            <h1 className="pulse-header-title">{meta.title}</h1>
+            {activeViewBadge && (
+              <span
+                id="pulse-header-view-badge"
+                className="pulse-header-view-badge"
+                title={`Active view: ${activeViewBadge}`}
+              >
+                {activeViewBadge}
+              </span>
+            )}
+          </div>
           <p className="pulse-header-subtitle">{meta.subtitle}</p>
         </div>
       </div>

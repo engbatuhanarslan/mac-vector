@@ -160,6 +160,41 @@ export const IconSidebarLeft: React.FC<IconProps> = ({ size = 15, className }) =
   </svg>
 );
 
+export const IconPanelLeftClose: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...svgProps(size, className)}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 4v16" />
+    <path d="m16 9-3 3 3 3" />
+  </svg>
+);
+
+export const IconPanelLeftOpen: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...svgProps(size, className)}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 4v16" />
+    <path d="m14 9 3 3-3 3" />
+  </svg>
+);
+
+export const IconPlus: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...svgProps(size, className)}>
+    <path d="M12 5v14M5 12h14" />
+  </svg>
+);
+
+export const IconX: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...svgProps(size, className)}>
+    <path d="M18 6 6 18M6 6l12 12" />
+  </svg>
+);
+
+export const IconEdit: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...svgProps(size, className)}>
+    <path d="M12 20h9" />
+    <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+  </svg>
+);
+
 export const IconSidebarRight: React.FC<IconProps> = ({ size = 15, className }) => (
   <svg {...svgProps(size, className)}>
     <rect x="3" y="4" width="18" height="16" rx="2" />

@@ -1,23 +1,34 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { EngineStatusSnapshot } from '../types';
 import type { PulseTheme } from '../utils/pulseTheme';
+import {
+  DEFAULT_GRAPHICS_VIEW_PREFIX,
+  DEFAULT_TRACE_VIEW_PREFIX,
+  MAX_VIEW_NAME_LENGTH,
+  shouldShowViewSublist,
+  type WorkspaceViewSummary,
+} from '../utils/workspaceViews';
 import type { WorkspaceTab } from './TopToolbar';
 import {
   IconActivity,
   IconBarChart,
   IconColumns,
   IconDatabase,
+  IconEdit,
   IconList,
   IconMoon,
+  IconPanelLeftClose,
+  IconPanelLeftOpen,
   IconPlay,
+  IconPlus,
   IconSearch,
   IconSend,
   IconSettings,
-  IconSidebarLeft,
   IconStop,
   IconSun,
   IconTrash,
   IconTree,
+  IconX,
   IconZap,
 } from './Icons';
 
@@ -42,6 +53,18 @@ interface PulseSidebarProps {
   timingAlertCount: number;
   errorFrameCount: number;
   dbcCount: number;
+  traceViews?: WorkspaceViewSummary[];
+  activeTraceViewId?: string;
+  onSelectTraceView?: (id: string) => void;
+  onCreateTraceView?: () => void;
+  onRenameTraceView?: (id: string, name: string) => void;
+  onCloseTraceView?: (id: string) => void;
+  graphicsViews?: WorkspaceViewSummary[];
+  activeGraphicsViewId?: string;
+  onSelectGraphicsView?: (id: string) => void;
+  onCreateGraphicsView?: () => void;
+  onRenameGraphicsView?: (id: string, name: string) => void;
+  onCloseGraphicsView?: (id: string) => void;
 }
 
 interface NavEntry {
@@ -53,6 +76,8 @@ interface NavEntry {
   badge?: number;
   badgeTone?: 'info' | 'warn' | 'alert';
 }
+
+type MultiViewKind = 'trace' | 'graphics';
 
 export const PulseSidebar: React.FC<PulseSidebarProps> = ({
   collapsed,
@@ -75,7 +100,70 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
   timingAlertCount,
   errorFrameCount,
   dbcCount,
+  traceViews = [],
+  activeTraceViewId,
+  onSelectTraceView,
+  onCreateTraceView,
+  onRenameTraceView,
+  onCloseTraceView,
+  graphicsViews = [],
+  activeGraphicsViewId,
+  onSelectGraphicsView,
+  onCreateGraphicsView,
+  onRenameGraphicsView,
+  onCloseGraphicsView,
 }) => {
+  const [editingView, setEditingView] = useState<{
+    kind: MultiViewKind;
+    id: string;
+    draft: string;
+  } | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const skipNextBlurCommitRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (editingView && renameInputRef.current) {
+      renameInputRef.current.focus();
+      renameInputRef.current.select();
+    }
+  }, [editingView?.kind, editingView?.id]);
+
+  // Cancel any active inline rename if the sidebar collapses
+  useEffect(() => {
+    if (collapsed && editingView) {
+      setEditingView(null);
+    }
+  }, [collapsed, editingView]);
+
+  const startRename = (kind: MultiViewKind, view: WorkspaceViewSummary) => {
+    skipNextBlurCommitRef.current = false;
+    setEditingView({ kind, id: view.id, draft: view.name });
+  };
+
+  const commitRename = () => {
+    if (!editingView) return;
+    const { kind, id, draft } = editingView;
+    setEditingView(null);
+    const trimmed = draft.trim();
+    if (!trimmed) return;
+    if (kind === 'trace') {
+      onRenameTraceView?.(id, trimmed);
+    } else {
+      onRenameGraphicsView?.(id, trimmed);
+    }
+  };
+
+  const cancelRename = (focusViewId?: string) => {
+    skipNextBlurCommitRef.current = true;
+    setEditingView(null);
+    if (focusViewId) {
+      window.setTimeout(() => {
+        const el = document.getElementById(`nav-view-${focusViewId}`);
+        el?.focus();
+      }, 0);
+    }
+  };
+
   const stateLabel = status.replaying
     ? 'Replay'
     : status.running
@@ -103,7 +191,12 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       label: 'Graphics Plotter',
       shortcut: '⌘2',
       icon: <IconActivity size={15} />,
-      badge: activeLimitAlertCount > 0 ? activeLimitAlertCount : activePlotCount > 0 ? activePlotCount : undefined,
+      badge:
+        activeLimitAlertCount > 0
+          ? activeLimitAlertCount
+          : activePlotCount > 0
+          ? activePlotCount
+          : undefined,
       badgeTone: activeLimitAlertCount > 0 ? 'alert' : 'info',
     },
     {
@@ -150,12 +243,173 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
     },
   ];
 
+  const renderMultiViewSublist = (kind: MultiViewKind) => {
+    const views = kind === 'trace' ? traceViews : graphicsViews;
+    const activeId = kind === 'trace' ? activeTraceViewId : activeGraphicsViewId;
+    const defaultFirstName =
+      kind === 'trace'
+        ? `${DEFAULT_TRACE_VIEW_PREFIX} 1`
+        : `${DEFAULT_GRAPHICS_VIEW_PREFIX} 1`;
+    const onSelect = kind === 'trace' ? onSelectTraceView : onSelectGraphicsView;
+    const onClose = kind === 'trace' ? onCloseTraceView : onCloseGraphicsView;
+    const isTabFocused = activeTab === kind;
+    const isSplitFocused = activeTab === 'split_trace_graphics';
+    const showList = shouldShowViewSublist(views, defaultFirstName);
+
+    if (!showList) return null;
+
+    if (collapsed) {
+      if (views.length <= 1) return null;
+      return (
+        <div
+          className="pulse-collapsed-views"
+          role="group"
+          aria-label={kind === 'trace' ? 'Trace views' : 'Graphics Plotter views'}
+        >
+          {views.map((view, index) => {
+            const isActiveView = view.id === activeId && (isTabFocused || isSplitFocused);
+            return (
+              <button
+                key={view.id}
+                id={`nav-view-collapsed-${view.id}`}
+                type="button"
+                className={`pulse-collapsed-view-pill ${isActiveView ? 'is-active' : ''}`}
+                aria-current={view.id === activeId && isTabFocused ? 'page' : undefined}
+                aria-label={`Switch to ${view.name}`}
+                title={view.name}
+                onClick={() => onSelect?.(view.id)}
+              >
+                {index + 1}
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        className="pulse-subnav-list"
+        role="list"
+        aria-label={kind === 'trace' ? 'Trace views' : 'Graphics Plotter views'}
+      >
+        {views.map((view) => {
+          const isEditing = editingView?.kind === kind && editingView.id === view.id;
+          const isExactActive = isTabFocused && view.id === activeId;
+          const isSplitActive = isSplitFocused && view.id === activeId;
+          const canClose = views.length > 1;
+
+          return (
+            <div
+              key={view.id}
+              role="listitem"
+              className={`pulse-subnav-row ${
+                isExactActive ? 'is-active' : isSplitActive ? 'is-split-active' : ''
+              }`}
+            >
+              {isEditing ? (
+                <input
+                  ref={renameInputRef}
+                  id={`inp-rename-${view.id}`}
+                  type="text"
+                  maxLength={MAX_VIEW_NAME_LENGTH}
+                  className="pulse-subnav-rename-input"
+                  aria-label={`Rename ${view.name}`}
+                  value={editingView.draft}
+                  onChange={(e) =>
+                    setEditingView((curr) =>
+                      curr ? { ...curr, draft: e.target.value } : curr
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      skipNextBlurCommitRef.current = true;
+                      commitRename();
+                      window.setTimeout(() => {
+                        document.getElementById(`nav-view-${view.id}`)?.focus();
+                      }, 0);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelRename(view.id);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (skipNextBlurCommitRef.current) {
+                      skipNextBlurCommitRef.current = false;
+                      return;
+                    }
+                    commitRename();
+                  }}
+                />
+              ) : (
+                <>
+                  <button
+                    id={`nav-view-${view.id}`}
+                    type="button"
+                    className="pulse-subnav-btn"
+                    aria-current={isExactActive ? 'page' : undefined}
+                    title={`${view.name} (double-click to rename)`}
+                    onClick={() => onSelect?.(view.id)}
+                    onDoubleClick={() => startRename(kind, view)}
+                  >
+                    <span className="pulse-subnav-dot" aria-hidden="true" />
+                    <span className="pulse-subnav-label">{view.name}</span>
+                    {typeof view.count === 'number' && view.count > 0 && (
+                      <span className="pulse-subnav-count">{view.count}</span>
+                    )}
+                  </button>
+
+                  <div className="pulse-subnav-actions">
+                    <button
+                      id={`btn-rename-view-${view.id}`}
+                      type="button"
+                      className="pulse-subnav-action-btn"
+                      aria-label={`Rename ${view.name}`}
+                      title={`Rename ${view.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startRename(kind, view);
+                      }}
+                    >
+                      <IconEdit size={11} />
+                    </button>
+                    {canClose && (
+                      <button
+                        id={`btn-close-view-${view.id}`}
+                        type="button"
+                        className="pulse-subnav-action-btn is-close"
+                        aria-label={`Close ${view.name}`}
+                        title={`Close ${view.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (editingView?.kind === kind && editingView.id === view.id) {
+                            setEditingView(null);
+                          }
+                          onClose?.(view.id);
+                        }}
+                      >
+                        <IconX size={11} />
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
     <aside
       className={`pulse-sidebar ${collapsed ? 'is-collapsed' : ''}`}
       aria-label="Primary Workspace Navigation"
     >
-      {/* Brand + State Pill */}
+      {/* Brand + State Pill + Obvious Sidebar Toggle */}
       <div className="pulse-brand-row">
         <div className="pulse-brand-link" title={`MacVector — ${stateLabel}`}>
           <span className="pulse-brand-icon" aria-hidden="true">
@@ -164,18 +418,40 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
           {!collapsed && <span className="pulse-brand-name">MacVector</span>}
         </div>
 
-        {!collapsed && (
-          <span
-            className={`pulse-state-pill ${stateClass}`}
-            title={`Measurement state: ${stateLabel}`}
-          >
+        <div className="pulse-brand-controls">
+          {!collapsed && (
             <span
-              className={`status-dot ${status.running ? 'live' : status.replaying ? 'warn' : ''}`}
-              style={{ width: 6, height: 6 }}
-            />
-            {stateLabel}
-          </span>
-        )}
+              className={`pulse-state-pill ${stateClass}`}
+              title={`Measurement state: ${stateLabel}`}
+            >
+              <span
+                className={`status-dot ${
+                  status.running ? 'live' : status.replaying ? 'warn' : ''
+                }`}
+                style={{ width: 6, height: 6 }}
+              />
+              {stateLabel}
+            </span>
+          )}
+
+          <button
+            id="btn-toggle-sidebar"
+            type="button"
+            className={`pulse-icon-btn pulse-sidebar-toggle ${
+              collapsed ? 'is-expand' : 'is-collapse'
+            }`}
+            onClick={onToggleCollapsed}
+            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!collapsed}
+          >
+            {collapsed ? (
+              <IconPanelLeftOpen size={15} />
+            ) : (
+              <IconPanelLeftClose size={15} />
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Search Box */}
@@ -227,7 +503,9 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
           {!collapsed && <div className="pulse-section-label">Quick Access</div>}
           <button
             type="button"
-            className={`pulse-nav-item ${status.running ? 'is-danger-tint' : 'is-live-tint'}`}
+            className={`pulse-nav-item ${
+              status.running ? 'is-danger-tint' : 'is-live-tint'
+            }`}
             onClick={onToggleMeasurement}
             title={
               status.running
@@ -289,6 +567,31 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
           {!collapsed && <div className="pulse-section-label">Workspace</div>}
           {navItems.map((item) => {
             const isActive = activeTab === item.id;
+            const isMultiViewEntry = item.id === 'trace' || item.id === 'graphics';
+            const multiKind: MultiViewKind | null =
+              item.id === 'trace'
+                ? 'trace'
+                : item.id === 'graphics'
+                ? 'graphics'
+                : null;
+            const onCreateView =
+              multiKind === 'trace'
+                ? onCreateTraceView
+                : multiKind === 'graphics'
+                ? onCreateGraphicsView
+                : undefined;
+            const addButtonId =
+              multiKind === 'trace'
+                ? 'btn-add-trace-view'
+                : multiKind === 'graphics'
+                ? 'btn-add-graphics-view'
+                : undefined;
+            const addButtonLabel =
+              multiKind === 'trace'
+                ? 'New Trace view'
+                : multiKind === 'graphics'
+                ? 'New Graphics Plotter view'
+                : undefined;
             const countClass =
               item.badgeTone === 'alert'
                 ? 'is-alert'
@@ -297,9 +600,9 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
                 : item.badgeTone === 'info'
                 ? 'is-info'
                 : '';
-            return (
+
+            const navButton = (
               <button
-                key={item.id}
                 id={item.domId}
                 type="button"
                 aria-current={isActive ? 'page' : undefined}
@@ -330,11 +633,38 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
                   )}
               </button>
             );
+
+            if (!isMultiViewEntry || !multiKind) {
+              return <React.Fragment key={item.id}>{navButton}</React.Fragment>;
+            }
+
+            return (
+              <div key={item.id} className="pulse-nav-group">
+                {!collapsed && onCreateView ? (
+                  <div className="pulse-nav-row">
+                    {navButton}
+                    <button
+                      id={addButtonId}
+                      type="button"
+                      className="pulse-nav-add-btn"
+                      onClick={onCreateView}
+                      title={addButtonLabel}
+                      aria-label={addButtonLabel}
+                    >
+                      <IconPlus size={13} />
+                    </button>
+                  </div>
+                ) : (
+                  navButton
+                )}
+                {renderMultiViewSublist(multiKind)}
+              </div>
+            );
           })}
         </nav>
       </div>
 
-      {/* Footer: Project, Theme, Settings & Collapse */}
+      {/* Footer: Project & Theme */}
       <div className="pulse-sidebar-footer">
         {!collapsed && projectControls && (
           <div className="pulse-project-wrap">{projectControls}</div>
@@ -345,7 +675,9 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
             id="btn-toggle-theme"
             type="button"
             className={collapsed ? 'pulse-icon-btn' : 'pulse-nav-item'}
-            style={collapsed ? undefined : { flex: 1, minHeight: 32, padding: '4px 8px' }}
+            style={
+              collapsed ? undefined : { flex: 1, minHeight: 32, padding: '4px 8px' }
+            }
             onClick={onToggleTheme}
             title={
               theme === 'dark'
@@ -364,18 +696,6 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
                 {theme === 'dark' ? 'Light theme' : 'Dark theme'}
               </span>
             )}
-          </button>
-
-          <button
-            id="btn-toggle-sidebar"
-            type="button"
-            className="pulse-icon-btn"
-            onClick={onToggleCollapsed}
-            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            aria-expanded={!collapsed}
-          >
-            <IconSidebarLeft size={15} />
           </button>
         </div>
       </div>

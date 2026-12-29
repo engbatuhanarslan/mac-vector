@@ -52,6 +52,22 @@ interface TraceWindowProps {
   onChangeFilterText?: (text: string) => void;
   channelFilter?: string;
   onChangeChannelFilter?: (channel: string) => void;
+  columns?: TraceColumnState[];
+  onChangeColumns?: React.Dispatch<React.SetStateAction<TraceColumnState[]>>;
+  sortField?: TraceSortField;
+  onChangeSortField?: React.Dispatch<React.SetStateAction<TraceSortField>>;
+  sortDir?: TraceSortDirection;
+  onChangeSortDir?: React.Dispatch<React.SetStateAction<TraceSortDirection>>;
+  idFormat?: 'hex' | 'dec';
+  onChangeIdFormat?: React.Dispatch<React.SetStateAction<'hex' | 'dec'>>;
+  timeFormat?: 'rel' | 'abs' | 'dt';
+  onChangeTimeFormat?: React.Dispatch<React.SetStateAction<'rel' | 'abs' | 'dt'>>;
+  showAscii?: boolean;
+  onChangeShowAscii?: React.Dispatch<React.SetStateAction<boolean>>;
+  viewTitle?: string;
+  viewOptions?: Array<{ id: string; name: string }>;
+  activeViewId?: string;
+  onSelectView?: (id: string) => void;
   onPlotSignal?: (signalKey: string, unit?: string) => void;
   plottedSignalKeys?: Set<string>;
 }
@@ -196,6 +212,22 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   onChangeFilterText,
   channelFilter: controlledChannelFilter,
   onChangeChannelFilter,
+  columns: controlledColumns,
+  onChangeColumns,
+  sortField: controlledSortField,
+  onChangeSortField,
+  sortDir: controlledSortDir,
+  onChangeSortDir,
+  idFormat: controlledIdFormat,
+  onChangeIdFormat,
+  timeFormat: controlledTimeFormat,
+  onChangeTimeFormat,
+  showAscii: controlledShowAscii,
+  onChangeShowAscii,
+  viewTitle,
+  viewOptions,
+  activeViewId,
+  onSelectView,
   onPlotSignal,
   plottedSignalKeys,
 }) => {
@@ -217,15 +249,20 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   const change = (patch: Partial<TraceFilters>) => update(prev => ({ ...prev, ...patch }));
 
   // Sorting State
-  const [sortField, setSortField] = useState<TraceSortField>(
+  const [internalSortField, setInternalSortField] = useState<TraceSortField>(
     displayMode === 'scroll' ? 'time' : 'can_id'
   );
-  const [sortDir, setSortDir] = useState<TraceSortDirection>(
+  const [internalSortDir, setInternalSortDir] = useState<TraceSortDirection>(
     displayMode === 'scroll' ? 'desc' : 'asc'
   );
+  const sortField = controlledSortField ?? internalSortField;
+  const setSortField = onChangeSortField ?? setInternalSortField;
+  const sortDir = controlledSortDir ?? internalSortDir;
+  const setSortDir = onChangeSortDir ?? setInternalSortDir;
 
   // Column Customization & Sidebar State
-  const [columns, setColumns] = useState<TraceColumnState[]>(() => loadTraceColumns());
+  const [internalColumns, setInternalColumns] = useState<TraceColumnState[]>(() => loadTraceColumns());
+  const columns = controlledColumns ?? internalColumns;
   const [showColumnsSidebar, setShowColumnsSidebar] = useState(false);
   const [dragHeaderId, setDragHeaderId] = useState<TraceColumnId | null>(null);
   const [dragOverHeaderId, setDragOverHeaderId] = useState<TraceColumnId | null>(null);
@@ -235,9 +272,15 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   const [paused, setPaused] = useState(false);
   const [frozenScroll, setFrozenScroll] = useState<CanFrameRecord[]>([]);
   const [frozenOverwrite, setFrozenOverwrite] = useState<OverwriteEntry[]>([]);
-  const [idFormat, setIdFormat] = useState<'hex' | 'dec'>('hex');
-  const [timeFormat, setTimeFormat] = useState<'rel' | 'abs' | 'dt'>('rel');
-  const [showAscii, setShowAscii] = useState(false);
+  const [internalIdFormat, setInternalIdFormat] = useState<'hex' | 'dec'>('hex');
+  const [internalTimeFormat, setInternalTimeFormat] = useState<'rel' | 'abs' | 'dt'>('rel');
+  const [internalShowAscii, setInternalShowAscii] = useState(false);
+  const idFormat = controlledIdFormat ?? internalIdFormat;
+  const setIdFormat = onChangeIdFormat ?? setInternalIdFormat;
+  const timeFormat = controlledTimeFormat ?? internalTimeFormat;
+  const setTimeFormat = onChangeTimeFormat ?? setInternalTimeFormat;
+  const showAscii = controlledShowAscii ?? internalShowAscii;
+  const setShowAscii = onChangeShowAscii ?? setInternalShowAscii;
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(640);
@@ -261,10 +304,20 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const handleUpdateColumns = useCallback((next: TraceColumnState[]) => {
-    setColumns(next);
-    saveTraceColumns(next);
-  }, []);
+  const handleUpdateColumns = useCallback(
+    (nextOrUpdater: React.SetStateAction<TraceColumnState[]>) => {
+      if (onChangeColumns) {
+        onChangeColumns(nextOrUpdater);
+        return;
+      }
+      setInternalColumns((prev) => {
+        const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+        saveTraceColumns(next);
+        return next;
+      });
+    },
+    [onChangeColumns]
+  );
 
   const handleSwitchMode = (mode: 'overwrite' | 'scroll') => {
     setDisplayMode(mode);
@@ -320,11 +373,9 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
     const onMouseMove = (moveEvt: MouseEvent) => {
       const delta = moveEvt.clientX - startX;
       const nextWidth = Math.max(def.minWidth, Math.min(def.maxWidth, Math.round(startWidth + delta)));
-      setColumns((prev) => {
-        const updated = prev.map((c) => (c.id === colId ? { ...c, width: nextWidth } : c));
-        saveTraceColumns(updated);
-        return updated;
-      });
+      handleUpdateColumns((prev) =>
+        prev.map((c) => (c.id === colId ? { ...c, width: nextWidth } : c))
+      );
     };
 
     const onMouseUp = () => {
@@ -798,6 +849,27 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
       <div className="panel-header">
         <div className="panel-title-group">
           <h2 className="panel-title">Trace Window</h2>
+          {viewOptions && viewOptions.length > 1 && onSelectView ? (
+            <select
+              id="sel-trace-view"
+              aria-label="Active Trace view"
+              className="select select-xs"
+              style={{ maxWidth: '160px', fontWeight: 600 }}
+              value={activeViewId ?? viewOptions[0].id}
+              onChange={(e) => onSelectView(e.target.value)}
+              title="Switch Trace view in this pane"
+            >
+              {viewOptions.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name}
+                </option>
+              ))}
+            </select>
+          ) : viewTitle ? (
+            <span className="badge" title={`Active Trace view: ${viewTitle}`}>
+              {viewTitle}
+            </span>
+          ) : null}
           <span className="badge badge-sky mono panel-count-badge">
             {displayMode === 'overwrite'
               ? `${activeRows.length} unique IDs`

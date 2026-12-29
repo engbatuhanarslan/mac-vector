@@ -104,6 +104,24 @@ interface GraphicsWindowProps {
   onClearSignals?: () => void;
   timeWindowSec?: number;
   onChangeTimeWindowSec?: React.Dispatch<React.SetStateAction<number>>;
+  panOffsetSec?: number;
+  onChangePanOffsetSec?: React.Dispatch<React.SetStateAction<number>>;
+  paused?: boolean;
+  onChangePaused?: React.Dispatch<React.SetStateAction<boolean>>;
+  autoScale?: boolean;
+  onChangeAutoScale?: React.Dispatch<React.SetStateAction<boolean>>;
+  cursorsEnabled?: boolean;
+  onChangeCursorsEnabled?: React.Dispatch<React.SetStateAction<boolean>>;
+  cursorAPct?: number;
+  onChangeCursorAPct?: React.Dispatch<React.SetStateAction<number>>;
+  cursorBPct?: number;
+  onChangeCursorBPct?: React.Dispatch<React.SetStateAction<number>>;
+  displaySettings?: GraphicsDisplaySettings;
+  onChangeDisplaySettings?: (next: GraphicsDisplaySettings) => void;
+  viewTitle?: string;
+  viewOptions?: Array<{ id: string; name: string }>;
+  activeViewId?: string;
+  onSelectView?: (id: string) => void;
   theme?: 'dark' | 'light';
 }
 
@@ -204,6 +222,24 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   onClearSignals,
   timeWindowSec,
   onChangeTimeWindowSec,
+  panOffsetSec: controlledPanOffsetSec,
+  onChangePanOffsetSec,
+  paused: controlledPaused,
+  onChangePaused,
+  autoScale: controlledAutoScale,
+  onChangeAutoScale,
+  cursorsEnabled: controlledCursorsEnabled,
+  onChangeCursorsEnabled,
+  cursorAPct: controlledCursorAPct,
+  onChangeCursorAPct,
+  cursorBPct: controlledCursorBPct,
+  onChangeCursorBPct,
+  displaySettings: controlledDisplaySettings,
+  onChangeDisplaySettings,
+  viewTitle,
+  viewOptions,
+  activeViewId,
+  onSelectView,
   theme,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -212,12 +248,24 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const [internalWindowSec, setInternalWindowSec] = useState<number>(15);
   const windowSec = timeWindowSec ?? internalWindowSec;
   const setWindowSec = onChangeTimeWindowSec ?? setInternalWindowSec;
-  const [panOffsetSec, setPanOffsetSec] = useState<number>(0);
-  const [paused, setPaused] = useState<boolean>(false);
-  const [autoScale, setAutoScale] = useState<boolean>(true);
-  const [cursorsEnabled, setCursorsEnabled] = useState<boolean>(true);
-  const [cursorAPct, setCursorAPct] = useState<number>(30);
-  const [cursorBPct, setCursorBPct] = useState<number>(75);
+  const [internalPanOffsetSec, setInternalPanOffsetSec] = useState<number>(0);
+  const panOffsetSec = controlledPanOffsetSec ?? internalPanOffsetSec;
+  const setPanOffsetSec = onChangePanOffsetSec ?? setInternalPanOffsetSec;
+  const [internalPaused, setInternalPaused] = useState<boolean>(false);
+  const paused = controlledPaused ?? internalPaused;
+  const setPaused = onChangePaused ?? setInternalPaused;
+  const [internalAutoScale, setInternalAutoScale] = useState<boolean>(true);
+  const autoScale = controlledAutoScale ?? internalAutoScale;
+  const setAutoScale = onChangeAutoScale ?? setInternalAutoScale;
+  const [internalCursorsEnabled, setInternalCursorsEnabled] = useState<boolean>(true);
+  const cursorsEnabled = controlledCursorsEnabled ?? internalCursorsEnabled;
+  const setCursorsEnabled = onChangeCursorsEnabled ?? setInternalCursorsEnabled;
+  const [internalCursorAPct, setInternalCursorAPct] = useState<number>(30);
+  const cursorAPct = controlledCursorAPct ?? internalCursorAPct;
+  const setCursorAPct = onChangeCursorAPct ?? setInternalCursorAPct;
+  const [internalCursorBPct, setInternalCursorBPct] = useState<number>(75);
+  const cursorBPct = controlledCursorBPct ?? internalCursorBPct;
+  const setCursorBPct = onChangeCursorBPct ?? setInternalCursorBPct;
   const [signalSearch, setSignalSearch] = useState<string>('');
   const [readoutTick, setReadoutTick] = useState<number>(0);
   const [wrapSize, setWrapSize] = useState<{ width: number; height: number }>({
@@ -346,14 +394,17 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     'watch' | 'cursors' | 'limits' | 'math' | 'trigger' | 'compare'
   >('watch');
 
-  const [settings, setSettings] = useState<GraphicsDisplaySettings>(() => loadGraphicsSettings());
+  const [internalSettings, setInternalSettings] = useState<GraphicsDisplaySettings>(() =>
+    loadGraphicsSettings()
+  );
+  const settings = controlledDisplaySettings ?? internalSettings;
 
   // Automatically swap default dark/light oscilloscope colors when the app theme changes,
   // preserving custom canvas presets and any user-customized grid or cursor settings.
   useEffect(() => {
-    if (!theme) return;
-    setSettings((prev) => adaptGraphicsSettingsForTheme(prev, theme));
-  }, [theme]);
+    if (!theme || controlledDisplaySettings) return;
+    setInternalSettings((prev) => adaptGraphicsSettingsForTheme(prev, theme));
+  }, [theme, controlledDisplaySettings]);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [canvasCursor, setCanvasCursor] = useState<'crosshair' | 'ew-resize' | 'grabbing'>('crosshair');
 
@@ -368,7 +419,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const [fitTick, setFitTick] = useState<number>(0);
 
   const updateSettings = (next: GraphicsDisplaySettings) => {
-    setSettings(next);
+    if (onChangeDisplaySettings) {
+      onChangeDisplaySettings(next);
+      return;
+    }
+    setInternalSettings(next);
     saveGraphicsSettings(next);
   };
 
@@ -1584,6 +1639,27 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       <div className="panel-header" style={{ position: 'relative' }}>
         <div className="panel-title-group">
           <h2 className="panel-title">Graphics Window</h2>
+          {viewOptions && viewOptions.length > 1 && onSelectView ? (
+            <select
+              id="sel-graphics-view"
+              aria-label="Active Graphics Plotter view"
+              className="select select-xs"
+              style={{ maxWidth: '160px', fontWeight: 600 }}
+              value={activeViewId ?? viewOptions[0].id}
+              onChange={(e) => onSelectView(e.target.value)}
+              title="Switch Graphics Plotter view in this pane"
+            >
+              {viewOptions.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name}
+                </option>
+              ))}
+            </select>
+          ) : viewTitle ? (
+            <span className="badge" title={`Active Graphics Plotter view: ${viewTitle}`}>
+              {viewTitle}
+            </span>
+          ) : null}
           <span className="badge badge-sky mono panel-count-badge">
             {visibleSignals.length}/{selectedSignals.length} traces
           </span>
