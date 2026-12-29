@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiBase, getWsUrl } from './api/client';
 import { BusStatistics, timingAlerts, useBusStatistics } from './components/BusStatistics';
+import type { DbcVssMapping } from './components/vssMapping';
 import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
@@ -65,6 +66,7 @@ export const App: React.FC = () => {
   });
   const [channels, setChannels] = useState<Record<string, ChannelConfig>>({});
   const [interfaces, setInterfaces] = useState<HardwareInterfaceInfo[]>([]);
+  const [vssMappings, setVssMappings] = useState<DbcVssMapping[]>([]);
   const [dbcs, setDbcs] = useState<DbcSummary[]>([]);
   const [dbcDetails, setDbcDetails] = useState<Record<string, DbcDetail>>({});
   const [focusedDbcId, setFocusedDbcId] = useState<string | null>(null);
@@ -1159,7 +1161,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'vss' && <VssSignalTree />}
+        {activeTab === 'vss' && <VssSignalTree details={dbcDetails} mappings={vssMappings} onChange={setVssMappings} />}
 
         {activeTab === 'candb' && (
           <CanDbStudio

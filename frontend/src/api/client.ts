@@ -61,6 +61,7 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  loadSampleVss: () => apiJson<VssCatalogSnapshot>('/api/vss/load-sample', { method: 'POST' }),
   getVssModel: () => apiJson<VssCatalogSnapshot>('/api/vss/model'),
   getHealth: () => apiJson<EngineStatusSnapshot & { status: string; uptime_s: number }>('/api/health'),
   getHardwareInterfaces: () => apiJson<HardwareInterfaceInfo[]>('/api/hardware/interfaces'),
