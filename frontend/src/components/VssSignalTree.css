@@ -1,0 +1,12 @@
+.vss-tree { font-size: var(--text-sm); overflow-wrap: anywhere; }
+.vss-tree .input { width: min(250px, 65vw); }
+.vss-tree .panel-body { padding: 8px 12px; }
+.vss-tree ul { list-style: none; margin: 0; padding: 0; }
+.vss-tree ul ul { margin-left: 5px; padding-left: 12px; border-left: 1px solid var(--border-default); }
+.vss-tree summary { padding: 6px 0; cursor: pointer; font-weight: 600; }
+.vss-tree summary:hover { color: var(--accent-teal); }
+.vss-leaf { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; padding: 6px 8px; }
+.vss-leaf:hover { background: var(--bg-row-alt); }
+.vss-leaf span { color: var(--accent-teal); }
+.vss-leaf small { flex-basis: 100%; font-size: var(--text-sm); color: var(--text-secondary); }
+.vss-tree [role="alert"] { color: var(--accent-amber); }

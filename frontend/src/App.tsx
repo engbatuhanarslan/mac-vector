@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiBase, getWsUrl } from './api/client';
 import { BusStatistics, timingAlerts, useBusStatistics } from './components/BusStatistics';
+import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
@@ -1157,6 +1158,8 @@ export const App: React.FC = () => {
             }
           />
         )}
+
+        {activeTab === 'vss' && <VssSignalTree />}
 
         {activeTab === 'candb' && (
           <CanDbStudio
