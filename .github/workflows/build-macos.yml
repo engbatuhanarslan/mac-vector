@@ -15,9 +15,11 @@ jobs:
         include:
           - runner: macos-15
             arch: arm64
+            macho_arch: arm64
             label: apple-silicon-arm64
           - runner: macos-15-intel
             arch: x64
+            macho_arch: x86_64
             label: intel-x86_64
     runs-on: ${{ matrix.runner }}
 
@@ -48,6 +50,18 @@ jobs:
         run: |
           chmod +x scripts/build_macos_app.sh
           ./scripts/build_macos_app.sh
+
+      - name: Verify packaged app and engine architectures
+        env:
+          EXPECTED_ARCH: ${{ matrix.macho_arch }}
+        run: |
+          set -euo pipefail
+          for contents in release/mac*/MacVector.app/Contents; do
+            for binary in "$contents/MacOS/MacVector" "$contents/Resources/backend/macvector-engine/macvector-engine"; do
+              echo "Checking $binary for $EXPECTED_ARCH"
+              lipo -verify_arch "$EXPECTED_ARCH" "$binary"
+            done
+          done
 
       # Raw downloads lose Finder metadata. Keep the raw DMG and offer a
       # companion archive for extraction with Archive Utility or ditto.
