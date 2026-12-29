@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ChannelConfig,
   DbcDetail,
@@ -100,6 +100,9 @@ interface GraphicsWindowProps {
   onChangePane?: (key: string, pane: number) => void;
   onSeparateSignal?: (key: string, fromOverlay?: boolean) => void;
   onClearSignals?: () => void;
+  timeWindowSec?: number;
+  onChangeTimeWindowSec?: (sec: number) => void;
+  theme?: 'dark' | 'light';
 }
 
 const PAD_TOP = 26;
@@ -197,11 +200,26 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   onChangePane,
   onSeparateSignal,
   onClearSignals,
+  timeWindowSec,
+  onChangeTimeWindowSec,
+  theme,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
-  const [windowSec, setWindowSec] = useState<number>(15);
+  const [internalWindowSec, setInternalWindowSec] = useState<number>(15);
+  const windowSec = timeWindowSec ?? internalWindowSec;
+  const setWindowSec = useCallback(
+    (next: React.SetStateAction<number>) => {
+      setInternalWindowSec((prev) => {
+        const current = timeWindowSec ?? prev;
+        const resolved = typeof next === 'function' ? next(current) : next;
+        onChangeTimeWindowSec?.(resolved);
+        return resolved;
+      });
+    },
+    [onChangeTimeWindowSec, timeWindowSec]
+  );
   const [panOffsetSec, setPanOffsetSec] = useState<number>(0);
   const [paused, setPaused] = useState<boolean>(false);
   const [autoScale, setAutoScale] = useState<boolean>(true);
@@ -337,6 +355,33 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   >('watch');
 
   const [settings, setSettings] = useState<GraphicsDisplaySettings>(() => loadGraphicsSettings());
+
+  // Automatically swap between default dark and light oscilloscope palettes when the app theme changes,
+  // preserving any custom background preset the user explicitly selected.
+  useEffect(() => {
+    if (!theme) return;
+    const isDefaultDark = settings.canvasBgColor.toLowerCase() === '#0c1017';
+    const isDefaultLight = settings.canvasBgColor.toLowerCase() === '#f8fafc';
+    if (theme === 'light' && isDefaultDark) {
+      setSettings((prev) => ({
+        ...prev,
+        canvasBgColor: '#f8fafc',
+        gridColor: '#64748b',
+        gridOpacity: 0.22,
+        cursorAColor: '#0284c7',
+        cursorBColor: '#d97706',
+      }));
+    } else if (theme === 'dark' && isDefaultLight) {
+      setSettings((prev) => ({
+        ...prev,
+        canvasBgColor: '#0c1017',
+        gridColor: '#94a3b8',
+        gridOpacity: 0.16,
+        cursorAColor: '#38bdf8',
+        cursorBColor: '#fbbf24',
+      }));
+    }
+  }, [theme, settings.canvasBgColor]);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [canvasCursor, setCanvasCursor] = useState<'crosshair' | 'ew-resize' | 'grabbing'>('crosshair');
 

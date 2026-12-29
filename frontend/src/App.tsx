@@ -16,8 +16,22 @@ import {
   loadSignalColorOverrides, saveGraphicsSettings,
   saveSignalColorOverrides,
 } from './components/graphicsConfig';
-import { TopToolbar, type WorkspaceTab } from './components/TopToolbar';
+import { type WorkspaceTab } from './components/TopToolbar';
+import { PulseSidebar } from './components/PulseSidebar';
+import { PulseHeader } from './components/PulseHeader';
+import { PulseStatusRail } from './components/PulseStatusRail';
 import { ResizableSplitPane } from './components/ResizableSplitPane';
+import {
+  loadCollapsedFlag,
+  loadPulseTheme,
+  RAIL_COLLAPSED_KEY,
+  saveCollapsedFlag,
+  savePulseTheme,
+  SIDEBAR_COLLAPSED_KEY,
+  type ActivityEvent,
+  type ActivitySeverity,
+  type PulseTheme,
+} from './utils/pulseTheme';
 import { ProjectControls } from './components/ProjectControls';
 import { initialFilters, TraceWindow, type OverwriteEntry } from './components/TraceWindow';
 import { TransmitReplay } from './components/TransmitReplay';
@@ -59,6 +73,60 @@ const CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS = 500;
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('trace');
+  const [theme, setTheme] = useState<PulseTheme>(() => loadPulseTheme());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    loadCollapsedFlag(SIDEBAR_COLLAPSED_KEY)
+  );
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
+    loadCollapsedFlag(RAIL_COLLAPSED_KEY)
+  );
+  const [graphicsWindowSec, setGraphicsWindowSec] = useState<number>(15);
+  const [activity, setActivity] = useState<ActivityEvent[]>(() => [
+    {
+      id: 'init-ready',
+      severity: 'info',
+      message: 'MacVector workspace ready',
+      timestampMs: Date.now(),
+    },
+  ]);
+  const sidebarSearchRef = useRef<HTMLInputElement | null>(null);
+
+  const pushActivity = useCallback((severity: ActivitySeverity, message: string) => {
+    setActivity((prev) => [
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        severity,
+        message,
+        timestampMs: Date.now(),
+      },
+      ...prev,
+    ].slice(0, 20));
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    savePulseTheme(theme);
+  }, [theme]);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      saveCollapsedFlag(SIDEBAR_COLLAPSED_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleRail = useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      saveCollapsedFlag(RAIL_COLLAPSED_KEY, next);
+      return next;
+    });
+  }, []);
   const [status, setStatus] = useState<EngineStatusSnapshot>({
     running: false,
     recording: false,
@@ -637,7 +705,10 @@ export const App: React.FC = () => {
       }
 
       ws.onopen = () => {
-        if (alive) setWsConnected(true);
+        if (alive) {
+          setWsConnected(true);
+          pushActivity('ok', 'IPC stream connected (33 Hz)');
+        }
       };
       ws.onmessage = (evt) => {
         try {
@@ -661,6 +732,7 @@ export const App: React.FC = () => {
         if (!alive) return;
         setWsConnected(false);
         clearActiveSignalCatalog();
+        pushActivity('warn', 'IPC stream disconnected — reconnecting');
         retryTimer = window.setTimeout(connect, 1200);
       };
     };
@@ -671,7 +743,7 @@ export const App: React.FC = () => {
       window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [ingestFrames, clearActiveSignalCatalog]);
+  }, [ingestFrames, clearActiveSignalCatalog, pushActivity]);
 
   const handleClearBuffers = useCallback(() => {
     setScrollFrames([]);
@@ -688,6 +760,7 @@ export const App: React.FC = () => {
       const next = await api.stopMeasurement();
       statusRef.current = next;
       setStatus(next);
+      pushActivity('info', 'Measurement stopped');
       if (!next.replaying) {
         clearActiveSignalCatalog();
       }
@@ -704,8 +777,9 @@ export const App: React.FC = () => {
       const next = await api.startMeasurement();
       statusRef.current = next;
       setStatus(next);
+      pushActivity('ok', 'Measurement started');
     }
-  }, [status.running, status.replaying, clearActiveSignalCatalog]);
+  }, [status.running, status.replaying, clearActiveSignalCatalog, pushActivity]);
 
   const handleUploadDbc = useCallback(
     async (filename: string, content: string, targetChannel?: string): Promise<string> => {
@@ -724,9 +798,10 @@ export const App: React.FC = () => {
       setDbcs(list);
       setChannels(chRes.configs);
       setActiveTab((curr) => (curr === 'bus_config' || curr === 'candb' ? curr : 'candb'));
+      pushActivity('ok', `Loaded DBC: ${filename}`);
       return detail.dbc_id;
     },
-    [channels]
+    [channels, pushActivity]
   );
 
   const handleDeleteDbc = useCallback(async (dbcId: string) => {
@@ -907,7 +982,23 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const meta = e.metaKey || e.ctrlKey;
-      if ((meta && e.key.toLowerCase() === 'r') || e.key === 'F9') {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (e.key === '/' && !meta && !e.altKey && !isTyping) {
+        e.preventDefault();
+        if (sidebarCollapsed) {
+          setSidebarCollapsed(false);
+          saveCollapsedFlag(SIDEBAR_COLLAPSED_KEY, false);
+          window.setTimeout(() => sidebarSearchRef.current?.focus(), 60);
+        } else {
+          sidebarSearchRef.current?.focus();
+        }
+      } else if ((meta && e.key.toLowerCase() === 'r') || e.key === 'F9') {
         e.preventDefault();
         handleToggleMeasurement();
       } else if (meta && e.key.toLowerCase() === 'k') {
@@ -946,10 +1037,39 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       unsubscribeMenu?.();
     };
-  }, [handleToggleMeasurement, handleClearBuffers, handleOpenDbcShortcut]);
+  }, [handleToggleMeasurement, handleClearBuffers, handleOpenDbcShortcut, sidebarCollapsed]);
+
+  const activeLimitAlertCount = useMemo(
+    () =>
+      Object.values(limitStates).filter((st) => st.breached || st.transientBreach)
+        .length,
+    [limitStates]
+  );
+
+  const errorFrameCount = useMemo(() => {
+    let total = 0;
+    for (const ch of Object.values(status.channels)) {
+      total += ch.error_count ?? 0;
+    }
+    return total;
+  }, [status.channels]);
+
+  const prevRecordingRef = useRef<boolean>(status.recording);
+  useEffect(() => {
+    if (!prevRecordingRef.current && status.recording) {
+      pushActivity('info', `Recording started: ${status.recording_file || 'log'}`);
+    } else if (prevRecordingRef.current && !status.recording) {
+      pushActivity('ok', 'Recording stopped');
+    }
+    prevRecordingRef.current = status.recording;
+  }, [status.recording, status.recording_file, pushActivity]);
 
   return (
-    <div className="app-shell">
+    <div
+      className={`pulse-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${
+        railCollapsed ? 'rail-collapsed' : ''
+      }`}
+    >
       <ConnectionLossDialog status={status} wsConnected={wsConnected} />
       <input
         ref={shortcutDbcInputRef}
@@ -966,45 +1086,85 @@ export const App: React.FC = () => {
         }}
       />
 
-      <TopToolbar
-        projectControls={<ProjectControls
-          view={{ plots: plottedSignals, display: traceDisplayMode, query: traceFilterText,
-            channel: traceChannelFilter, filters: traceFilters }}
-          status={status}
-          restore={(session, view) => {
-            handleClearBuffers();
-            channelsRef.current = session.configs;
-            statusRef.current = session.status;
-            setChannels(session.configs);
-            setStatus(session.status);
-            setDbcs(session.databases);
-            setDbcDetails(session.details);
-            setFocusedDbcId(session.databases[0]?.dbc_id ?? null);
-            handleChangeTraceDisplayMode(view.display);
-            setTraceChannelFilter(view.channel);
-            setTraceFilterText(view.query);
-            setTraceFilters(view.filters);
-            saveGraphicsSettings(view.graphics);
-            setPlottedSignals(view.plots);
-            setProjectEpoch(n => n + 1);
-            setActiveTab('bus_config');
-          }}
-        />}
+      <PulseSidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={handleToggleSidebar}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
         status={status}
-        channels={channels}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onToggleMeasurement={handleToggleMeasurement}
+        onOpenDbc={() => void handleOpenDbcShortcut()}
         onClearBuffers={handleClearBuffers}
-        onUploadDbc={handleUploadDbc}
-        alarmsMuted={alarmsMuted}
-        activeLimitAlertCount={
-          Object.values(limitStates).filter((st) => st.breached || st.transientBreach).length
+        searchInputRef={sidebarSearchRef}
+        searchValue={traceFilterText}
+        onSearchChange={setTraceFilterText}
+        onSearchSubmit={() => {
+          if (activeTab !== 'trace' && activeTab !== 'split_trace_graphics') {
+            setActiveTab('trace');
+          }
+        }}
+        projectControls={
+          <ProjectControls
+            view={{
+              plots: plottedSignals,
+              display: traceDisplayMode,
+              query: traceFilterText,
+              channel: traceChannelFilter,
+              filters: traceFilters,
+            }}
+            status={status}
+            restore={(session, view) => {
+              handleClearBuffers();
+              channelsRef.current = session.configs;
+              statusRef.current = session.status;
+              setChannels(session.configs);
+              setStatus(session.status);
+              setDbcs(session.databases);
+              setDbcDetails(session.details);
+              setFocusedDbcId(session.databases[0]?.dbc_id ?? null);
+              handleChangeTraceDisplayMode(view.display);
+              setTraceChannelFilter(view.channel);
+              setTraceFilterText(view.query);
+              setTraceFilters(view.filters);
+              saveGraphicsSettings(view.graphics);
+              setPlottedSignals(view.plots);
+              setProjectEpoch((n) => n + 1);
+              setActiveTab('bus_config');
+              pushActivity('ok', 'Project restored');
+            }}
+          />
         }
-        onToggleAlarmsMuted={handleToggleAlarmsMuted}
+        activePlotCount={plottedSignals.length}
+        activeLimitAlertCount={activeLimitAlertCount}
+        timingAlertCount={alerts.size}
+        errorFrameCount={errorFrameCount}
+        dbcCount={dbcs.length}
       />
 
-      <main key={projectEpoch} className="workspace-main">
+      <div className="pulse-center">
+        <PulseHeader
+          activeTab={activeTab}
+          status={status}
+          onToggleMeasurement={handleToggleMeasurement}
+          onClearBuffers={handleClearBuffers}
+          onRefreshHardware={async () => {
+            setInterfaces(await api.getHardwareInterfaces());
+            pushActivity('info', 'Refreshed hardware interfaces');
+          }}
+          graphicsWindowSec={graphicsWindowSec}
+          onChangeGraphicsWindowSec={setGraphicsWindowSec}
+          activeLimitAlertCount={activeLimitAlertCount}
+          timingAlertCount={alerts.size}
+          alarmsMuted={alarmsMuted}
+          onToggleAlarmsMuted={handleToggleAlarmsMuted}
+          onOpenLimits={() => setActiveTab('graphics')}
+          railCollapsed={railCollapsed}
+          onToggleRail={handleToggleRail}
+        />
+
+        <main key={projectEpoch} className="workspace-main">
         {(() => {
           const visibleWorkspaceAlerts = Object.values(limitStates).filter(
             (st) => st.breached || st.transientBreach
@@ -1125,6 +1285,9 @@ export const App: React.FC = () => {
             onChangePane={handleChangePlotPane}
             onSeparateSignal={handleSeparatePlotSignal}
             onClearSignals={handleClearPlottedSignals}
+            timeWindowSec={graphicsWindowSec}
+            onChangeTimeWindowSec={setGraphicsWindowSec}
+            theme={theme}
           />
         )}
 
@@ -1177,6 +1340,9 @@ export const App: React.FC = () => {
                 onChangePane={handleChangePlotPane}
                 onSeparateSignal={handleSeparatePlotSignal}
                 onClearSignals={handleClearPlottedSignals}
+                timeWindowSec={graphicsWindowSec}
+                onChangeTimeWindowSec={setGraphicsWindowSec}
+                theme={theme}
               />
             }
           />
@@ -1223,7 +1389,14 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'statistics' && <BusStatistics channels={channels} status={status} {...statistics} />}
+        {activeTab === 'statistics' && (
+          <BusStatistics
+            channels={channels}
+            status={status}
+            {...statistics}
+            uniqueIds={overwriteMap.size}
+          />
+        )}
 
         {activeTab === 'bus_config' && (
           <BusConfigPanel
@@ -1266,19 +1439,19 @@ export const App: React.FC = () => {
             }}
           />
         )}
-      </main>
+        </main>
+      </div>
 
-      <footer className="status-footer">
-        <div className="mono">
-          IPC Stream: {wsConnected ? '● Connected (WS 33Hz Batch)' : '○ Reconnecting...'} · Buffered
-          Frames: {scrollFrames.length} · Unique IDs/PGNs: {overwriteMap.size}
-        </div>
-        <div>
-          Shortcuts: <span className="mono">⌘R / F9</span> Start/Stop ·{' '}
-          <span className="mono">⌘O</span> Load DBC ·{' '}
-          <span className="mono">⌘1..⌘5</span> Views · <span className="mono">⌘K</span> Clear
-        </div>
-      </footer>
+      <PulseStatusRail
+        channels={channels}
+        status={status}
+        wsConnected={wsConnected}
+        bufferedFrames={scrollFrames.length}
+        uniqueIds={overwriteMap.size}
+        activity={activity}
+        activeLimitAlertCount={activeLimitAlertCount}
+        timingAlertCount={alerts.size}
+      />
     </div>
   );
 };

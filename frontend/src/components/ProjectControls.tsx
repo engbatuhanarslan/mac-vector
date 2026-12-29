@@ -84,10 +84,10 @@ export function ProjectControls({view, status, restore}: {
     } finally { setBusy(false); }
   }
   return (
-    <div role="group" aria-label="Project files" style={{display:'flex', gap:4}}>
+    <div role="group" aria-label="Project files" className="pulse-project-stack">
       <button type="button" className="btn" disabled={busy} onClick={() => void transfer()}
         title={'Download channels, DBCs, TX definitions, filters and plots to ' + fileName}>Save Project</button>
-      <span title={locked ? 'Stop measurement, recording and replay to open a project.' : 'Open a .mvproj file'}>
+      <span style={{ display: 'contents' }} title={locked ? 'Stop measurement, recording and replay to open a project.' : 'Open a .mvproj file'}>
         <button type="button" className="btn" disabled={busy || locked} onClick={() => input.current?.click()}>Open Project</button>
       </span>
       <input ref={input} type="file" accept=".mvproj,.json" hidden aria-label="Open project file"

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getApiBase } from '../api/client';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
 import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
@@ -20,6 +20,8 @@ interface BusStatisticsData {
   errors: {timestamp: number; channel: string; message: string}[];
 }
 const empty: BusStatisticsData = {messages: [], errors: []};
+const HISTORY_LEN = 30;
+const SERIES_COLORS = ['#0b74de', '#16a34a', '#f59e0b', '#ef4444'];
 
 export function useBusStatistics(visible: boolean, running: boolean, project: number) {
   const [snapshot, setSnapshot] = useState(empty);
@@ -69,15 +71,58 @@ function hexId(m: MessageStat) {
   return '0x' + m.arbitration_id.toString(16).toUpperCase().padStart(m.is_extended ? 8 : 3, '0');
 }
 
-export function BusStatistics({channels, status, snapshot, error}: {
+function buildPolylinePath(values: number[], width: number, height: number, maxVal: number): string {
+  if (values.length === 0) return '';
+  const padX = 6;
+  const padY = 8;
+  const innerW = width - padX * 2;
+  const innerH = height - padY * 2;
+  const denom = Math.max(1e-6, maxVal);
+  if (values.length === 1) {
+    const y = padY + innerH - (values[0] / denom) * innerH;
+    return `M ${padX} ${y.toFixed(1)} L ${(width - padX).toFixed(1)} ${y.toFixed(1)}`;
+  }
+  return values
+    .map((v, idx) => {
+      const x = padX + (idx / (HISTORY_LEN - 1)) * innerW;
+      const clamped = Math.max(0, Math.min(denom, v));
+      const y = padY + innerH - (clamped / denom) * innerH;
+      return `${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+    })
+    .join(' ');
+}
+
+function DeltaLabel({ delta, unit, invertGood }: { delta: number | null; unit: string; invertGood?: boolean }) {
+  if (delta === null || !Number.isFinite(delta) || Math.abs(delta) < 0.05) {
+    return <span className="pulse-kpi-delta is-flat">→ 0{unit}</span>;
+  }
+  const positive = delta > 0;
+  const isGood = invertGood ? !positive : positive;
+  return (
+    <span className={`pulse-kpi-delta ${isGood ? 'is-good' : 'is-bad'}`}>
+      {positive ? '↗ +' : '↘ '}
+      {delta.toFixed(1)}
+      {unit}
+    </span>
+  );
+}
+
+interface TrendPoint {
+  fps: number;
+  loads: Record<string, number>;
+}
+
+export function BusStatistics({channels, status, snapshot, error, uniqueIds}: {
   channels: Record<string, ChannelConfig>;
   status: EngineStatusSnapshot;
   snapshot: BusStatisticsData;
   error: string;
+  uniqueIds?: number;
 }) {
   const [channel, setChannel] = useState('');
   const [query, setQuery] = useState('');
   const [onlyAlerts, setOnlyAlerts] = useState(false);
+
   const selected = Object.values(channels).filter(c => !channel || c.id === channel);
   const matching = snapshot.messages.filter(m => (!channel || channel === m.channel) &&
     hexId(m).toLowerCase().includes(query.trim().toLowerCase()));
@@ -85,51 +130,248 @@ export function BusStatistics({channels, status, snapshot, error}: {
   const messages = onlyAlerts ? Array.from(alerts.values()) : matching;
   const events = snapshot.errors.filter(e => !channel || channel === e.channel)
     .sort((a,b) => b.timestamp-a.timestamp);
+
+  // Aggregate KPI metrics across selected channels
+  const totalFps = selected.reduce((sum, c) => sum + (status.channels[c.id]?.fps ?? 0), 0);
+  const enabledSelected = selected.filter(c => c.enabled);
+  const avgLoad = enabledSelected.length > 0
+    ? enabledSelected.reduce((sum, c) => sum + (status.channels[c.id]?.bus_load_pct ?? 0), 0) / enabledSelected.length
+    : 0;
+  const totalErrors = selected.reduce(
+    (sum, c) => sum + (status.channels[c.id]?.error_count ?? 0) + (status.channels[c.id]?.tx_failed_count ?? 0),
+    0
+  );
+  const totalUnique = uniqueIds ?? snapshot.messages.length;
+
+  const prevRef = useRef<{ fps: number; load: number; errors: number; unique: number } | null>(null);
+  const [deltas, setDeltas] = useState<{ fps: number | null; load: number | null; errors: number | null; unique: number | null }>({
+    fps: null,
+    load: null,
+    errors: null,
+    unique: null,
+  });
+  const [history, setHistory] = useState<TrendPoint[]>([]);
+
+  useEffect(() => {
+    const loads: Record<string, number> = {};
+    for (const c of selected) {
+      loads[c.id] = status.channels[c.id]?.bus_load_pct ?? 0;
+    }
+    if (prevRef.current) {
+      setDeltas({
+        fps: totalFps - prevRef.current.fps,
+        load: avgLoad - prevRef.current.load,
+        errors: totalErrors - prevRef.current.errors,
+        unique: totalUnique - prevRef.current.unique,
+      });
+    }
+    prevRef.current = { fps: totalFps, load: avgLoad, errors: totalErrors, unique: totalUnique };
+    if (status.running) {
+      setHistory(prev => [...prev, { fps: totalFps, loads }].slice(-HISTORY_LEN));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot, status.running, channel]);
+
+  const maxLoad = Math.max(
+    10,
+    ...history.flatMap(pt => selected.map(c => pt.loads[c.id] ?? 0))
+  );
+  const maxFps = Math.max(50, ...history.map(pt => pt.fps)) * 1.15;
+
   return (
-    <section className="panel bus-stats" aria-label="CAN Bus Statistics">
-      <div className="panel-header">
-        <div className="panel-title-group">
-          <h2 className="panel-title">CAN Bus Statistics</h2>
-          <span className={'badge ' + (status.running ? 'badge-emerald' : 'badge-amber')}>
-            {status.running ? 'Live · 500 ms refresh' : 'Measurement stopped'}
-          </span>
+    <section className="bus-stats" aria-label="CAN Bus Statistics">
+      {error && <div role="alert" className="notice-banner notice-banner-error">{error}</div>}
+
+      {/* Pulse KPI Tile Row */}
+      <div className="pulse-kpi-grid">
+        <div className="pulse-kpi-card">
+          <span className="pulse-kpi-label">Avg Bus Load (est.)</span>
+          <div className="pulse-kpi-value-row">
+            <span className="pulse-kpi-value">{avgLoad.toFixed(1)}%</span>
+            <DeltaLabel delta={deltas.load} unit="%" invertGood />
+          </div>
         </div>
-        <div className="panel-toolbar">
-          <label style={{display:'flex',gap:5,alignItems:'center',fontSize:'var(--text-sm)'}}>
-            <input type="checkbox" checked={onlyAlerts} onChange={e => setOnlyAlerts(e.target.checked)} />
-            Late or missing ({alerts.size})
-          </label>
-          <select className="select" aria-label="Statistics channel" value={channel} onChange={e => setChannel(e.target.value)}>
-            <option value="">All channels</option>
-            {Object.keys(channels).map(id => <option key={id}>{id}</option>)}
-          </select>
-          <input className="input" type="search" aria-label="Filter statistics by CAN ID" value={query}
-            onChange={e => setQuery(e.target.value)} placeholder="Filter hex ID" />
+        <div className="pulse-kpi-card">
+          <span className="pulse-kpi-label">Frame Throughput</span>
+          <div className="pulse-kpi-value-row">
+            <span className="pulse-kpi-value">{totalFps.toFixed(0)} fps</span>
+            <DeltaLabel delta={deltas.fps} unit="" />
+          </div>
+        </div>
+        <div className="pulse-kpi-card">
+          <span className="pulse-kpi-label">Errors & TX Failed</span>
+          <div className="pulse-kpi-value-row">
+            <span className="pulse-kpi-value" style={{ color: totalErrors > 0 ? 'var(--accent-coral)' : 'var(--text-primary)' }}>
+              {totalErrors}
+            </span>
+            <DeltaLabel delta={deltas.errors} unit="" invertGood />
+          </div>
+        </div>
+        <div className="pulse-kpi-card">
+          <span className="pulse-kpi-label">Unique IDs / PGNs</span>
+          <div className="pulse-kpi-value-row">
+            <span className="pulse-kpi-value">{totalUnique}</span>
+            <DeltaLabel delta={deltas.unique} unit="" />
+          </div>
         </div>
       </div>
-      <div className="panel-body">
-        {error && <div role="alert" className="notice-banner notice-banner-error">{error}</div>}
-        <div className="stats-channels">
-          {selected.map(c => {
-            const s = status.channels[c.id];
-            const mode = getInterfaceShortBadge(c);
-            return <article key={c.id}>
-              <header><strong>{c.id}</strong><span className={'badge ' + mode.badgeClass}>{mode.label}</span>
-                <span>{c.enabled ? s?.status : 'disabled'}</span></header>
+
+      {/* Pulse Chart Cards Row */}
+      <div className="stats-charts-grid">
+        <div className="pulse-card">
+          <div className="pulse-card-head">
+            <div>
+              <h3 className="pulse-card-title">Bus Load Trend</h3>
+              <p className="pulse-card-subtitle">Estimated utilization (%) over recent polls</p>
+            </div>
+            <div className="pulse-legend">
+              {selected.map((c, idx) => (
+                <span key={c.id} className="pulse-legend-item">
+                  <span className="pulse-legend-dot" style={{ background: SERIES_COLORS[idx % SERIES_COLORS.length] }} />
+                  {c.id}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="stats-svg-wrap">
+            <svg viewBox="0 0 360 120" preserveAspectRatio="none" aria-label="Bus load trend chart">
+              {[0.25, 0.5, 0.75, 1].map((frac) => (
+                <line
+                  key={frac}
+                  x1="6"
+                  x2="354"
+                  y1={8 + (1 - frac) * 104}
+                  y2={8 + (1 - frac) * 104}
+                  stroke="var(--border-subtle)"
+                  strokeDasharray="3 3"
+                />
+              ))}
+              {selected.map((c, idx) => {
+                const vals = history.map(pt => pt.loads[c.id] ?? 0);
+                const d = buildPolylinePath(vals, 360, 120, maxLoad);
+                return d ? (
+                  <path
+                    key={c.id}
+                    d={d}
+                    fill="none"
+                    stroke={SERIES_COLORS[idx % SERIES_COLORS.length]}
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                ) : null;
+              })}
+            </svg>
+            <div className="stats-svg-axis">
+              <span>{maxLoad.toFixed(0)}%</span>
+              <span>0%</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="pulse-card">
+          <div className="pulse-card-head">
+            <div>
+              <h3 className="pulse-card-title">Frame Throughput</h3>
+              <p className="pulse-card-subtitle">Total frames per second across selected channels</p>
+            </div>
+            <div className="pulse-legend">
+              <span className="pulse-legend-item">
+                <span className="pulse-legend-dot" style={{ background: 'var(--accent-blue)' }} />
+                Frames/s
+              </span>
+            </div>
+          </div>
+          <div className="stats-svg-wrap">
+            <svg viewBox="0 0 360 120" preserveAspectRatio="none" aria-label="Frame throughput chart">
+              {[0.25, 0.5, 0.75, 1].map((frac) => (
+                <line
+                  key={frac}
+                  x1="6"
+                  x2="354"
+                  y1={8 + (1 - frac) * 104}
+                  y2={8 + (1 - frac) * 104}
+                  stroke="var(--border-subtle)"
+                  strokeDasharray="3 3"
+                />
+              ))}
+              {history.length > 0 && (
+                <path
+                  d={buildPolylinePath(history.map(pt => pt.fps), 360, 120, maxFps)}
+                  fill="none"
+                  stroke="var(--accent-blue)"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+            </svg>
+            <div className="stats-svg-axis">
+              <span>{Math.round(maxFps)} fps</span>
+              <span>0</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Per-channel Detail Cards */}
+      <div className="stats-channels">
+        {selected.map(c => {
+          const s = status.channels[c.id];
+          const mode = getInterfaceShortBadge(c);
+          const load = s?.bus_load_pct ?? 0;
+          const loadClass = load > 75 ? 'high' : load > 40 ? 'warn' : '';
+          return (
+            <article key={c.id} className="pulse-card">
+              <header className="stats-channel-head">
+                <span className="pulse-rail-channel-id">
+                  <span className={`status-dot ${s?.status === 'connected' && status.running ? 'live' : s?.status === 'error' ? 'error' : ''}`} />
+                  <strong>{c.id}</strong>
+                </span>
+                <span className={'badge ' + mode.badgeClass}>{mode.label}</span>
+                <span className="text-muted-xs" style={{ marginLeft: 'auto' }}>
+                  {c.enabled ? s?.status || 'ready' : 'disabled'} · {Math.round(c.bitrate / 1000)}k
+                </span>
+              </header>
+              <div className="load-meter" style={{ marginTop: 10 }}>
+                <div className={`load-meter-fill ${loadClass}`} style={{ width: `${Math.min(100, load)}%` }} />
+              </div>
               <div className="stats-metrics">
                 <span>Frames/s<b>{(s?.fps ?? 0).toFixed(1)}</b></span>
-                <span>Bus load (est.)<b>{(s?.bus_load_pct ?? 0).toFixed(2)}%</b></span>
+                <span>Bus load (est.)<b>{load.toFixed(2)}%</b></span>
                 <span>RX<b>{s?.rx_count ?? 0}</b></span>
                 <span>TX accepted<b>{s?.tx_count ?? 0}</b></span>
                 <span>TX failed<b>{s?.tx_failed_count ?? 0}</b></span>
                 <span>Bus errors<b>{s?.error_count ?? 0}</b></span>
               </div>
-              {(s?.bus_warning || s?.error_message) && <div className="stats-warning">{s.bus_warning || s.error_message}</div>}
-            </article>;
-          })}
+              {(s?.bus_warning || s?.error_message) && <div className="stats-warning" style={{ marginTop: 8 }}>{s.bus_warning || s.error_message}</div>}
+            </article>
+          );
+        })}
+      </div>
+
+      {/* Message Frequency Card */}
+      <section className="panel" aria-label="Live message frequency card">
+        <div className="panel-header">
+          <div className="panel-title-group">
+            <h3 className="panel-title">Message frequency · {messages.length}</h3>
+            <span className={'badge ' + (status.running ? 'badge-emerald' : 'badge-amber')}>
+              {status.running ? 'Live · 500 ms refresh' : 'Measurement stopped'}
+            </span>
+          </div>
+          <div className="panel-toolbar">
+            <label style={{display:'flex',gap:5,alignItems:'center',fontSize:'var(--text-sm)'}}>
+              <input type="checkbox" checked={onlyAlerts} onChange={e => setOnlyAlerts(e.target.checked)} />
+              Late or missing ({alerts.size})
+            </label>
+            <select className="select" aria-label="Statistics channel" value={channel} onChange={e => setChannel(e.target.value)}>
+              <option value="">All channels</option>
+              {Object.keys(channels).map(id => <option key={id}>{id}</option>)}
+            </select>
+            <input className="input" type="search" aria-label="Filter statistics by CAN ID" value={query}
+              onChange={e => setQuery(e.target.value)} placeholder="Filter hex ID" />
+          </div>
         </div>
-        <p>Live frames only · Up to 4,096 recent ID, channel and direction combinations · TX counts driver acceptance · Bus load is estimated</p>
-        <h3>Message frequency · {messages.length}</h3>
         <div className="stats-scroll">
           <table aria-label="Live message frequency">
             <thead><tr><th>Channel</th><th>CAN ID</th><th>Direction</th><th>Count</th><th>Hz</th><th>Last seen</th><th>Expected cycle</th><th>RX timing</th></tr></thead>
@@ -149,9 +391,16 @@ export function BusStatistics({channels, status, snapshot, error}: {
           </table>
           {!messages.length && <p>{onlyAlerts ? 'No late or missing messages in this selection.' : query ? 'No matching CAN ID.' : status.running ? 'Waiting for live traffic.' : 'Start measurement to collect live traffic.'}</p>}
         </div>
-        <p>RX timing uses the DBC cycle or learns a stable period from incoming frames.
-          Late after 1.5 cycles (at least 50 ms overdue), missing after 3 cycles (at least 150 ms overdue).</p>
-        <h3>Error history · {events.length} (up to 200)</h3>
+        <p className="stats-footnote">
+          Live frames only · Up to 4,096 recent ID, channel and direction combinations · TX counts driver acceptance · RX timing flags late after 1.5 cycles (≥50 ms) and missing after 3 cycles (≥150 ms).
+        </p>
+      </section>
+
+      {/* Error History Card */}
+      <section className="panel" aria-label="Channel error history card">
+        <div className="panel-header">
+          <h3 className="panel-title">Error history · {events.length} (up to 200)</h3>
+        </div>
         <div className="stats-scroll">
           {!events.length ? <p>No errors recorded for the selected channels.</p> :
             <table aria-label="Channel error history">
@@ -162,7 +411,7 @@ export function BusStatistics({channels, status, snapshot, error}: {
               </tr>)}</tbody>
             </table>}
         </div>
-      </div>
+      </section>
     </section>
   );
 }

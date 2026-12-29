@@ -1,0 +1,211 @@
+import React from 'react';
+import type { EngineStatusSnapshot } from '../types';
+import type { WorkspaceTab } from './TopToolbar';
+import {
+  IconBell,
+  IconBellOff,
+  IconClock,
+  IconPlay,
+  IconRefresh,
+  IconSidebarRight,
+  IconStop,
+} from './Icons';
+
+const VIEW_META: Record<WorkspaceTab, { title: string; subtitle: string }> = {
+  trace: {
+    title: 'Trace Monitor',
+    subtitle: 'Live CAN, CAN FD & J1939 frames with signal decoding',
+  },
+  graphics: {
+    title: 'Graphics Plotter',
+    subtitle: 'Real-time 60 FPS signal oscilloscope & cursor analysis',
+  },
+  split_trace_graphics: {
+    title: 'Split: Trace + Graphics',
+    subtitle: 'Synchronized frame stream and live waveform oscilloscope',
+  },
+  candb: {
+    title: 'CANdb++ Studio',
+    subtitle: 'DBC database viewer, 8×8 bit matrix & signal editor',
+  },
+  vss: {
+    title: 'VSS Signals',
+    subtitle: 'Vehicle Signal Specification tree & DBC mappings',
+  },
+  transmit: {
+    title: 'Transmit & Logging',
+    subtitle: 'Interactive CAN TX generator, recording & offline replay',
+  },
+  statistics: {
+    title: 'Bus Statistics',
+    subtitle: 'Throughput, estimated bus load, timing alerts & errors',
+  },
+  bus_config: {
+    title: 'Bus & Hardware Config',
+    subtitle: 'Interfaces, bitrates, DBC bindings & channel diagnostics',
+  },
+};
+
+interface PulseHeaderProps {
+  activeTab: WorkspaceTab;
+  status: EngineStatusSnapshot;
+  onToggleMeasurement: () => void;
+  onClearBuffers: () => void;
+  onRefreshHardware?: () => void;
+  graphicsWindowSec: number;
+  onChangeGraphicsWindowSec: (sec: number) => void;
+  activeLimitAlertCount: number;
+  timingAlertCount: number;
+  alarmsMuted: boolean;
+  onToggleAlarmsMuted: () => void;
+  onOpenLimits: () => void;
+  railCollapsed: boolean;
+  onToggleRail: () => void;
+}
+
+export const PulseHeader: React.FC<PulseHeaderProps> = ({
+  activeTab,
+  status,
+  onToggleMeasurement,
+  onClearBuffers,
+  onRefreshHardware,
+  graphicsWindowSec,
+  onChangeGraphicsWindowSec,
+  activeLimitAlertCount,
+  timingAlertCount,
+  alarmsMuted,
+  onToggleAlarmsMuted,
+  onOpenLimits,
+  railCollapsed,
+  onToggleRail,
+}) => {
+  const meta = VIEW_META[activeTab];
+  const showTimeSpan =
+    activeTab === 'graphics' || activeTab === 'split_trace_graphics';
+  const totalAlerts = activeLimitAlertCount + timingAlertCount;
+
+  return (
+    <header className="pulse-header" role="banner">
+      <div className="pulse-header-left">
+        <div className="pulse-header-titles">
+          <h1 className="pulse-header-title">{meta.title}</h1>
+          <p className="pulse-header-subtitle">{meta.subtitle}</p>
+        </div>
+      </div>
+
+      <div className="pulse-header-actions">
+        {showTimeSpan && (
+          <label
+            className="pulse-header-chip"
+            title="Oscilloscope time span"
+            style={{ padding: '0 8px', cursor: 'pointer' }}
+          >
+            <IconClock size={14} />
+            <select
+              id="sel-header-time-span"
+              aria-label="Oscilloscope time span"
+              value={graphicsWindowSec}
+              onChange={(e) => onChangeGraphicsWindowSec(Number(e.target.value))}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--text-primary)',
+                fontFamily: 'var(--font-mono)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 600,
+                cursor: 'pointer',
+                outline: 'none',
+              }}
+            >
+              <option value={5}>Last 5s</option>
+              <option value={15}>Last 15s</option>
+              <option value={30}>Last 30s</option>
+              <option value={60}>Last 60s</option>
+            </select>
+          </label>
+        )}
+
+        {activeTab === 'bus_config' && onRefreshHardware ? (
+          <button
+            type="button"
+            className="btn pulse-header-chip"
+            onClick={onRefreshHardware}
+            title="Refresh detected hardware interfaces"
+          >
+            <IconRefresh size={14} />
+            <span>Refresh</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn pulse-header-chip"
+            onClick={onClearBuffers}
+            title="Clear Trace and Graphics Signal Buffers (Cmd+K)"
+          >
+            <IconRefresh size={14} />
+            <span>Clear</span>
+          </button>
+        )}
+
+        {activeLimitAlertCount > 0 && (
+          <button
+            id="btn-nav-limit-alert-badge"
+            type="button"
+            className="btn btn-xs btn-stop"
+            onClick={onOpenLimits}
+            title="Signal limit violation active — click to open Graphics Limits"
+          >
+            ⚠ {activeLimitAlertCount} Alert{activeLimitAlertCount === 1 ? '' : 's'}
+          </button>
+        )}
+
+        <button
+          id="btn-global-mute-alarms"
+          type="button"
+          className={`pulse-icon-btn pulse-bell-btn ${alarmsMuted ? 'btn-active' : ''}`}
+          onClick={onToggleAlarmsMuted}
+          aria-label={
+            alarmsMuted
+              ? 'Unmute signal limit audio warnings'
+              : 'Mute signal limit audio warnings'
+          }
+          title={
+            alarmsMuted
+              ? 'Alarms muted — click to unmute audio warnings'
+              : totalAlerts > 0
+              ? `${totalAlerts} active alarm(s) — click to mute sound`
+              : 'Mute signal limit audio warnings'
+          }
+        >
+          {alarmsMuted ? <IconBellOff size={15} /> : <IconBell size={15} />}
+          {totalAlerts > 0 && !alarmsMuted && (
+            <span className="pulse-bell-dot" aria-hidden="true" />
+          )}
+        </button>
+
+        <button
+          id="btn-toggle-measurement"
+          type="button"
+          className={`btn pulse-primary-cta ${status.running ? 'btn-stop' : 'btn-start'}`}
+          onClick={onToggleMeasurement}
+          title="Start or Stop CAN Bus Measurement (Cmd+R / F9)"
+        >
+          {status.running ? <IconStop size={13} /> : <IconPlay size={13} />}
+          <span>{status.running ? 'Stop' : 'Start'}</span>
+        </button>
+
+        <button
+          id="btn-toggle-rail"
+          type="button"
+          className="pulse-icon-btn"
+          onClick={onToggleRail}
+          title={railCollapsed ? 'Show Bus Status rail' : 'Hide Bus Status rail'}
+          aria-label={railCollapsed ? 'Show Bus Status rail' : 'Hide Bus Status rail'}
+          aria-expanded={!railCollapsed}
+        >
+          <IconSidebarRight size={15} />
+        </button>
+      </div>
+    </header>
+  );
+};
