@@ -107,10 +107,8 @@ const PAD_BOTTOM = 26;
 const LANE_GAP = 14;
 const MIN_LANE_HEIGHT = 124;
 
-function interpolateAt(points: SignalSamplePoint[], t: number): number | null {
-  if (!points.length) return null;
-  if (t <= points[0].t) return points[0].v;
-  if (t >= points[points.length - 1].t) return points[points.length - 1].v;
+// Time-ordered samples can share a timestamp. Keep the first match at the boundary.
+function firstSampleAtOrAfter(points: SignalSamplePoint[], t: number): number {
   let lo = 0;
   let hi = points.length - 1;
   while (lo <= hi) {
@@ -118,7 +116,14 @@ function interpolateAt(points: SignalSamplePoint[], t: number): number | null {
     if (points[mid].t < t) lo = mid + 1;
     else hi = mid - 1;
   }
-  const idx = Math.max(1, lo);
+  return lo;
+}
+
+function interpolateAt(points: SignalSamplePoint[], t: number): number | null {
+  if (!points.length) return null;
+  if (t <= points[0].t) return points[0].v;
+  if (t >= points[points.length - 1].t) return points[points.length - 1].v;
+  const idx = Math.max(1, firstSampleAtOrAfter(points, t));
   const p0 = points[idx - 1];
   const p1 = points[idx];
   const span = p1.t - p0.t;
@@ -710,9 +715,10 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       const tSpan = Math.max(0.001, tMax - tMin);
       const ySpan = Math.max(1e-6, yMax - yMin);
 
-      for (let i = 0; i < pts.length; i++) {
+      // Seek each frame because live buffers roll over in place. Keep the clipping margin.
+      const start = firstSampleAtOrAfter(pts, tMin - 0.5);
+      for (let i = start; i < pts.length; i++) {
         const p = pts[i];
-        if (p.t < tMin - 0.5) continue;
         if (p.t > tMax + 0.5) break;
         const x = x0 + ((p.t - tMin) / tSpan) * w;
         const y = y0 + (1 - (p.v - yMin) / ySpan) * h;
