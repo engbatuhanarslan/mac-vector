@@ -25,6 +25,7 @@
     },
     "files": [
       "electron/**/*",
+      "docs/assets/macvector-icon.svg",
       "frontend/dist/**/*",
       "package.json"
     ],

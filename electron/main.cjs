@@ -6,11 +6,12 @@ const net = require('net');
 const path = require('path');
 
 let mainWindow = null;
+let quitting = false;
 let backendProcess = null;
 let backendPort = Number(process.env.MACVECTOR_PORT || 8765);
 
 function findFreePort(preferred) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const srv = net.createServer();
     srv.listen(preferred, '127.0.0.1', () => {
       const addr = srv.address();
@@ -18,6 +19,7 @@ function findFreePort(preferred) {
     });
     srv.on('error', () => {
       const fallback = net.createServer();
+      fallback.once('error', reject);
       fallback.listen(0, '127.0.0.1', () => {
         const addr = fallback.address();
         fallback.close(() => resolve(addr.port));
@@ -26,13 +28,24 @@ function findFreePort(preferred) {
   });
 }
 
-function waitForBackend(port, timeoutMs = 15000) {
+function waitForBackend(port, child, timeoutMs = 15000) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
+    let finished = false;
+    const fail = error => {
+      finished = true;
+      reject(error);
+    };
+    child.once('error', fail);
+    child.once('exit', (code, signal) => fail(new Error(
+      `MacVector CAN engine exited during startup (${signal ?? code})`
+    )));
     const check = () => {
+      if (finished) return;
       const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+        res.resume();
         if (res.statusCode === 200) {
-          res.resume();
+          finished = true;
           resolve();
         } else {
           retry();
@@ -40,13 +53,13 @@ function waitForBackend(port, timeoutMs = 15000) {
       });
       req.on('error', retry);
       req.setTimeout(1000, () => {
-        req.destroy();
-        retry();
+        req.destroy(new Error('Health check timed out'));
       });
     };
     const retry = () => {
+      if (finished) return;
       if (Date.now() - started > timeoutMs) {
-        reject(new Error('Timed out waiting for MacVector Python CAN engine'));
+        fail(new Error('Timed out waiting for MacVector Python CAN engine'));
       } else {
         setTimeout(check, 200);
       }
@@ -107,7 +120,7 @@ async function startPythonBackend() {
     process.stderr.write(`[macvector-engine] ${chunk}`);
   });
 
-  await waitForBackend(backendPort);
+  await waitForBackend(backendPort, backendProcess);
 }
 
 function stopPythonBackend() {
@@ -263,6 +276,7 @@ ipcMain.handle('dialog:save-signal-export', async (event, { defaultFilename, byt
 
 async function createWindow() {
   mainWindow = new BrowserWindow({
+    show: false,
     width: 1460,
     height: 920,
     minWidth: 1024,
@@ -276,12 +290,48 @@ async function createWindow() {
     },
   });
 
-  const devUrl = process.env.MACVECTOR_DEV_URL;
-  if (devUrl) {
-    await mainWindow.loadURL(devUrl);
-  } else {
-    // Load directly from the embedded Python FastAPI + WebSocket engine serving frontend/dist
-    await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
+  const win = mainWindow;
+  const url = process.env.MACVECTOR_DEV_URL || `http://127.0.0.1:${backendPort}/`;
+  let deadline;
+  try {
+    await new Promise((resolve, reject) => {
+      deadline = setTimeout(() => reject(new Error('Timed out opening the MacVector workspace')), 30000);
+      backendProcess.once('exit', (code, signal) =>
+        reject(new Error(`MacVector CAN engine exited while opening the workspace (${signal ?? code})`)));
+      win.webContents.ipc.once('workspace:ready', () => resolve());
+      win.webContents.once('render-process-gone', (_, details) =>
+        reject(new Error(`Workspace stopped during startup (${details.reason})`)));
+      win.once('closed', () => reject(new Error('Workspace closed during startup')));
+      win.loadURL(url).catch(reject);
+    });
+    if (!quitting) win.show();
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+async function launch() {
+  let splash;
+  try {
+    splash = new BrowserWindow({
+      width: 360, height: 280, frame: false, resizable: false,
+      backgroundColor: '#0e1116', title: 'Starting MacVector',
+      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+    });
+    // Closing the startup window manually cancels the launch.
+    splash.once('close', () => { if (!quitting) app.quit(); });
+    await splash.loadFile(path.join(__dirname, 'launch.html'));
+    if (quitting) return;
+    await startPythonBackend();
+    if (!quitting) await createWindow();
+  } catch (error) {
+    if (!quitting) {
+      if (splash && !splash.isDestroyed()) splash.hide();
+      dialog.showErrorBox('MacVector could not start', error.message);
+      app.quit();
+    }
+  } finally {
+    if (splash && !splash.isDestroyed()) splash.destroy();
   }
 }
 
@@ -291,17 +341,17 @@ app.whenReady().then(async () => {
     app.dock.setIcon(path.join(__dirname, '../assets/mac/MacVector.iconset/icon_512x512@2x.png'));
   }
   buildNativeMacMenu();
-  await startPythonBackend();
-  await createWindow();
+  await launch();
 
   app.on('activate', async () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      await createWindow();
+      await launch();
     }
   });
 });
 
 app.on('before-quit', () => {
+  quitting = true;
   stopPythonBackend();
 });
 

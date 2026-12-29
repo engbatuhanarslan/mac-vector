@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'">
+  <title>Starting MacVector</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+      background: #0e1116; color: #f3f7fc; text-align: center; font: 14px system-ui; }
+    h1 { margin: 8px 0 4px; font-size: 24px; font-weight: 600; }
+    p { color: #bfd0e2; margin: 0; }
+    p::after { content: ""; display: block; margin: 18px auto 0; width: 112px;
+      height: 3px; border-radius: 3px; background: linear-gradient(90deg,#59baff,#54ebc8); }
+    @media (prefers-reduced-motion: no-preference) {
+      p::after { animation: pulse 1.2s ease-in-out infinite alternate; }
+      @keyframes pulse { to { opacity: .35; } }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="../docs/assets/macvector-icon.svg" width="96" height="96" alt="">
+    <h1>MacVector</h1>
+    <p role="status">Starting workspace…</p>
+  </main>
+</body>
+</html>
