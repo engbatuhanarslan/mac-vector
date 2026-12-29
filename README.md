@@ -4,9 +4,9 @@
 
 [Run from source](#run-from-source) · [Follow an engine speed signal](#follow-an-engine-speed-signal) · [Connect hardware](#connect-hardware) · [Build the desktop app](#build-the-desktop-app)
 
-![MacVector split view with an expanded J1939 engine message on the left and two live speed plots on the right](docs/screenshots/workspace.png)
+![MacVector in light mode with the CAN trace and live speed plots side by side](docs/screenshots/workspace.png)
 
-*Split: Trace + Graphics (⌘3) keeps the decoded message beside its history. The screenshots in this guide use the built-in simulators.*
+*Split: Trace + Graphics (⌘3) shows incoming frames alongside motor and engine speed. All screenshots use the built-in simulators.*
 
 ## Run from source
 
@@ -26,7 +26,9 @@ npm start
 
 ## Follow an engine speed signal
 
-Click **Start Measurement** (⌘R). Both channel badges should say **SIM**, and their **Rx** counters should start climbing. A CAN database (DBC) tells MacVector how to turn each message's bytes into named values with units.
+To match the screenshots, select **Light theme** at the bottom of the left sidebar. If the button says **Dark theme**, light mode is already on.
+
+Under **Quick Access**, click **Start Measurement** (⌘R). In **Bus Status** on the right, look for **SIM** on both channels and check that the **RX** counters are climbing. A CAN database (DBC) tells MacVector how to turn each message's bytes into named values with units.
 
 | Channel | Simulated traffic | Sample database | Signal to watch |
 | --- | --- | --- | --- |
@@ -35,9 +37,9 @@ Click **Start Measurement** (⌘R). Both channel badges should say **SIM**, and 
 
 ### 1. Find the message in Trace Monitor
 
-Open **Trace Monitor** (⌘1), choose **PGN 61444 (EEC1)** and expand the row with the arrow in the **Sig** column. The parameter group number (PGN) identifies the J1939 message. Inside it, SPN 190 identifies the engine speed signal.
+Open **Trace Monitor** (⌘1), select **PGN 61444 (EEC1)** under **Quick Presets** and expand the row with the arrow in the **Sig** column. The parameter group number (PGN) identifies the J1939 message. Inside it, SPN 190 identifies the engine speed signal.
 
-![Trace Monitor filtered to PGN 61444 with eight decoded EEC1 signals including EngineSpeed at 1744.8 rpm](docs/screenshots/trace-eec1.png)
+![Trace Monitor filtered to PGN 61444 with the EEC1 row expanded to show EngineSpeed in rpm](docs/screenshots/trace-eec1.png)
 
 **Overwrite Mode** updates one row in place so you can watch the cycle time and changing bytes. Switch to **Chronological Mode** to see arrival order. **Pause / Freeze** holds the view for inspection.
 
@@ -47,7 +49,7 @@ Open **CANdb++ Studio** (⌘4), choose `j1939_heavy_duty.dbc`, select **EEC1** a
 
 ![The EEC1 bit matrix highlights EngineSpeed at start bit 24, with length 16, Intel byte order and a scale of 0.125](docs/screenshots/dbc-engine-speed.png)
 
-In the trace above, those bytes are `86 36`. The DBC specifies little-endian order, so the raw value is `0x3686`, or 13,958. Multiply by the scale of 0.125 to get **1,744.75 rpm**, displayed as **1,744.8 rpm**.
+In the trace above, those bytes are `46 1C`. The DBC specifies little-endian order, so the raw value is `0x1C46`, or 7,238. Multiply by the scale of 0.125 to get **904.75 rpm**, displayed as **904.8 rpm**.
 
 To edit a definition, review the start bit, length, byte order, scale and unit. Use **Apply Signal Changes**, then **Export / Save .dbc** to keep a copy. The editor checks for overlapping signals and accounts for multiplexed layouts.
 
