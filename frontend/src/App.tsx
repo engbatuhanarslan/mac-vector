@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiBase, getWsUrl } from './api/client';
 import { BusStatistics, timingAlerts, useBusStatistics } from './components/BusStatistics';
-import type { DbcVssMapping } from './components/vssMapping';
+import { appendMappedFrame, vssPlot } from './components/vssPlot';
+import { dbcSources, mappingError, type DbcVssMapping } from './components/vssMapping';
 import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
@@ -306,6 +307,23 @@ export const App: React.FC = () => {
     [plottedSignals]
   );
 
+  const mappedPlots = useRef(new Map<string, ReturnType<typeof vssPlot>>());
+  useEffect(() => {
+    if (!mappedPlots.current.size) return;
+    const sources = dbcSources(dbcDetails);
+    const removed = new Set<string>();
+    for (const [key, plot] of mappedPlots.current) {
+      const db = sources.find(s => s.message === plot.row.dbc_message && s.signal === plot.row.dbc_signal);
+      if (plottedSignalKeys.has(key) && vssMappings.includes(plot.row) && db &&
+          channels[plot.channel]?.dbc_ids.includes(db.dbcId) &&
+          !mappingError(plot.row, sources, [plot.node], [])) continue;
+      mappedPlots.current.delete(key);
+      signalBuffersRef.current.delete(key);
+      removed.add(key);
+    }
+    if (removed.size) setPlottedSignals(prev => prev.filter(s => !removed.has(s.key)));
+  }, [plottedSignalKeys, vssMappings, dbcDetails, channels]);
+
   const [wsConnected, setWsConnected] = useState<boolean>(false);
 
   const handleChangeTraceDisplayMode = useCallback((mode: 'overwrite' | 'scroll') => {
@@ -448,6 +466,9 @@ export const App: React.FC = () => {
 
       for (const f of incoming) {
         if (f.is_error || f.is_remote) continue;
+        for (const plot of mappedPlots.current.values()) {
+          appendMappedFrame(plot, f, signalBuffersRef.current, MAX_SIGNAL_SAMPLES);
+        }
         const msgPart = f.message_name || f.id_hex;
         for (const [sigName, sigVal] of Object.entries(f.signals)) {
           if (typeof sigVal.value !== 'number' || !Number.isFinite(sigVal.value)) continue;
@@ -772,7 +793,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handlePlotFromTrace = useCallback(
-    (key: string, unit = '') => {
+    (key: string, unit = '', label?: string) => {
       setPlottedSignals((prev) => {
         if (prev.some((s) => s.key === key)) {
           return prev.map((s) =>
@@ -786,7 +807,7 @@ export const App: React.FC = () => {
           ...prev,
           {
             key,
-            label: `${parts[0]} · ${parts[parts.length - 1]}`,
+            label: label ?? `${parts[0]} · ${parts[parts.length - 1]}`,
             unit,
             color: savedColor || pickSignalColor(prev.length),
             axis: prev.length % 2 === 0 ? 'Y1' : 'Y2',
@@ -1161,7 +1182,17 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'vss' && <VssSignalTree details={dbcDetails} mappings={vssMappings} onChange={setVssMappings} />}
+        {activeTab === 'vss' && <VssSignalTree details={dbcDetails} mappings={vssMappings}
+          onChange={setVssMappings} channels={channels} onPlot={(channel, row, node) => {
+            const plot = vssPlot(channel, row, node);
+            if (!mappedPlots.current.has(plot.key)) {
+              const raw = signalBuffersRef.current.get([channel, row.dbc_message, row.dbc_signal].join('.'));
+              signalBuffersRef.current.set(plot.key, raw?.flatMap(plot.convert) ?? []);
+              mappedPlots.current.set(plot.key, plot);
+            }
+            handlePlotFromTrace(plot.key, plot.unit, plot.label);
+            setActiveTab('graphics');
+          }} />}
 
         {activeTab === 'candb' && (
           <CanDbStudio

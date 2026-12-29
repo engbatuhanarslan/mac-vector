@@ -10,7 +10,7 @@ export interface DbcVssMapping {
 export function dbcSources(details: Record<string, DbcDetail>) {
   return Object.values(details).flatMap(db => db.messages.flatMap(message =>
     message.signals.map(signal => ({
-      key: JSON.stringify([db.dbc_id, message.frame_id, signal.name]),
+      dbcId: db.dbc_id, key: JSON.stringify([db.dbc_id, message.frame_id, signal.name]),
       filename: db.filename, message: message.name, signal: signal.name, unit: signal.unit.trim(),
     }))));
 }
@@ -21,7 +21,7 @@ export function leaves(nodes: VssTreeNode[]): VssTreeNode[] {
 
 // Same physical dimensions and aliases as macvector.vss.converter.
 const speed = ['km/h', 'kmh', 'kph', 'km/hr', 'm/s', 'mps', 'm/sec', 'mph', 'mi/h'];
-const rotation = ['rpm', 'rev/min', 'r/min', '1/min', 'rps', 'rev/s', 'r/s', 'hz', '1/s', 'rad/s', 'rad/sec'];
+export const rotation = ['rpm', 'rev/min', 'r/min', '1/min', 'rps', 'rev/s', 'r/s', 'hz', '1/s', 'rad/s', 'rad/sec'];
 
 export function mappingError(row: DbcVssMapping, sources: ReturnType<typeof dbcSources>,
   targets: VssTreeNode[], existing: DbcVssMapping[]) {

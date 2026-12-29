@@ -1,14 +1,16 @@
 import { useState } from 'react';
-import type { DbcDetail, VssTreeNode } from '../types';
+import type { ChannelConfig, DbcDetail, VssTreeNode } from '../types';
 import { dbcSources, leaves, mappingError, type DbcVssMapping } from './vssMapping';
 
 export interface MappingProps {
+  channels: Record<string, ChannelConfig>;
+  onPlot: (channel: string, row: DbcVssMapping, node: VssTreeNode) => void;
   details: Record<string, DbcDetail>;
   mappings: DbcVssMapping[];
   onChange: (rows: DbcVssMapping[]) => void;
 }
 
-export function VssMappings({ details, mappings, onChange, roots }: MappingProps & { roots: VssTreeNode[] }) {
+export function VssMappings({ channels, onPlot, details, mappings, onChange, roots }: MappingProps & { roots: VssTreeNode[] }) {
   const [key, setKey] = useState('');
   const [path, setPath] = useState('');
   const sources = dbcSources(details);
@@ -42,9 +44,15 @@ export function VssMappings({ details, mappings, onChange, roots }: MappingProps
     {issue && <p role="alert">{issue}</p>}
     <ul aria-live="polite">{mappings.map(m => {
       const error = mappingError(m, sources, targets, []);
+      const db = sources.find(s => s.message === m.dbc_message && s.signal === m.dbc_signal);
+      const bound = Object.values(channels).filter(ch => db && ch.dbc_ids.includes(db.dbcId));
+      const target = targets.find(t => t.path === m.vss_path);
       return <li key={m.vss_path} className="vss-controls">
         <span>{m.dbc_message}.{m.dbc_signal} ({m.source_unit}) → {m.vss_path}</span>
         {error && <span role="alert">{error}</span>}
+        {!error && !bound.length && <span>Bind this DBC to a channel to plot.</span>}
+        {!error && target && bound.map(ch => <button className="btn" key={ch.id}
+          onClick={() => onPlot(ch.id, m, target)}>Plot {ch.id} ({target.unit})</button>)}
         <button className="btn" aria-label={`Remove ${m.vss_path}`}
           onClick={() => onChange(mappings.filter(item => item !== m))}>Remove</button>
       </li>;
