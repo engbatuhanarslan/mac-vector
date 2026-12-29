@@ -29,6 +29,26 @@ export interface GraphicsThemePreset {
 export const GRAPHICS_SETTINGS_STORAGE_KEY = 'macvector.graphicsSettings.v1';
 export const SIGNAL_COLORS_STORAGE_KEY = 'macvector.signalColors.v1';
 
+export const GRAPHICS_TIME_SPAN_OPTIONS = [
+  5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60,
+] as const;
+
+export const DARK_GRAPHICS_THEME_COLORS = {
+  canvasBgColor: '#0c1017',
+  gridColor: '#94a3b8',
+  gridOpacity: 0.16,
+  cursorAColor: '#38bdf8',
+  cursorBColor: '#fbbf24',
+} as const;
+
+export const LIGHT_GRAPHICS_THEME_COLORS = {
+  canvasBgColor: '#f8fafc',
+  gridColor: '#64748b',
+  gridOpacity: 0.25,
+  cursorAColor: '#0284c7',
+  cursorBColor: '#d97706',
+} as const;
+
 export const TRACE_COLORS = [
   '#38bdf8',
   '#34d399',
@@ -102,6 +122,33 @@ export const GRID_DENSITY_PRESETS = [
   { label: 'Fine', x: 10, y: 6, sub: false },
   { label: 'Dense', x: 12, y: 8, sub: true },
 ] as const;
+
+export function adaptGraphicsSettingsForTheme(
+  settings: GraphicsDisplaySettings,
+  theme: 'dark' | 'light'
+): GraphicsDisplaySettings {
+  const from = theme === 'light' ? DARK_GRAPHICS_THEME_COLORS : LIGHT_GRAPHICS_THEME_COLORS;
+  const to = theme === 'light' ? LIGHT_GRAPHICS_THEME_COLORS : DARK_GRAPHICS_THEME_COLORS;
+  if (settings.canvasBgColor.toLowerCase() !== from.canvasBgColor) {
+    return settings;
+  }
+  const sameHex = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const sameOpacity = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+  return {
+    ...settings,
+    canvasBgColor: to.canvasBgColor,
+    gridColor: sameHex(settings.gridColor, from.gridColor) ? to.gridColor : settings.gridColor,
+    gridOpacity: sameOpacity(settings.gridOpacity, from.gridOpacity)
+      ? to.gridOpacity
+      : settings.gridOpacity,
+    cursorAColor: sameHex(settings.cursorAColor, from.cursorAColor)
+      ? to.cursorAColor
+      : settings.cursorAColor,
+    cursorBColor: sameHex(settings.cursorBColor, from.cursorBColor)
+      ? to.cursorBColor
+      : settings.cursorBColor,
+  };
+}
 
 export function loadGraphicsSettings(): GraphicsDisplaySettings {
   try {

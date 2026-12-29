@@ -1,5 +1,6 @@
 import React from 'react';
 import type { EngineStatusSnapshot } from '../types';
+import { GRAPHICS_TIME_SPAN_OPTIONS } from './graphicsConfig';
 import type { WorkspaceTab } from './TopToolbar';
 import {
   IconBell,
@@ -53,7 +54,7 @@ interface PulseHeaderProps {
   onClearBuffers: () => void;
   onRefreshHardware?: () => void;
   graphicsWindowSec: number;
-  onChangeGraphicsWindowSec: (sec: number) => void;
+  onChangeGraphicsWindowSec: React.Dispatch<React.SetStateAction<number>>;
   activeLimitAlertCount: number;
   timingAlertCount: number;
   alarmsMuted: boolean;
@@ -117,10 +118,11 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
                 outline: 'none',
               }}
             >
-              <option value={5}>Last 5s</option>
-              <option value={15}>Last 15s</option>
-              <option value={30}>Last 30s</option>
-              <option value={60}>Last 60s</option>
+              {GRAPHICS_TIME_SPAN_OPTIONS.map((sec) => (
+                <option key={sec} value={sec}>
+                  Last {sec}s
+                </option>
+              ))}
             </select>
           </label>
         )}
