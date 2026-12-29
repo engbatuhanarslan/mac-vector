@@ -1,7 +1,7 @@
-import { draftMapping, VssSuggestions } from './VssSuggestions';
 import { useState } from 'react';
 import type { DbcDetail, VssTreeNode } from '../types';
 import { dbcSources, leaves, mappingError, type DbcVssMapping } from './vssMapping';
+import { draftMapping, VssSuggestions } from './VssSuggestions';
 
 export interface MappingProps {
   details: Record<string, DbcDetail>;
