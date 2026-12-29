@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { VssMappings, type MappingProps } from './VssMappings';
 import { api } from '../api/client';
 import type { VssCatalogSnapshot, VssTreeNode } from '../types';
 import './VssSignalTree.css';
@@ -42,7 +43,7 @@ export function VssResults({ model, query }: { model: VssCatalogSnapshot; query:
   return <Branches key={term} nodes={nodes} />;
 }
 
-export function VssSignalTree() {
+export function VssSignalTree(props: MappingProps) {
   const [model, setModel] = useState<VssCatalogSnapshot | null>(null);
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
@@ -76,7 +77,14 @@ export function VssSignalTree() {
       </div>
       <div className="panel-body">
         {error ? <p role="alert">Could not read the local VSS model. {error}</p>
-          : model ? <VssResults model={model} query={query} />
+          : model ? <>
+            {model.loaded ? <VssMappings {...props} roots={model.roots} />
+              : <button className="btn" onClick={() => {
+                setModel(null);
+                api.loadSampleVss().then(setModel).catch(reason => setError(reason.message || 'Request failed'));
+              }}>Load sample VSS</button>}
+            <VssResults model={model} query={query} />
+          </>
           : <p role="status">Loading VSS model…</p>}
       </div>
     </section>

@@ -10,3 +10,8 @@
 .vss-leaf span { color: var(--accent-teal); }
 .vss-leaf small { flex-basis: 100%; font-size: var(--text-sm); color: var(--text-secondary); }
 .vss-tree [role="alert"] { color: var(--accent-amber); }
+.vss-mappings { padding-bottom: 10px; border-bottom: 1px solid var(--border-default); }
+.vss-mappings h3 { margin: 4px 0; font-size: inherit; }
+.vss-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; padding: 6px 0; }
+.vss-controls label, .vss-controls > span { flex: 1 1 220px; min-width: 0; }
+.vss-controls .input { display: block; margin-top: 4px; width: 100%; }
