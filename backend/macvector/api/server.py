@@ -18,11 +18,17 @@ from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
 from ..project import Project
 from ..vss import (
+    DbcToVssMapper,
+    DbcVssMapping,
+    MappedVssSample,
+    MappingIssue,
+    VssMappingError,
     VssModel,
     VssModelError,
     load_default_sample_vss,
     load_vss_dict,
     load_vss_json,
+    suggest_mappings_from_dbc_engine,
 )
 from ..models import (
     ChannelConfig,
@@ -87,6 +93,7 @@ def create_app(
     )
     app.state.coordinator = coordinator
     app.state.vss_model = VssModel.empty()
+    app.state.vss_mappings: list[DbcVssMapping] = []
 
     app.add_middleware(
         CORSMiddleware,
@@ -469,6 +476,7 @@ def create_app(
     @app.delete("/api/vss/model")
     async def clear_vss_model() -> dict[str, Any]:
         app.state.vss_model = VssModel.empty()
+        app.state.vss_mappings = []
         return app.state.vss_model.to_snapshot().model_dump()
 
     @app.get("/api/vss/nodes/{vss_path:path}")
@@ -477,6 +485,128 @@ def create_app(
         if node is None:
             raise HTTPException(status_code=404, detail=f"VSS node '{vss_path}' not found")
         return node.model_dump()
+
+    @app.get("/api/vss/mappings")
+    async def list_vss_mappings() -> dict[str, Any]:
+        return {
+            "mappings": [m.model_dump() for m in app.state.vss_mappings],
+        }
+
+    @app.post("/api/vss/mappings")
+    async def add_vss_mapping(mapping: DbcVssMapping) -> dict[str, Any]:
+        if app.state.vss_model.is_empty:
+            raise HTTPException(status_code=400, detail="VSS model is not loaded")
+        try:
+            mapper = DbcToVssMapper(app.state.vss_model, app.state.vss_mappings)
+            mapper.register(mapping)
+        except VssMappingError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        app.state.vss_mappings = mapper.list_mappings()
+        return {
+            "mapping": mapping.model_dump(),
+            "mappings": [m.model_dump() for m in app.state.vss_mappings],
+        }
+
+    @app.delete("/api/vss/mappings")
+    async def delete_vss_mapping(
+        dbc_message: str,
+        dbc_signal: str,
+        vss_path: str,
+    ) -> dict[str, Any]:
+        before = len(app.state.vss_mappings)
+        app.state.vss_mappings = [
+            m
+            for m in app.state.vss_mappings
+            if not (
+                m.dbc_message == dbc_message
+                and m.dbc_signal == dbc_signal
+                and m.vss_path == vss_path
+            )
+        ]
+        if len(app.state.vss_mappings) == before:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Mapping {dbc_message}.{dbc_signal} -> {vss_path} not found",
+            )
+        return {
+            "removed": True,
+            "mappings": [m.model_dump() for m in app.state.vss_mappings],
+        }
+
+    @app.get("/api/vss/suggestions")
+    async def get_vss_mapping_suggestions(
+        dbc_id: str | None = None,
+        min_score: float = 0.45,
+        ambiguity_margin: float = 0.12,
+    ) -> dict[str, Any]:
+        if app.state.vss_model.is_empty:
+            raise HTTPException(status_code=400, detail="VSS model is not loaded")
+        dbc_ids = [dbc_id] if dbc_id else None
+        try:
+            report = suggest_mappings_from_dbc_engine(
+                app.state.vss_model,
+                coordinator.dbc_engine,
+                dbc_ids=dbc_ids,
+                existing_mappings=app.state.vss_mappings,
+                min_score=min_score,
+                ambiguity_margin=ambiguity_margin,
+            )
+        except VssMappingError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return report.model_dump()
+
+    @app.get("/api/vss/values")
+    async def get_vss_mapped_values(limit: int = 300) -> dict[str, Any]:
+        if app.state.vss_model.is_empty or not app.state.vss_mappings:
+            return {
+                "loaded": not app.state.vss_model.is_empty,
+                "mapping_count": len(app.state.vss_mappings),
+                "samples": [],
+                "issues": [],
+            }
+        mapper = DbcToVssMapper(app.state.vss_model, app.state.vss_mappings)
+        latest_samples: dict[str, MappedVssSample] = {}
+        latest_issues: dict[str, MappingIssue] = {}
+        for frame in coordinator.get_recent_frames(limit=min(limit, 2000)):
+            if not frame.message_name or not frame.signals:
+                continue
+            res = mapper.map_decoded_signals(
+                frame.message_name,
+                frame.signals,
+                timestamp=frame.timestamp,
+                strict=False,
+            )
+            for sample in res.samples:
+                latest_samples[sample.vss_path] = sample
+                latest_issues.pop(sample.vss_path, None)
+            for issue in res.issues:
+                latest_issues[issue.vss_path] = issue
+        return {
+            "loaded": True,
+            "mapping_count": len(app.state.vss_mappings),
+            "samples": [s.model_dump() for s in latest_samples.values()],
+            "issues": [i.model_dump() for i in latest_issues.values()],
+        }
+
+    @app.post("/api/vss/evaluate")
+    async def evaluate_vss_signals(payload: dict[str, Any]) -> dict[str, Any]:
+        if app.state.vss_model.is_empty:
+            raise HTTPException(status_code=400, detail="VSS model is not loaded")
+        dbc_message = payload.get("dbc_message")
+        signals = payload.get("signals")
+        timestamp = payload.get("timestamp")
+        if not isinstance(dbc_message, str) or not dbc_message.strip():
+            raise HTTPException(status_code=400, detail="dbc_message must be a non-empty string")
+        if not isinstance(signals, dict):
+            raise HTTPException(status_code=400, detail="signals must be a JSON object")
+        mapper = DbcToVssMapper(app.state.vss_model, app.state.vss_mappings)
+        result = mapper.map_decoded_signals(
+            dbc_message,
+            signals,
+            timestamp=timestamp if isinstance(timestamp, (int, float)) else None,
+            strict=False,
+        )
+        return result.model_dump()
 
     # ---------------- Real-Time Batched WebSocket Stream ----------------
 
