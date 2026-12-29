@@ -1,3 +1,4 @@
+import { VssStorage } from './MappingFiles';
 import { useState } from 'react';
 import type { DbcDetail, VssTreeNode } from '../types';
 import { dbcSources, leaves, mappingError, type DbcVssMapping } from './vssMapping';
@@ -49,5 +50,6 @@ export function VssMappings({ details, mappings, onChange, roots }: MappingProps
           onClick={() => onChange(mappings.filter(item => item !== m))}>Remove</button>
       </li>;
     })}</ul>
+    <VssStorage mappings={mappings} onChange={onChange} sources={sources} targets={targets} />
   </section>;
 }
