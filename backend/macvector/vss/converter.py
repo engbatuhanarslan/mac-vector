@@ -83,14 +83,21 @@ def _normalize_unit(unit: Any) -> str:
     return unit.strip().lower()
 
 
-def _parse_numeric_value(value: Any) -> float:
+def parse_numeric_value(value: Any) -> float:
+    """Parse and validate a finite numeric input (rejecting bool, None, NaN, Inf, and int overflow)."""
     if isinstance(value, bool) or value is None:
         raise VssConversionError(
             f"Expected numeric value, got {type(value).__name__} ({value!r})",
             code="invalid_type",
         )
     if isinstance(value, (int, float)):
-        numeric = float(value)
+        try:
+            numeric = float(value)
+        except OverflowError as exc:
+            raise VssConversionError(
+                f"Numeric value overflows finite float range: {value!r}",
+                code="out_of_range",
+            ) from exc
     elif isinstance(value, str):
         text = value.strip()
         if not text:
@@ -116,6 +123,9 @@ def _parse_numeric_value(value: Any) -> float:
     return numeric
 
 
+_parse_numeric_value = parse_numeric_value
+
+
 def coerce_vss_datatype(
     value: float,
     datatype: str,
@@ -127,16 +137,30 @@ def coerce_vss_datatype(
     if not math.isfinite(value):
         raise VssConversionError(f"Converted value is not finite: {value!r}", code="non_finite")
 
-    if min_value is not None and value < float(min_value):
-        raise VssConversionError(
-            f"Value {value} is below minimum {min_value}",
-            code="out_of_range",
-        )
-    if max_value is not None and value > float(max_value):
-        raise VssConversionError(
-            f"Value {value} exceeds maximum {max_value}",
-            code="out_of_range",
-        )
+    if min_value is not None:
+        try:
+            min_bound = float(min_value)
+        except OverflowError as exc:
+            raise VssConversionError(f"Minimum bound overflows float range: {min_value!r}", code="out_of_range") from exc
+        if not math.isfinite(min_bound):
+            raise VssConversionError(f"Minimum bound must be finite: {min_value!r}", code="non_finite")
+        if value < min_bound:
+            raise VssConversionError(
+                f"Value {value} is below minimum {min_value}",
+                code="out_of_range",
+            )
+    if max_value is not None:
+        try:
+            max_bound = float(max_value)
+        except OverflowError as exc:
+            raise VssConversionError(f"Maximum bound overflows float range: {max_value!r}", code="out_of_range") from exc
+        if not math.isfinite(max_bound):
+            raise VssConversionError(f"Maximum bound must be finite: {max_value!r}", code="non_finite")
+        if value > max_bound:
+            raise VssConversionError(
+                f"Value {value} exceeds maximum {max_value}",
+                code="out_of_range",
+            )
 
     if datatype == "float":
         if abs(value) > _FLOAT32_MAX:
@@ -194,6 +218,11 @@ def convert_speed(
 
     kmh_value = numeric * _SPEED_TO_KMH[src_key]
     converted = kmh_value / _SPEED_TO_KMH[dst_key]
+    if not math.isfinite(converted):
+        raise VssConversionError(
+            f"Converted speed value overflows finite float range for {value!r} {from_unit}",
+            code="out_of_range",
+        )
 
     if not allow_negative and converted < 0.0:
         raise VssConversionError(
@@ -243,6 +272,11 @@ def convert_rpm(
 
     rpm_value = numeric * _RPM_TO_RPM[src_key]
     converted = rpm_value / _RPM_TO_RPM[dst_key]
+    if not math.isfinite(converted):
+        raise VssConversionError(
+            f"Converted RPM value overflows finite float range for {value!r} {from_unit}",
+            code="out_of_range",
+        )
 
     if not allow_negative and converted < 0.0:
         raise VssConversionError(

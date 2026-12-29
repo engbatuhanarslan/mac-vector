@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from ..dbc.engine import DbcEngine
 from ..models import DecodedSignalValue
-from .converter import VssConversionError, convert_for_vss_node
+from .converter import VssConversionError, convert_for_vss_node, parse_numeric_value
 from .loader import VssModel, VssModelError
 
 
@@ -145,13 +145,16 @@ class DbcToVssMapper:
             node = self._vss_model.require_signal(mapping.vss_path)
 
             try:
-                adjusted_val = raw_val
-                if (
-                    (mapping.scale != 1.0 or mapping.offset != 0.0)
-                    and isinstance(raw_val, (int, float))
-                    and not isinstance(raw_val, bool)
-                ):
-                    adjusted_val = float(raw_val) * mapping.scale + mapping.offset
+                numeric_val = parse_numeric_value(raw_val)
+                adjusted_val = numeric_val
+                if mapping.scale != 1.0 or mapping.offset != 0.0:
+                    adjusted_val = numeric_val * mapping.scale + mapping.offset
+                    if not math.isfinite(adjusted_val):
+                        raise VssConversionError(
+                            f"Scaled value overflows finite float range for "
+                            f"{mapping.dbc_message}.{mapping.dbc_signal}",
+                            code="out_of_range",
+                        )
 
                 converted = convert_for_vss_node(
                     node,

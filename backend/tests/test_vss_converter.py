@@ -137,3 +137,23 @@ def test_datatype_coercion_and_range_validation() -> None:
     with pytest.raises(VssConversionError) as exc_info:
         coerce_vss_datatype(10.0, "boolean")
     assert exc_info.value.code == "unsupported_datatype"
+
+
+def test_huge_int_and_unit_scaling_overflow_raise_vss_conversion_error() -> None:
+    # Regression #1204: 10**400 must raise VssConversionError, never raw OverflowError
+    with pytest.raises(VssConversionError) as exc_speed:
+        convert_speed(10**400, "km/h")
+    assert exc_speed.value.code == "out_of_range"
+
+    with pytest.raises(VssConversionError) as exc_rpm:
+        convert_rpm(10**400, "rpm")
+    assert exc_rpm.value.code == "out_of_range"
+
+    # Unit multiplication overflow (1e308 * 3.6 -> inf)
+    with pytest.raises(VssConversionError) as exc_scale:
+        convert_speed(1e308, "m/s", datatype="double")
+    assert exc_scale.value.code == "out_of_range"
+
+    with pytest.raises(VssConversionError) as exc_rpm_scale:
+        convert_rpm(1e308, "rps", datatype="double")
+    assert exc_rpm_scale.value.code == "out_of_range"

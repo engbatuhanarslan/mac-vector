@@ -212,3 +212,77 @@ def test_mapping_validation_and_invalid_value_handling() -> None:
             strict=True,
         )
     assert exc_info.value.code == "negative_not_allowed"
+
+
+def test_mapping_normalizes_numeric_strings_before_scale_and_offset() -> None:
+    # Regression #1205: scale=2, offset=1 must yield 21.0 for both 10 and "10"
+    vss = load_default_sample_vss()
+    mapper = DbcToVssMapper(
+        vss,
+        [
+            DbcVssMapping(
+                dbc_message="TestSpeed",
+                dbc_signal="RawSpd",
+                vss_path="Vehicle.Speed",
+                source_unit="km/h",
+                scale=2.0,
+                offset=1.0,
+            )
+        ],
+    )
+
+    res_int = mapper.map_decoded_signals("TestSpeed", {"RawSpd": 10}, strict=True)
+    res_str = mapper.map_decoded_signals("TestSpeed", {"RawSpd": "10"}, strict=True)
+    res_decoded_str = mapper.map_decoded_signals(
+        "TestSpeed",
+        {"RawSpd": DecodedSignalValue(raw="10", value="10", unit="km/h")},
+        strict=True,
+    )
+
+    assert res_int.samples[0].value == pytest.approx(21.0)
+    assert res_str.samples[0].value == pytest.approx(21.0)
+    assert res_decoded_str.samples[0].value == pytest.approx(21.0)
+
+    # Invalid inputs with scale/offset follow the exact same invalid-value handling
+    res_bad = mapper.map_decoded_signals("TestSpeed", {"RawSpd": "not-a-number"}, strict=False)
+    assert res_bad.samples == []
+    assert len(res_bad.issues) == 1
+    assert res_bad.issues[0].code == "invalid_type"
+
+
+def test_mapping_handles_huge_int_and_scaling_overflow_explicitly() -> None:
+    # Regression #1204/#1205: 10**400 and scaling overflow must never leak OverflowError
+    vss = load_default_sample_vss()
+    mapper = DbcToVssMapper(
+        vss,
+        [
+            DbcVssMapping(
+                dbc_message="TestSpeed",
+                dbc_signal="RawSpd",
+                vss_path="Vehicle.Speed",
+                source_unit="km/h",
+                scale=2.0,
+                offset=1.0,
+            )
+        ],
+    )
+
+    # Non-strict records explicit MappingIssue
+    res_huge = mapper.map_decoded_signals("TestSpeed", {"RawSpd": 10**400}, strict=False)
+    assert res_huge.samples == []
+    assert len(res_huge.issues) == 1
+    assert res_huge.issues[0].code == "out_of_range"
+
+    res_scale_ovf = mapper.map_decoded_signals("TestSpeed", {"RawSpd": 1e308}, strict=False)
+    assert res_scale_ovf.samples == []
+    assert len(res_scale_ovf.issues) == 1
+    assert res_scale_ovf.issues[0].code == "out_of_range"
+
+    # Strict raises VssConversionError
+    with pytest.raises(VssConversionError) as exc_huge:
+        mapper.map_decoded_signals("TestSpeed", {"RawSpd": 10**400}, strict=True)
+    assert exc_huge.value.code == "out_of_range"
+
+    with pytest.raises(VssConversionError) as exc_scale:
+        mapper.map_decoded_signals("TestSpeed", {"RawSpd": 1e308}, strict=True)
+    assert exc_scale.value.code == "out_of_range"

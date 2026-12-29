@@ -232,8 +232,69 @@ def test_vss_rest_api_endpoints(tmp_path: Path) -> None:
         assert res.status_code == 400
         assert client.get("/api/vss/model").json()["loaded"] is True
 
+        # Non-finite JSON payloads (1e400, NaN, allowed non-finite) return 400 and preserve model
+        nonfinite_json_payloads = [
+            '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","unit":"km/h","min":1e400}}}}',
+            '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","unit":"km/h","min":NaN}}}}',
+            '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","unit":"km/h","allowed":[0,1e400]}}}}',
+        ]
+        for bad_json in nonfinite_json_payloads:
+            res = client.post("/api/vss/load", json={"content": bad_json})
+            assert res.status_code == 400
+            preserved = client.get("/api/vss/model")
+            assert preserved.status_code == 200
+            assert preserved.json()["loaded"] is True
+            assert preserved.json()["signal_count"] == 2
+
         # Clear back to empty state
         res = client.delete("/api/vss/model")
         assert res.status_code == 200
         assert res.json()["loaded"] is False
         assert res.json()["roots"] == []
+
+
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","min":1e400}}}}',
+        '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","max":-1e400}}}}',
+        '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","min":NaN}}}}',
+        '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","max":Infinity}}}}',
+        '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","allowed":[1,NaN]}}}}',
+        '{"Vehicle":{"type":"branch","children":{"Speed":{"type":"sensor","datatype":"float","allowed":[1,1e400]}}}}',
+    ],
+)
+def test_load_vss_json_rejects_nonfinite_numbers(raw_json: str) -> None:
+    with pytest.raises(VssModelError):
+        load_vss_json(raw_json)
+
+
+@pytest.mark.parametrize(
+    "node_extra",
+    [
+        {"min": float("nan")},
+        {"max": float("inf")},
+        {"min": float("-inf")},
+        {"min": 10**400},
+        {"max": 10**400},
+        {"allowed": [1, float("nan")]},
+        {"allowed": [1, float("inf")]},
+        {"allowed": [10**400]},
+    ],
+)
+def test_load_vss_dict_rejects_nonfinite_metadata(node_extra: dict[str, object]) -> None:
+    payload = {
+        "Vehicle": {
+            "type": "branch",
+            "children": {
+                "Speed": {
+                    "type": "sensor",
+                    "datatype": "float",
+                    "unit": "km/h",
+                    **node_extra,
+                }
+            },
+        }
+    }
+    with pytest.raises(VssModelError):
+        load_vss_dict(payload)

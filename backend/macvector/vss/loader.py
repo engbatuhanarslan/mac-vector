@@ -8,6 +8,7 @@ typed access interface for both backend modules and the UI layer.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -90,8 +91,17 @@ class VssCatalogSnapshot(BaseModel):
     signals: list[VssNode] = Field(default_factory=list)
 
 
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+def _is_finite_number(value: Any) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _reject_nonfinite_json_constant(constant: str) -> Any:
+    raise VssModelError(f"Malformed VSS JSON: non-finite constant {constant!r} is not allowed")
 
 
 def _validate_segment_name(name: Any, parent_path: str | None) -> str:
@@ -134,16 +144,22 @@ def _parse_node(
 
     min_val = raw.get("min")
     max_val = raw.get("max")
-    if min_val is not None and not _is_number(min_val):
-        raise VssModelError(f"VSS node '{path}' has non-numeric min {min_val!r}")
-    if max_val is not None and not _is_number(max_val):
-        raise VssModelError(f"VSS node '{path}' has non-numeric max {max_val!r}")
+    if min_val is not None and not _is_finite_number(min_val):
+        raise VssModelError(f"VSS node '{path}' has non-numeric or non-finite min {min_val!r}")
+    if max_val is not None and not _is_finite_number(max_val):
+        raise VssModelError(f"VSS node '{path}' has non-numeric or non-finite max {max_val!r}")
     if min_val is not None and max_val is not None and min_val > max_val:
         raise VssModelError(f"VSS node '{path}' has min ({min_val}) > max ({max_val})")
 
     allowed = raw.get("allowed")
-    if allowed is not None and not isinstance(allowed, list):
-        raise VssModelError(f"VSS node '{path}' has non-list 'allowed' constraint")
+    if allowed is not None:
+        if not isinstance(allowed, list):
+            raise VssModelError(f"VSS node '{path}' has non-list 'allowed' constraint")
+        for item in allowed:
+            if isinstance(item, (int, float)) and not isinstance(item, bool) and not _is_finite_number(item):
+                raise VssModelError(
+                    f"VSS node '{path}' has non-finite numeric entry {item!r} in 'allowed'"
+                )
 
     datatype: str | None = raw.get("datatype")
     children_raw = raw.get("children")
@@ -340,7 +356,7 @@ def load_vss_json(
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise VssModelError("VSS JSON input must be a non-empty string")
     try:
-        parsed = json.loads(raw_json)
+        parsed = json.loads(raw_json, parse_constant=_reject_nonfinite_json_constant)
     except json.JSONDecodeError as exc:
         raise VssModelError(f"Malformed VSS JSON: {exc.msg} (line {exc.lineno}, col {exc.colno})") from exc
     return load_vss_dict(parsed, version=version, source=source, license_name=license_name)
