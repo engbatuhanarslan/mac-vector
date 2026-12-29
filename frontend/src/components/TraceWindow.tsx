@@ -798,7 +798,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
       <div className="panel-header">
         <div className="panel-title-group">
           <h2 className="panel-title">Trace Window</h2>
-          <span className="badge badge-sky mono trace-count-badge">
+          <span className="badge badge-sky mono panel-count-badge">
             {displayMode === 'overwrite'
               ? `${activeRows.length} unique IDs`
               : `${activeRows.length} frames`}

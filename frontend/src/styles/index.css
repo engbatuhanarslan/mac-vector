@@ -813,7 +813,7 @@ body,
 }
 
 /* Fixed Zero-Jitter Trace Table, Filter Bar & Column Customizer Sidebar */
-.trace-count-badge {
+.panel-count-badge {
   min-width: 104px;
   justify-content: center;
 }

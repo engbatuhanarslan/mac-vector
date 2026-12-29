@@ -1560,8 +1560,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     <section className="panel" aria-label="Graphics Real-Time Signal Plotter">
       <div className="panel-header" style={{ position: 'relative' }}>
         <div className="panel-title-group">
-          <h2 className="panel-title">Graphics Window (60 FPS Oscilloscope)</h2>
-          <span className="badge badge-sky">
+          <h2 className="panel-title">Graphics Window</h2>
+          <span className="badge badge-sky mono panel-count-badge">
             {visibleSignals.length}/{selectedSignals.length} traces
           </span>
           <span className="badge badge-teal">
