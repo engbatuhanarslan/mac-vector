@@ -297,3 +297,45 @@ def test_j1939_engine_speed_mapper_validation() -> None:
     vss = load_default_sample_vss()
     with pytest.raises(VssMappingError, match="unit 'rpm'"):
         J1939EngineSpeedMapper(vss, vss_path="Vehicle.Speed")
+
+
+@pytest.mark.parametrize(
+    ("can_id", "hint", "issue"),
+    [
+        (build_j1939_id(pgn=65265, sa=1, priority=6), J1939_EEC1_PGN, "wrong_pgn"),
+        (build_j1939_id(pgn=J1939_EEC1_PGN, sa=1, priority=3), 65265, "wrong_pgn"),
+        (0x38F00401, None, "invalid_frame"),
+        (-1, J1939_EEC1_PGN, "invalid_frame"),
+    ],
+)
+def test_frame_identity_cannot_be_overridden(can_id: int, hint: int | None, issue: str) -> None:
+    dbc = DbcEngine()
+    dbc.load_dbc_file(SAMPLE_DBC_DIR / "j1939_heavy_duty.dbc")
+    mapper = build_j1939_engine_speed_mapper()
+    payload = _make_eec1_payload(8000)
+    result = mapper.map_can_frame(dbc, can_id, payload, pgn=hint)
+    assert not result.samples
+    assert result.issues[0].code == issue
+    with pytest.raises(VssConversionError) as exc:
+        mapper.map_can_frame(dbc, can_id, payload, pgn=hint, strict=True)
+    assert exc.value.code == issue
+
+
+def test_signal_name_fallback_requires_absent_spn() -> None:
+    mapper = build_j1939_engine_speed_mapper()
+    other = DecodedSignalValue(raw=12, value=12, unit="rpm", spn=513)
+    result = mapper.map_decoded_signals({"EngineSpeed": other})
+    assert not result.samples
+    assert result.issues[0].code == "missing_signal"
+    unnamed_spn = DecodedSignalValue(raw=12, value=12, unit="rpm")
+    assert mapper.map_decoded_signals({"EngineSpeed": unnamed_spn}).samples[0].value == 12
+
+
+@pytest.mark.parametrize("rpm", [8159.9, float("nan"), float("inf"), -float("inf")])
+def test_invalid_decoded_speed_never_produces_a_sample(rpm: float) -> None:
+    mapper = build_j1939_engine_speed_mapper()
+    result = mapper.map_decoded_signals({"EngineSpeed": rpm})
+    assert not result.samples
+    assert result.issues
+    with pytest.raises(VssConversionError):
+        mapper.map_decoded_signals({"EngineSpeed": rpm}, strict=True)

@@ -89,7 +89,8 @@ def _classify_j1939_spn190_rpm(rpm_value: float) -> tuple[str, str] | None:
             "j1939_reserved",
             f"J1939 SPN 190 value {rpm_value} rpm is in parameter-specific/reserved range (> {J1939_SPN190_MAX_VALID_RPM} rpm)",
         )
-    if rpm_value > J1939_SPN190_UNAVAILABLE_MAX_RPM:
+    # Converted units can land between the last error code and first NA code.
+    if rpm_value > J1939_SPN190_MAX_VALID_RPM:
         return (
             "out_of_range",
             f"J1939 SPN 190 value {rpm_value} rpm exceeds maximum valid range ({J1939_SPN190_MAX_VALID_RPM} rpm)",
@@ -179,9 +180,11 @@ class J1939EngineSpeedMapper:
         for name, entry in signals.items():
             if isinstance(entry, DecodedSignalValue) and entry.spn == self.spn:
                 return name, entry
-        # 2. Fallback to exact configured signal name (default "EngineSpeed")
+        # 2. Use the name only when the DBC does not identify another SPN.
         if self.signal_name in signals:
-            return self.signal_name, signals[self.signal_name]
+            entry = signals[self.signal_name]
+            if not isinstance(entry, DecodedSignalValue) or entry.spn is None:
+                return self.signal_name, entry
         return None
 
     def map_decoded_signals(
@@ -343,7 +346,7 @@ class J1939EngineSpeedMapper:
         strict: bool = False,
     ) -> MappingResult:
         """Decode a virtual 29-bit J1939 EEC1 frame via ``dbc_engine`` and map SPN 190 to VSS."""
-        if not is_extended:
+        if not is_extended or not 0 <= arbitration_id <= 0x1FFFFFFF:
             return self._record_issue(
                 message_name="EEC1",
                 signal_name=self.signal_name,
@@ -352,13 +355,16 @@ class J1939EngineSpeedMapper:
                 strict=strict,
             )
 
-        resolved_pgn = pgn if pgn is not None else decode_j1939_id(arbitration_id).pgn
-        if resolved_pgn != self.pgn:
+        resolved_pgn = decode_j1939_id(arbitration_id).pgn
+        if resolved_pgn != self.pgn or (pgn is not None and pgn != resolved_pgn):
             return self._record_issue(
                 message_name="EEC1",
                 signal_name=self.signal_name,
                 code="wrong_pgn",
-                detail=f"Expected J1939 PGN {self.pgn} (EEC1) for SPN {self.spn}, got PGN {resolved_pgn}",
+                detail=(
+                    f"Expected J1939 PGN {self.pgn} (EEC1) for SPN {self.spn}, "
+                    f"CAN identifier gives PGN {resolved_pgn}, supplied PGN {pgn}"
+                ),
                 strict=strict,
             )
 
