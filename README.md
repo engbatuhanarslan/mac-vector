@@ -22,7 +22,16 @@ npm ci
 npm start
 ```
 
-`npm start` builds the interface and opens the Electron desktop app. The app starts its local Python engine automatically.
+`npm start` builds the interface (`frontend/dist`) and opens the Electron desktop app. The app starts its local Python engine automatically.
+
+To launch the latest changes after pulling updates, close any older MacVector or Electron windows and re-run from the repository root:
+
+```bash
+git pull origin main
+npm start
+```
+
+Running `npm start` always rebuilds the interface before opening. Standalone `.app` bundles under `release/` or `/Applications/MacVector.app` stay on their previous build until you rebuild them (see [Build the desktop app](#build-the-desktop-app)).
 
 ## Follow an engine speed signal
 
@@ -97,6 +106,40 @@ Stop measurement and open **Bus & Hardware Config**. Choose an available adapter
 - **Hardware transmission** requires confirmation. **TX accepted** means the driver accepted the write. It does not confirm that another device received the frame.
 - **Reconnect** a disconnected PCAN channel after the adapter returns. Its previous transmit jobs stay stopped until you explicitly restart them.
 
+### PEAK PCAN-USB driver on macOS (MacCAN PCBUSB)
+
+PEAK-System PCAN-USB and PCAN-USB FD adapters use the third-party [MacCAN PCBUSB library](https://github.com/mac-can/PCBUSB-Library/releases) (`libPCBUSB.dylib`, universal Apple Silicon + Intel) on macOS.
+
+1. Download and extract the latest `macOS_Library_for_PCANUSB_v*.tar.gz` release archive (for example `v0.13.1`):
+
+   ```bash
+   curl -fSL -o /tmp/pcbusb.tar.gz \
+     https://github.com/mac-can/PCBUSB-Library/releases/download/v0.13.1/macOS_Library_for_PCANUSB_v0.13.1.tar.gz
+   mkdir -p /tmp/pcbusb && tar -xzf /tmp/pcbusb.tar.gz -C /tmp/pcbusb
+   ```
+
+2. Install the library into Homebrew's library path (no `sudo` required for MacVector's Homebrew Python environment) and expose symlinks in `~/lib`:
+
+   ```bash
+   cp /tmp/pcbusb/PCBUSB/libPCBUSB.0.13.1.dylib /opt/homebrew/lib/libPCBUSB.0.13.1.dylib
+   chmod 755 /opt/homebrew/lib/libPCBUSB.0.13.1.dylib
+   ln -sf /opt/homebrew/lib/libPCBUSB.0.13.1.dylib /opt/homebrew/lib/libPCBUSB.dylib
+   cp /tmp/pcbusb/PCBUSB/PCBUSB.h /opt/homebrew/include/PCBUSB.h
+   mkdir -p ~/lib
+   ln -sf /opt/homebrew/lib/libPCBUSB.0.13.1.dylib ~/lib/libPCBUSB.0.13.1.dylib
+   ln -sf /opt/homebrew/lib/libPCBUSB.dylib ~/lib/libPCBUSB.dylib
+   ```
+
+3. *(Optional, for external tools that hardcode `/usr/local/lib`)* Install system-wide with administrator privileges:
+
+   ```bash
+   sudo /tmp/pcbusb/PCBUSB/install.sh
+   ```
+
+   If you downloaded the archive with a browser instead of `curl`, macOS attaches a `com.apple.quarantine` attribute that can cause Gatekeeper to pause or block loading `/usr/local/lib/libPCBUSB.dylib`. Approve `libPCBUSB.0.13.1.dylib` in **System Settings → Privacy & Security**, or remove and replace it with the `curl`-downloaded copy (`sudo rm -f /usr/local/lib/libPCBUSB.0.13.1.dylib && sudo cp /opt/homebrew/lib/libPCBUSB.0.13.1.dylib /usr/local/lib/libPCBUSB.0.13.1.dylib`).
+
+4. In MacVector, open **Bus & Hardware Config** and click **Rescan USB / Serial Hardware** (no app restart required). Verify `pcan` reports **Loaded / Ready** and lists your channel (such as `PCAN_USBBUS1`).
+
 ## Save a workspace
 
 **Save Project** creates a portable `.mvproj` file with channels, embedded DBCs, saved transmit definitions, plot selections, chart appearance and trace filters. Save recordings separately. Live samples, running jobs and hardware confirmations stay out of the project.
@@ -115,7 +158,7 @@ MACVECTOR_ARCH=arm64 ./scripts/build_macos_app.sh
 MACVECTOR_ARCH=x64 ./scripts/build_macos_app.sh
 ```
 
-The script packages the interface, Python engine and sample DBCs under `release/` and checks the app bundle. Set `MACVECTOR_DMG=0` to skip the disk image. The [GitHub Actions workflow](https://github.com/engbatuhanarslan/mac-vector/actions/workflows/build-macos.yml) builds both architectures in separate jobs and uploads the disk images as workflow artifacts. The default configuration skips code signing.
+The script packages the interface, Python engine and sample DBCs under `release/` and checks the app bundle. To update your installed standalone app, replace `/Applications/MacVector.app` with the newly built `MacVector.app` from `release/`. Set `MACVECTOR_DMG=0` to skip the disk image. The [GitHub Actions workflow](https://github.com/engbatuhanarslan/mac-vector/actions/workflows/build-macos.yml) builds both architectures in separate jobs and uploads the disk images as workflow artifacts. The default configuration skips code signing.
 
 To keep the MacVector icon on the disk image file in Finder, open the workflow artifact’s `.dmg.zip` with macOS Archive Utility. Downloading the raw `.dmg` can strip the file icon. The mounted disk and the app retain their icons either way.
 
