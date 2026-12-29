@@ -25,6 +25,12 @@ def verify_bundle(app_dir: Path) -> None:
     assert plist.get("CFBundleIdentifier") == "com.macvector.automotive.analyzer"
     assert plist.get("CFBundleName") == "MacVector"
 
+    icon_name = plist.get("CFBundleIconFile")
+    assert icon_name, "Missing CFBundleIconFile"
+    icon = resources / Path(icon_name).with_suffix(".icns")
+    expected = Path(__file__).resolve().parents[1] / "assets/mac/MacVector.icns"
+    assert icon.read_bytes() == expected.read_bytes(), f"Unexpected app icon: {icon}"
+
     ev_dbc = resources / "sample_dbc" / "powertrain_ev.dbc"
     j1939_dbc = resources / "sample_dbc" / "j1939_heavy_duty.dbc"
     engine_bin = resources / "backend" / "macvector-engine" / "macvector-engine"

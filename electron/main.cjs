@@ -286,6 +286,10 @@ async function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  // Packaged builds use the bundle icon. Development runs inside Electron.app.
+  if (process.platform === 'darwin' && !app.isPackaged) {
+    app.dock.setIcon(path.join(__dirname, '../assets/mac/MacVector.iconset/icon_512x512@2x.png'));
+  }
   buildNativeMacMenu();
   await startPythonBackend();
   await createWindow();
