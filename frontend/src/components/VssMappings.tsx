@@ -1,3 +1,4 @@
+import { draftMapping, VssSuggestions } from './VssSuggestions';
 import { useState } from 'react';
 import type { DbcDetail, VssTreeNode } from '../types';
 import { dbcSources, leaves, mappingError, type DbcVssMapping } from './vssMapping';
@@ -14,12 +15,13 @@ export function VssMappings({ details, mappings, onChange, roots }: MappingProps
   const sources = dbcSources(details);
   const targets = leaves(roots);
   const source = sources.find(s => s.key === key);
-  const row = source && path ? {
-    dbc_message: source.message, dbc_signal: source.signal, source_unit: source.unit, vss_path: path,
-  } : null;
+  const row = draftMapping(sources, key, path);
   const issue = row && mappingError(row, sources, targets, mappings);
   return <section className="vss-mappings" aria-label="DBC to VSS mappings">
     <h3>DBC to VSS mappings</h3>
+    {sources.length > 0 && <VssSuggestions key={JSON.stringify(Object.keys(details))}
+      sources={sources} targets={targets} mappings={mappings}
+      onSelect={(nextKey, nextPath) => { setKey(nextKey); setPath(nextPath); }} />}
     {sources.length ? <div className="vss-controls">
       <label>DBC signal
         <select className="input" value={source?.key ?? ''} onChange={e => setKey(e.target.value)}>
