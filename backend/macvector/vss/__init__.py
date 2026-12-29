@@ -1,5 +1,13 @@
 """COVESA Vehicle Signal Specification (VSS) support for MacVector."""
 
+from .converter import (
+    ConvertedVssValue,
+    VssConversionError,
+    coerce_vss_datatype,
+    convert_for_vss_node,
+    convert_rpm,
+    convert_speed,
+)
 from .loader import (
     SAMPLE_VSS_FILENAME,
     VSS_LICENSE,
@@ -19,16 +27,22 @@ from .loader import (
 )
 
 __all__ = [
+    "ConvertedVssValue",
     "SAMPLE_VSS_FILENAME",
     "VSS_LICENSE",
     "VSS_PINNED_COMMIT",
     "VSS_PINNED_VERSION",
     "VssCatalogSnapshot",
+    "VssConversionError",
     "VssModel",
     "VssModelError",
     "VssNode",
     "VssNodeType",
     "VssTreeNode",
+    "coerce_vss_datatype",
+    "convert_for_vss_node",
+    "convert_rpm",
+    "convert_speed",
     "get_default_sample_vss_path",
     "load_default_sample_vss",
     "load_vss_dict",
