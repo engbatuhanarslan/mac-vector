@@ -16,13 +16,15 @@ contextBridge.exposeInMainWorld('macvectorDesktop', {
   },
 });
 
+const WORKSPACE_READY_SELECTOR = '[data-macvector-workspace="ready"]';
+
 // The HTML shell may finish loading before React commits the workspace.
 window.addEventListener('DOMContentLoaded', () => {
   const root = document.getElementById('root');
   if (!root) return;
   const observer = new MutationObserver(checkWorkspace);
   function checkWorkspace() {
-    if (!root.querySelector('.app-shell')) return;
+    if (!root.querySelector(WORKSPACE_READY_SELECTOR)) return;
     observer.disconnect();
     ipcRenderer.send('workspace:ready');
   }

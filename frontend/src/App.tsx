@@ -1066,6 +1066,7 @@ export const App: React.FC = () => {
 
   return (
     <div
+      data-macvector-workspace="ready"
       className={`pulse-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${
         railCollapsed ? 'rail-collapsed' : ''
       }`}

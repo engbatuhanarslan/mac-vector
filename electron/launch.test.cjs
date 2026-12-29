@@ -84,32 +84,58 @@ test('navigation failure never shows a blank workspace', async () => {
   assert.ok(windows[0].destroyed && !windows[1].visible);
 });
 
+function runPreload(querySelector) {
+  let observe = null;
+  const sent = [];
+  const root = { querySelector };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8'), {
+    process,
+    require: () => ({
+      contextBridge: { exposeInMainWorld() {} },
+      ipcRenderer: { send: name => sent.push(name) },
+    }),
+    window: { addEventListener: (_, callback) => callback() },
+    document: { getElementById: () => root },
+    MutationObserver: class {
+      constructor(callback) { observe = callback; }
+      observe() {}
+      disconnect() { observe = null; }
+    },
+  });
+  return { sent, triggerMutation: () => observe && observe(), isObserving: () => observe !== null };
+}
+
 test('preload only signals a mounted workspace, including when already present', () => {
+  const readySelector = '[data-macvector-workspace="ready"]';
   for (const initial of [true, false]) {
     let mounted = initial;
-    let observe;
-    const sent = [];
-    const root = { querySelector: selector => selector === '.app-shell' && mounted };
-    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8'), {
-      process,
-      require: () => ({
-        contextBridge: { exposeInMainWorld() {} },
-        ipcRenderer: { send: name => sent.push(name) },
-      }),
-      window: { addEventListener: (_, callback) => callback() },
-      document: { getElementById: () => root },
-      MutationObserver: class {
-        constructor(callback) { observe = callback; }
-        observe() {}
-        disconnect() { observe = null; }
-      },
-    });
+    const harness = runPreload(selector => selector === readySelector && mounted);
     if (!initial) {
-      assert.deepEqual(sent, []);
+      assert.deepEqual(harness.sent, []);
+      assert.equal(harness.isObserving(), true);
       mounted = true;
-      observe();
+      harness.triggerMutation();
     }
-    assert.equal(observe, null);
-    assert.deepEqual(sent, ['workspace:ready']);
+    assert.equal(harness.isObserving(), false);
+    assert.deepEqual(harness.sent, ['workspace:ready']);
   }
+});
+
+test('preload ignores unrelated classes and non-ready workspace states', () => {
+  const falsePositiveSelectors = ['.app-shell', '.pulse-shell', '[data-macvector-workspace="loading"]', '#root'];
+  const harness = runPreload(selector => falsePositiveSelectors.includes(selector));
+  assert.deepEqual(harness.sent, []);
+  assert.equal(harness.isObserving(), true);
+  harness.triggerMutation();
+  assert.deepEqual(harness.sent, []);
+  assert.equal(harness.isObserving(), true);
+});
+
+test('preload readiness selector matches the mounted React root in App.tsx', () => {
+  const preloadSource = fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8');
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'src', 'App.tsx'), 'utf8');
+  const match = preloadSource.match(/WORKSPACE_READY_SELECTOR\s*=\s*'\[([^\]=]+)="([^"]+)"\]'/);
+  assert.ok(match, 'preload.cjs must define WORKSPACE_READY_SELECTOR as an attribute selector');
+  const [, attrName, attrValue] = match;
+  assert.match(appSource, new RegExp(`${attrName}="${attrValue}"`));
 });
