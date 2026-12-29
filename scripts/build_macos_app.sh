@@ -36,6 +36,7 @@ backend/.venv/bin/pyinstaller \
   --distpath backend/dist \
   --workpath backend/build \
   --specpath backend \
+  --collect-data macvector.vss \
   --hidden-import can.interfaces.virtual \
   --hidden-import can.interfaces.slcan \
   --hidden-import can.interfaces.pcan \
