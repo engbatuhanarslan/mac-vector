@@ -285,6 +285,8 @@ export interface VssTreeNode {
   name: string;
   type: 'branch' | 'sensor' | 'actuator' | 'attribute';
   datatype: string | null;
+  min?: number | null;
+  max?: number | null;
   unit: string | null;
   description: string;
   children: VssTreeNode[];
