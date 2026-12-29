@@ -49,6 +49,14 @@ jobs:
           chmod +x scripts/build_macos_app.sh
           ./scripts/build_macos_app.sh
 
+      # Raw downloads lose Finder metadata. Keep the raw DMG and offer a
+      # companion archive for extraction with Archive Utility or ditto.
+      - name: Preserve the DMG file icon for download
+        run: |
+          for dmg in release/*.dmg; do
+            ditto -c -k --sequesterRsrc "$dmg" "$dmg.zip"
+          done
+
       - name: Upload macOS Release Artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -19,6 +19,7 @@
     "appId": "com.macvector.automotive.analyzer",
     "productName": "MacVector",
     "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "artifactBuildCompleted": "./scripts/set_dmg_icon.cjs",
     "directories": {
       "output": "release"
     },
@@ -41,6 +42,9 @@
         "to": "backend/macvector-engine"
       }
     ],
+    "dmg": {
+      "icon": "assets/mac/MacVector.icns"
+    },
     "mac": {
       "icon": "assets/mac/MacVector.icns",
       "category": "public.app-category.developer-tools",

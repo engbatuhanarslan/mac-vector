@@ -115,6 +115,8 @@ MACVECTOR_ARCH=x64 ./scripts/build_macos_app.sh
 
 The script packages the interface, Python engine and sample DBCs under `release/` and checks the app bundle. Set `MACVECTOR_DMG=0` to skip the disk image. The [GitHub Actions workflow](https://github.com/engbatuhanarslan/mac-vector/actions/workflows/build-macos.yml) builds both architectures in separate jobs and uploads the disk images as workflow artifacts. The default configuration skips code signing.
 
+To keep the MacVector icon on the disk image file in Finder, open the workflow artifact’s `.dmg.zip` with macOS Archive Utility. Downloading the raw `.dmg` can strip the file icon. The mounted disk and the app retain their icons either way.
+
 ## Development checks
 
 ```bash
