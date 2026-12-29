@@ -523,3 +523,79 @@ def test_suggestions_exclude_unsupported_units_and_datatypes() -> None:
     assert "Vehicle.BrakeActive" not in suggested_paths
     assert "Vehicle.VIN" not in suggested_paths
 
+
+def test_evaluate_handles_invalid_nested_signal_payloads_and_nonfinite_timestamps() -> None:
+    """Regression #1208: nested null/list signal payloads return explicit issues (never 500) and invalid timestamps return 400."""
+    app = create_app()
+    client = TestClient(app)
+
+    assert client.post("/api/vss/load-sample").status_code == 200
+    assert (
+        client.post(
+            "/api/vss/mappings",
+            json={
+                "dbc_message": "EEC1",
+                "dbc_signal": "EngineSpeed",
+                "vss_path": "Vehicle.Powertrain.CombustionEngine.Speed",
+                "source_unit": "rpm",
+            },
+        ).status_code
+        == 200
+    )
+
+    # Nested null value -> explicit missing_signal issue, no fabricated RPM, no 500
+    res_null = client.post(
+        "/api/vss/evaluate",
+        json={"dbc_message": "EEC1", "signals": {"EngineSpeed": {"value": None}}},
+    )
+    assert res_null.status_code == 200
+    body_null = res_null.json()
+    assert body_null["samples"] == []
+    assert len(body_null["issues"]) == 1
+    assert body_null["issues"][0]["code"] == "missing_signal"
+
+    # Nested list / dict / bool values -> explicit invalid_type issue, no 500
+    for bad_val in ([], {"nested": 1}, True):
+        res_bad = client.post(
+            "/api/vss/evaluate",
+            json={"dbc_message": "EEC1", "signals": {"EngineSpeed": {"value": bad_val}}},
+        )
+        assert res_bad.status_code == 200
+        body_bad = res_bad.json()
+        assert body_bad["samples"] == []
+        assert len(body_bad["issues"]) == 1
+        assert body_bad["issues"][0]["code"] == "invalid_type"
+
+    # Non-finite or non-numeric timestamps return 400 and preserve registered mappings
+    for bad_ts in ("not-a-number", True, False):
+        res_ts = client.post(
+            "/api/vss/evaluate",
+            json={
+                "dbc_message": "EEC1",
+                "signals": {"EngineSpeed": 1500.0},
+                "timestamp": bad_ts,
+            },
+        )
+        assert res_ts.status_code == 400
+
+    # Raw JSON with NaN / Infinity timestamp also returns 400
+    for raw_json in (
+        '{"dbc_message":"EEC1","signals":{"EngineSpeed":1500.0},"timestamp":NaN}',
+        '{"dbc_message":"EEC1","signals":{"EngineSpeed":1500.0},"timestamp":Infinity}',
+    ):
+        res_nf = client.post(
+            "/api/vss/evaluate",
+            content=raw_json,
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_nf.status_code == 400
+
+    # State preserved: mapping is still registered and valid evaluation still succeeds
+    assert len(client.get("/api/vss/mappings").json()["mappings"]) == 1
+    res_ok = client.post(
+        "/api/vss/evaluate",
+        json={"dbc_message": "EEC1", "signals": {"EngineSpeed": 1500.0}, "timestamp": 12.5},
+    )
+    assert res_ok.status_code == 200
+    assert res_ok.json()["samples"][0]["value"] == pytest.approx(1500.0)
+    assert res_ok.json()["samples"][0]["timestamp"] == pytest.approx(12.5)

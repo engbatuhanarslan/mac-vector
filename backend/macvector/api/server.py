@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import math
 import os
 from pathlib import Path
 import time
@@ -84,19 +85,46 @@ def _revalidate_vss_mappings(
 
 def _normalize_eval_signals(
     signals: dict[str, Any],
-) -> dict[str, DecodedSignalValue | int | float | str | None]:
-    normalized: dict[str, DecodedSignalValue | int | float | str | None] = {}
+) -> dict[str, DecodedSignalValue | Any]:
+    normalized: dict[str, DecodedSignalValue | Any] = {}
     for name, entry in signals.items():
         if isinstance(entry, DecodedSignalValue):
             normalized[name] = entry
         elif isinstance(entry, dict) and "value" in entry:
-            normalized[name] = DecodedSignalValue(
-                raw=entry.get("raw", entry["value"]),
-                value=entry["value"],
-                unit=str(entry.get("unit", "") or ""),
-                label=entry.get("label") if isinstance(entry.get("label"), str) else None,
-                spn=entry.get("spn") if isinstance(entry.get("spn"), int) else None,
-            )
+            val = entry["value"]
+            label = entry.get("label") if isinstance(entry.get("label"), str) else None
+            if val is None:
+                if label is not None:
+                    normalized[name] = DecodedSignalValue(
+                        raw=label,
+                        value=label,
+                        unit=entry.get("unit") if isinstance(entry.get("unit"), str) else "",
+                        label=label,
+                        spn=(
+                            entry.get("spn")
+                            if isinstance(entry.get("spn"), int) and not isinstance(entry.get("spn"), bool)
+                            else None
+                        ),
+                    )
+                else:
+                    normalized[name] = None
+            elif isinstance(val, bool) or not isinstance(val, (int, float, str)):
+                normalized[name] = val
+            else:
+                raw_val = entry.get("raw", val)
+                if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float, str)):
+                    raw_val = val
+                normalized[name] = DecodedSignalValue(
+                    raw=raw_val,
+                    value=val,
+                    unit=entry.get("unit") if isinstance(entry.get("unit"), str) else "",
+                    label=label,
+                    spn=(
+                        entry.get("spn")
+                        if isinstance(entry.get("spn"), int) and not isinstance(entry.get("spn"), bool)
+                        else None
+                    ),
+                )
         else:
             normalized[name] = entry
     return normalized
@@ -757,12 +785,21 @@ def create_app(
             raise HTTPException(status_code=400, detail="dbc_message must be a non-empty string")
         if not isinstance(signals, dict):
             raise HTTPException(status_code=400, detail="signals must be a JSON object")
+        resolved_timestamp: float | None = None
+        if timestamp is not None:
+            if (
+                isinstance(timestamp, bool)
+                or not isinstance(timestamp, (int, float))
+                or not math.isfinite(float(timestamp))
+            ):
+                raise HTTPException(status_code=400, detail="timestamp must be a finite number")
+            resolved_timestamp = float(timestamp)
         result = _evaluate_registered_vss_mappings(
             app.state.vss_model,
             app.state.vss_mappings,
             dbc_message,
             signals,
-            timestamp=timestamp if isinstance(timestamp, (int, float)) else None,
+            timestamp=resolved_timestamp,
             pgn=pgn if isinstance(pgn, int) and not isinstance(pgn, bool) else None,
         )
         return result.model_dump()
