@@ -544,15 +544,16 @@ def test_evaluate_handles_invalid_nested_signal_payloads_and_nonfinite_timestamp
     )
 
     # Nested null value -> explicit missing_signal issue, no fabricated RPM, no 500
-    res_null = client.post(
-        "/api/vss/evaluate",
-        json={"dbc_message": "EEC1", "signals": {"EngineSpeed": {"value": None}}},
-    )
-    assert res_null.status_code == 200
-    body_null = res_null.json()
-    assert body_null["samples"] == []
-    assert len(body_null["issues"]) == 1
-    assert body_null["issues"][0]["code"] == "missing_signal"
+    for entry in ({"value": None}, {"value": None, "label": "1800"}):
+        res_null = client.post(
+            "/api/vss/evaluate",
+            json={"dbc_message": "EEC1", "signals": {"EngineSpeed": entry}},
+        )
+        assert res_null.status_code == 200
+        body_null = res_null.json()
+        assert body_null["samples"] == []
+        assert len(body_null["issues"]) == 1
+        assert body_null["issues"][0]["code"] == "missing_signal"
 
     # Nested list / dict / bool values -> explicit invalid_type issue, no 500
     for bad_val in ([], {"nested": 1}, True):
@@ -567,7 +568,7 @@ def test_evaluate_handles_invalid_nested_signal_payloads_and_nonfinite_timestamp
         assert body_bad["issues"][0]["code"] == "invalid_type"
 
     # Non-finite or non-numeric timestamps return 400 and preserve registered mappings
-    for bad_ts in ("not-a-number", True, False):
+    for bad_ts in ("not-a-number", True, False, 10**400):
         res_ts = client.post(
             "/api/vss/evaluate",
             json={

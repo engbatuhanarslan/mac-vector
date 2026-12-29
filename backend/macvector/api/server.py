@@ -94,20 +94,8 @@ def _normalize_eval_signals(
             val = entry["value"]
             label = entry.get("label") if isinstance(entry.get("label"), str) else None
             if val is None:
-                if label is not None:
-                    normalized[name] = DecodedSignalValue(
-                        raw=label,
-                        value=label,
-                        unit=entry.get("unit") if isinstance(entry.get("unit"), str) else "",
-                        label=label,
-                        spn=(
-                            entry.get("spn")
-                            if isinstance(entry.get("spn"), int) and not isinstance(entry.get("spn"), bool)
-                            else None
-                        ),
-                    )
-                else:
-                    normalized[name] = None
+                # A label is metadata, never a replacement measurement.
+                normalized[name] = None
             elif isinstance(val, bool) or not isinstance(val, (int, float, str)):
                 normalized[name] = val
             else:
@@ -787,13 +775,14 @@ def create_app(
             raise HTTPException(status_code=400, detail="signals must be a JSON object")
         resolved_timestamp: float | None = None
         if timestamp is not None:
-            if (
-                isinstance(timestamp, bool)
-                or not isinstance(timestamp, (int, float))
-                or not math.isfinite(float(timestamp))
-            ):
+            if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
                 raise HTTPException(status_code=400, detail="timestamp must be a finite number")
-            resolved_timestamp = float(timestamp)
+            try:
+                resolved_timestamp = float(timestamp)
+            except OverflowError as exc:
+                raise HTTPException(status_code=400, detail="timestamp is out of range") from exc
+            if not math.isfinite(resolved_timestamp):
+                raise HTTPException(status_code=400, detail="timestamp must be a finite number")
         result = _evaluate_registered_vss_mappings(
             app.state.vss_model,
             app.state.vss_mappings,
