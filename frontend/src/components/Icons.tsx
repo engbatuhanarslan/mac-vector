@@ -257,3 +257,10 @@ export const IconArrowRight: React.FC<IconProps> = ({ size = 12, className }) =>
     <path d="m9 18 6-6-6-6" />
   </svg>
 );
+
+export const IconCode: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...svgProps(size, className)}>
+    <polyline points="16 18 22 12 16 6" />
+    <polyline points="8 6 2 12 8 18" />
+  </svg>
+);

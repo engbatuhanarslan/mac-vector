@@ -1,5 +1,7 @@
 import type { Suggestion } from '../components/VssSuggestions';
 import type {
+  AutomationScriptDetail,
+  AutomationScriptListResponse,
   VssCatalogSnapshot,
   ChannelConfig,
   DbcDetail,
@@ -12,6 +14,8 @@ import type {
   LogFileMetadata,
   RecordingTriggerConfig,
   RecordingTriggerState,
+  ScriptRunResponse,
+  ScriptValidateResponse,
   TransmitJobInfo,
   TransmitMessageDefinition,
   TransmitMessagePayload,
@@ -188,5 +192,32 @@ export const api = {
   stopReplay: () =>
     apiJson<{ active: boolean }>('/api/replay/stop', {
       method: 'POST',
+    }),
+
+  listScripts: () => apiJson<AutomationScriptListResponse>('/api/scripts'),
+  getScript: (name: string) =>
+    apiJson<AutomationScriptDetail>(`/api/scripts/${encodeURIComponent(name)}`),
+  saveScript: (name: string, code: string) =>
+    apiJson<AutomationScriptDetail>(`/api/scripts/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ code }),
+    }),
+  deleteScript: (name: string) =>
+    apiJson<{ deleted: boolean; name: string }>(`/api/scripts/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  validateScript: (code: string) =>
+    apiJson<ScriptValidateResponse>('/api/scripts/validate', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  runScript: (code: string, timeoutS = 5.0, logFilename?: string | null) =>
+    apiJson<ScriptRunResponse>('/api/scripts/run', {
+      method: 'POST',
+      body: JSON.stringify({
+        code,
+        timeout_s: timeoutS,
+        log_filename: logFilename || null,
+      }),
     }),
 };

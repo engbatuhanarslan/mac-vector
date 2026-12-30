@@ -13,6 +13,7 @@ export type WorkspaceTab =
   | 'candb'
   | 'vss'
   | 'transmit'
+  | 'scripts'
   | 'statistics'
   | 'bus_config'
   | 'split_trace_graphics';
@@ -247,6 +248,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             title="Transmit and Logging (Cmd+5)"
           >
             Transmit & Logging <span className="kbd-hint">⌘5</span>
+          </button>
+          <button
+            id="tab-scripts"
+            type="button"
+            className={`nav-tab ${activeTab === 'scripts' ? 'active' : ''}`}
+            onClick={() => onSelectTab('scripts')}
+            title="Python Script Editor (Cmd+7)"
+          >
+            Scripts <span className="kbd-hint">⌘7</span>
           </button>
           <button type="button" id="tab-vss"
             className={`nav-tab ${activeTab === 'vss' ? 'active' : ''}`}
