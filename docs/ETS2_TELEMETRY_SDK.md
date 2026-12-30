@@ -60,3 +60,39 @@ A declared channel may be missing at runtime. Never substitute zero for missing 
 
 Callback references are `readme.txt`, `include/scssdk_telemetry_channel.h`,
 `include/scssdk_telemetry_event.h` and `include/eurotrucks2/scssdk_eut2.h`.
+
+## Phase 4.1 Local Receiver & Fixture Sender
+
+MacVector implements the read-only local receiver in `backend/macvector/ets2/receiver.py` with an isolated FastAPI router in `backend/macvector/ets2/router.py`:
+
+- **Socket location & permissions:** Binds only a local `AF_UNIX` `SOCK_DGRAM` socket at `<tempdir>/macvector-ets2-<uid>/telemetry.sock` (directory `0700`, socket `0600`). No network/TCP/UDP listener is opened, no CAN TX jobs are created, and no synthetic CAN frames are injected into CAN Trace or the bus monitor.
+- **JSON datagram schema (max 4096 bytes):**
+  ```json
+  {
+    "version": 1,
+    "source": "eut2",
+    "sequence": 1,
+    "paused_simulation_us": 1050000,
+    "timer_restart": false,
+    "paused": false,
+    "rpm": 1250.0,
+    "speed_mps": 5.0,
+    "fixture": true
+  }
+  ```
+  `fixture` is optional (default `false`) and explicitly marks local development/test fixture data.
+- **VSS conversion:** `speed_mps * 3.6` maps to `Vehicle.Speed` (`km/h`, preserving `0.0` and negative reverse speeds); `rpm` maps unchanged to `Vehicle.Powertrain.CombustionEngine.Speed` (`rpm`). `null` values stay `null` with `available: false` and are never coerced to `0`.
+- **Read-only REST endpoints:**
+  - `GET /api/ets2/status` — returns state (`stopped`, `waiting`, `live`, `paused`, `disconnected`, `error`), VSS signals, segment/sequence metadata, and bounded history (max 600 samples).
+  - `POST /api/ets2/start` — starts the receiver (optional `{ "stale_timeout_s": 2.0 }`; arbitrary socket paths are rejected).
+  - `POST /api/ets2/stop` — stops the receiver and unlinks the socket.
+  - `POST /api/ets2/reset` — clears bounded history and counters.
+- **Local fixture sender CLI:**
+  ```bash
+  python3 scripts/ets2_fixture_sender.py --scenario drive
+  python3 scripts/ets2_fixture_sender.py --scenario reverse
+  python3 scripts/ets2_fixture_sender.py --scenario missing
+  python3 scripts/ets2_fixture_sender.py --scenario pause
+  python3 scripts/ets2_fixture_sender.py --scenario timer_restart
+  ```
+- **Verification scope:** Local Unix-domain receiver behavior, VSS conversion, state transitions, CAN isolation, and fixture sender delivery are verified by `backend/tests/test_ets2_telemetry.py`. Live in-game ETS2 x86_64 plug-in callback delivery remains unverified on Apple Silicon without Rosetta 2.

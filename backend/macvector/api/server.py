@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
+from ..ets2 import Ets2TelemetryReceiver, create_ets2_router
 from ..project import Project
 from ..vss import (
     J1939_EEC1_PGN,
@@ -226,12 +227,14 @@ def create_app(
     recordings_dir: Path | None = None,
     static_dir: Path | None = None,
     auto_start_measurement: bool = False,
+    ets2_socket_dir: Path | None = None,
 ) -> FastAPI:
     def_sample, def_rec, def_static = _resolve_default_paths()
     coordinator = WorkspaceSessionCoordinator(
         sample_dbc_dir=sample_dbc_dir or def_sample,
         recordings_dir=recordings_dir or def_rec,
     )
+    ets2_receiver = Ets2TelemetryReceiver(socket_dir=ets2_socket_dir)
     resolved_static = static_dir if static_dir is not None else def_static
     started_at = time.time()
 
@@ -242,6 +245,7 @@ def create_app(
         try:
             yield
         finally:
+            ets2_receiver.stop()
             await coordinator.replayer.stop()
             coordinator.logger.stop()
             await coordinator.stop_measurement()
@@ -878,6 +882,9 @@ def create_app(
             pass
         finally:
             coordinator.unsubscribe_ws(queue)
+
+    app.state.ets2_receiver = ets2_receiver
+    app.include_router(create_ets2_router(ets2_receiver))
 
     if resolved_static is not None and resolved_static.exists():
         app.mount("/", StaticFiles(directory=str(resolved_static), html=True), name="static")
