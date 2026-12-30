@@ -57,17 +57,21 @@ fn boost_thread_priority() {
 fn boost_thread_priority() {}
 
 /// Monotonic deadline advancement with zero cumulative drift and overrun protection (no burst flood).
+/// Ensures the next slot stays aligned to the phase grid while keeping at least `period / 2`
+/// spacing from `now` so a severely delayed wakeup cannot trigger back-to-back burst frames.
 pub(crate) fn advance_deadline(next_deadline: Instant, period: Duration, now: Instant) -> Instant {
+    let min_gap = period / 2;
+    let earliest = now + min_gap;
     let candidate = next_deadline + period;
-    if candidate > now {
+    if candidate >= earliest {
         return candidate;
     }
     let period_ns = period.as_nanos();
     if period_ns == 0 {
         return now + period;
     }
-    let overrun_ns = now.duration_since(candidate).as_nanos();
-    let skip_steps = (overrun_ns / period_ns) + 1;
+    let deficit_ns = earliest.duration_since(candidate).as_nanos();
+    let skip_steps = deficit_ns.div_ceil(period_ns);
     if let Ok(steps_u32) = u32::try_from(skip_steps) {
         if let Some(delta) = period.checked_mul(steps_u32) {
             if let Some(aligned) = candidate.checked_add(delta) {
@@ -281,11 +285,17 @@ mod tests {
         let d1 = advance_deadline(t0, period, t0 + Duration::from_micros(1200));
         assert_eq!(d1, t0 + period);
 
-        // Severe overrun (13ms elapsed) -> skips missed slots, next deadline is t0 + 15ms (strictly > now)
+        // Severe overrun (13ms elapsed) -> skips missed and too-close slots, stays phase-locked with >= period/2 gap
         let now_overrun = t0 + Duration::from_millis(13);
         let d2 = advance_deadline(t0, period, now_overrun);
-        assert!(d2 > now_overrun);
-        assert_eq!(d2, t0 + Duration::from_millis(15));
+        assert!(d2 >= now_overrun + period / 2);
+        assert_eq!(d2, t0 + Duration::from_millis(20));
+
+        // Near-boundary late wake (19.8ms on 20ms period) must skip t0+20ms to avoid a 0.2ms burst
+        let p20 = Duration::from_millis(20);
+        let now_near = t0 + Duration::from_micros(19_800);
+        let d3 = advance_deadline(t0, p20, now_near);
+        assert_eq!(d3, t0 + Duration::from_millis(40));
     }
 
     #[test]
@@ -377,19 +387,19 @@ mod tests {
             .collect();
         for gap in &intervals {
             assert!(
-                *gap >= Duration::from_millis(15),
-                "unexpected burst interval for 20ms period: {gap:?}"
+                *gap >= Duration::from_millis(9),
+                "unexpected burst interval (< period/2) for 20ms period: {gap:?}"
             );
         }
         intervals.sort();
         let median = intervals[intervals.len() / 2];
         assert!(
-            median >= Duration::from_millis(18) && median <= Duration::from_millis(28),
-            "expected ~20ms median interval, got {median:?} (all: {intervals:?})"
+            median >= Duration::from_millis(18) && median <= Duration::from_millis(45),
+            "expected bounded median interval for 20ms period, got {median:?} (all: {intervals:?})"
         );
         let total = guard[5].duration_since(guard[0]);
         assert!(
-            total >= Duration::from_millis(95) && total <= Duration::from_millis(250),
+            total >= Duration::from_millis(95) && total <= Duration::from_millis(500),
             "expected >=95ms bounded total for 5x20ms ticks, got {total:?}"
         );
     }
