@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getApiBase } from '../api/client';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
 import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
+import { TrafficAnalysisPanel } from './TrafficAnalysisPanel';
 import './BusStatistics.css';
 
 export interface MessageStat {
@@ -125,13 +126,15 @@ interface TrendPoint {
   loads: Record<string, number>;
 }
 
-export function BusStatistics({channels, status, snapshot, error, uniqueIds}: {
+export function BusStatistics({channels, status, snapshot, error, uniqueIds, initialTab = 'live'}: {
   channels: Record<string, ChannelConfig>;
   status: EngineStatusSnapshot;
   snapshot: BusStatisticsData;
   error: string;
   uniqueIds?: number;
+  initialTab?: 'live' | 'traffic';
 }) {
+  const [activeTab, setActiveTab] = useState<'live' | 'traffic'>(initialTab);
   const [channel, setChannel] = useState('');
   const [query, setQuery] = useState('');
   const [onlyAlerts, setOnlyAlerts] = useState(false);
@@ -193,6 +196,35 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds}: {
 
   return (
     <section className="bus-stats" aria-label="CAN Bus Statistics">
+      <div className="bus-stats-tabs">
+        <div className="segmented-toggle" role="tablist" aria-label="Bus Statistics Views">
+          <button
+            id="tab-stats-live"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'live'}
+            className={`segmented-btn ${activeTab === 'live' ? 'active' : ''}`}
+            onClick={() => setActiveTab('live')}
+          >
+            Live Bus Statistics
+          </button>
+          <button
+            id="tab-stats-traffic"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'traffic'}
+            className={`segmented-btn ${activeTab === 'traffic' ? 'active' : ''}`}
+            onClick={() => setActiveTab('traffic')}
+          >
+            Log Traffic Analysis
+          </button>
+        </div>
+      </div>
+
+      {activeTab === 'traffic' ? (
+        <TrafficAnalysisPanel channels={channels} />
+      ) : (
+        <>
       {error && <div role="alert" className="notice-banner notice-banner-error">{error}</div>}
 
       {/* Pulse KPI Tile Row */}
@@ -485,6 +517,8 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds}: {
             </table>}
         </div>
       </section>
+        </>
+      )}
     </section>
   );
 }

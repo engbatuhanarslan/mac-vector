@@ -181,6 +181,15 @@ class LoggingCompareRequest(BaseModel):
     files: list[str]
 
 
+class TrafficAnalysisRequest(BaseModel):
+    filename: str
+    channel: str | None = None
+    bitrate: int | None = Field(default=None, gt=0)
+    bucket_count: int = Field(default=60, ge=10, le=240)
+    max_frames: int = Field(default=500_000, ge=1, le=2_000_000)
+    max_anomalies: int = Field(default=200, ge=1, le=500)
+
+
 class UdsLogInspectRequest(BaseModel):
     filename: str
     channel: str = "CAN1"
