@@ -184,6 +184,56 @@ export interface DbcDetail {
   messages: DbcMessageSchema[];
 }
 
+export interface DbcSignalDiscoveryExcludedCounts {
+  tx: number;
+  wrong_format: number;
+  synthetic_or_invalid: number;
+  mismatched_length: number;
+}
+
+export interface DiscoveredSignalCandidate {
+  id: string;
+  suggested_name: string;
+  start_bit: number;
+  length: number;
+  end_bit: number;
+  byte_span: number[];
+  spans_multiple_bytes: boolean;
+  sample_count: number;
+  transition_count: number;
+  unique_value_count: number;
+  min_raw_le: number;
+  max_raw_le: number;
+  changing_bit_indices: number[];
+  evidence_summary: string;
+  default_draft: DbcSignalSchema;
+}
+
+export interface DbcSignalDiscoveryResponse {
+  dbc_id: string;
+  frame_id: number;
+  id_hex: string;
+  message_name: string;
+  channel: string;
+  is_extended: boolean;
+  is_fd: boolean;
+  expected_dlc: number;
+  status: 'ok' | 'insufficient_data' | 'no_changes' | 'fully_covered';
+  message: string;
+  max_samples: number;
+  min_samples: number;
+  matched_rx_total: number;
+  sample_count: number;
+  excluded_counts: DbcSignalDiscoveryExcludedCounts;
+  total_bits: number;
+  covered_bit_count: number;
+  unassigned_bit_count: number;
+  changing_unassigned_bit_count: number;
+  is_multiplexed: boolean;
+  warnings: string[];
+  candidates: DiscoveredSignalCandidate[];
+}
+
 export interface TransmitMessagePayload {
   name?: string;
   channel: string;

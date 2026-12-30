@@ -16,6 +16,7 @@ import uuid
 
 import can
 
+from ..dbc.discovery import DEFAULT_DISCOVERY_MAX_SAMPLES, discover_message_signals
 from ..dbc.engine import DbcEngine
 from ..j1939.decoder import J1939TransportReassembler
 from ..logging_io.comparison import compare
@@ -466,6 +467,30 @@ class WorkspaceSessionCoordinator:
     def get_recent_frames(self, limit: int = 400) -> list[CanFrameRecord]:
         items = list(self._recent_frames)
         return items[-limit:]
+
+    def discover_dbc_signals(
+        self,
+        dbc_id: str,
+        frame_id: int,
+        channel: str,
+        max_samples: int = DEFAULT_DISCOVERY_MAX_SAMPLES,
+    ) -> dict[str, Any]:
+        """Read-only signal discovery from bounded observed RX frames."""
+        if channel not in self.channels:
+            raise ValueError(f"Channel '{channel}' is not configured")
+        loaded = self.dbc_engine.get_loaded(dbc_id)
+        if loaded is None:
+            raise KeyError(f"Unknown DBC ID: {dbc_id}")
+        msg = loaded.frame_index.get(frame_id)
+        if msg is None:
+            raise KeyError(f"Message 0x{frame_id:X} not found in {loaded.filename}")
+        return discover_message_signals(
+            dbc_id=dbc_id,
+            message=msg,
+            channel=channel,
+            frames=list(self._recent_frames),
+            max_samples=max_samples,
+        )
 
     def upsert_channel(self, cfg: ChannelConfig) -> ChannelConfig:
         _validate_listen_only(cfg)

@@ -455,6 +455,25 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/dbc/{dbc_id}/messages/{frame_id}/discover")
+    async def discover_dbc_signals(
+        dbc_id: str,
+        frame_id: int,
+        channel: str,
+        max_samples: int = 256,
+    ) -> dict[str, Any]:
+        try:
+            return coordinator.discover_dbc_signals(
+                dbc_id=dbc_id,
+                frame_id=frame_id,
+                channel=channel,
+                max_samples=max_samples,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/dbc/{dbc_id}/export")
     async def export_dbc(dbc_id: str) -> PlainTextResponse:
         loaded = coordinator.dbc_engine.get_loaded(dbc_id)

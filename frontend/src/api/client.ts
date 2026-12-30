@@ -3,6 +3,7 @@ import type {
   VssCatalogSnapshot,
   ChannelConfig,
   DbcDetail,
+  DbcSignalDiscoveryResponse,
   DbcSignalSchema,
   DbcSummary,
   EngineStatusSnapshot,
@@ -107,6 +108,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  discoverSignals: (dbcId: string, frameId: number, channel: string, maxSamples = 256) =>
+    apiJson<DbcSignalDiscoveryResponse>(
+      `/api/dbc/${encodeURIComponent(dbcId)}/messages/${frameId}/discover?channel=${encodeURIComponent(channel)}&max_samples=${encodeURIComponent(String(maxSamples))}`
+    ),
   exportDbcText: async (dbcId: string): Promise<string> => {
     const res = await fetch(`${getApiBase()}/api/dbc/${dbcId}/export`);
     if (!res.ok) throw new Error('Failed to export DBC');
