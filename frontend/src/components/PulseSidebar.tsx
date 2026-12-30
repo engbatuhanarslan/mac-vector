@@ -16,6 +16,7 @@ import {
   IconColumns,
   IconDatabase,
   IconEdit,
+  IconGauge,
   IconLayoutGrid,
   IconList,
   IconMoon,
@@ -250,6 +251,13 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       icon: <IconBarChart size={15} />,
       badge: timingAlertCount > 0 ? timingAlertCount : undefined,
       badgeTone: 'warn',
+    },
+    {
+      id: 'ets2',
+      domId: 'tab-ets2',
+      label: 'ETS2 Telemetry',
+      shortcut: '⌘8',
+      icon: <IconGauge size={15} />,
     },
     {
       id: 'bus_config',

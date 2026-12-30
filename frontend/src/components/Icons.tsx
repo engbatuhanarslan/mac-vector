@@ -272,3 +272,11 @@ export const IconCode: React.FC<IconProps> = ({ size = 15, className }) => (
     <polyline points="8 6 2 12 8 18" />
   </svg>
 );
+
+export const IconGauge: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...svgProps(size, className)}>
+    <path d="m12 14 4-4" />
+    <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+    <circle cx="12" cy="14" r="1.2" />
+  </svg>
+);
