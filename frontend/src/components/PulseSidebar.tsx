@@ -12,6 +12,7 @@ import type { WorkspaceTab } from './TopToolbar';
 import {
   IconActivity,
   IconBarChart,
+  IconCode,
   IconColumns,
   IconDatabase,
   IconEdit,
@@ -234,6 +235,13 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       label: 'Transmit & Logging',
       shortcut: '⌘5',
       icon: <IconSend size={15} />,
+    },
+    {
+      id: 'scripts',
+      domId: 'tab-scripts',
+      label: 'Scripts',
+      shortcut: '⌘7',
+      icon: <IconCode size={15} />,
     },
     {
       id: 'statistics',

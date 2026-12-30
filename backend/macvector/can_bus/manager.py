@@ -17,6 +17,12 @@ import uuid
 
 import can
 
+from ..automation.runner import (
+    MAX_LOG_ITER_FRAMES,
+    ReadOnlyScriptContext,
+    ScriptStore,
+    run_script,
+)
 from ..dbc.discovery import DEFAULT_DISCOVERY_MAX_SAMPLES, discover_message_signals
 from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
@@ -24,6 +30,12 @@ from ..j1939.decoder import J1939TransportReassembler
 from ..logging_io.comparison import compare
 from ..logging_io.pdf_report import generate_pdf_report_from_log
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
+from ..logging_io.traffic_analysis import (
+    DEFAULT_BUCKET_COUNT,
+    DEFAULT_MAX_ANOMALIES,
+    DEFAULT_MAX_FRAMES as DEFAULT_TRAFFIC_MAX_FRAMES,
+    analyze_traffic_log,
+)
 from ..logging_io.uds import DEFAULT_MAX_FRAMES, DEFAULT_MAX_RECORDS, inspect_uds_log
 from ..models import (
     CanFrameRecord,
@@ -429,11 +441,22 @@ class _PeriodicTxTask:
 class WorkspaceSessionCoordinator:
     """Central automotive workspace engine coordinating channels, DBCs, J1939 TP, TX, and Logging."""
 
-    def __init__(self, sample_dbc_dir: str | Path, recordings_dir: str | Path) -> None:
+    def __init__(
+        self,
+        sample_dbc_dir: str | Path,
+        recordings_dir: str | Path,
+        scripts_dir: str | Path | None = None,
+    ) -> None:
         self.sample_dbc_dir = Path(sample_dbc_dir)
         self.dbc_engine = DbcEngine()
         self.tp_reassembler = J1939TransportReassembler()
         self.logger = BusSessionLogger(recordings_dir=recordings_dir)
+        resolved_scripts = (
+            Path(scripts_dir)
+            if scripts_dir is not None
+            else (self.logger.recordings_dir.parent / "automation_scripts")
+        )
+        self.script_store = ScriptStore(scripts_dir=resolved_scripts)
         self.replayer = OfflineLogReplayer(emit_callback=self._on_replayed_frame)
 
         # Preload sample EV Powertrain and SAE J1939 DBCs out-of-the-box
@@ -1317,6 +1340,38 @@ class WorkspaceSessionCoordinator:
             resolved_paths.append((fname, path))
         return compare(resolved_paths, active_dbc, active_bindings)
 
+    def analyze_traffic_log(
+        self,
+        *,
+        filename: str,
+        channel: str | None = None,
+        bitrate: int | None = None,
+        bucket_count: int = DEFAULT_BUCKET_COUNT,
+        max_frames: int = DEFAULT_TRAFFIC_MAX_FRAMES,
+        max_anomalies: int = DEFAULT_MAX_ANOMALIES,
+        channel_dbc_ids: dict[str, list[str]] | None = None,
+        dbc_engine: DbcEngine | None = None,
+    ) -> dict[str, Any]:
+        """Passively profile a validated local recording with optional read-only DBC names."""
+        path = self.logger.resolve_recording_path(filename)
+        active_bindings = (
+            channel_dbc_ids
+            if channel_dbc_ids is not None
+            else {ch_id: list(cfg.dbc_ids) for ch_id, cfg in self.channels.items()}
+        )
+        active_dbc = dbc_engine if dbc_engine is not None else self.dbc_engine
+        return analyze_traffic_log(
+            path,
+            filename=path.name,
+            channel=channel,
+            bitrate=bitrate,
+            bucket_count=bucket_count,
+            max_frames=max_frames,
+            max_anomalies=max_anomalies,
+            channel_dbc_ids=active_bindings,
+            dbc_engine=active_dbc,
+        )
+
     def inspect_uds_log(
         self,
         *,
@@ -1370,6 +1425,148 @@ class WorkspaceSessionCoordinator:
             channel_dbc_ids=active_bindings,
             dbc_engine=active_dbc,
         )
+
+    def build_read_only_script_context(
+        self,
+        *,
+        log_filename: str | None = None,
+    ) -> ReadOnlyScriptContext:
+        """Create a strictly read-only snapshot context for sandboxed Python scripts."""
+        status_snapshot = self.get_status_snapshot()
+        channels_stats = status_snapshot.get("channels", {})
+        channels_list: list[dict[str, Any]] = []
+        for ch_id, cfg in self.channels.items():
+            st = channels_stats.get(ch_id, {})
+            channels_list.append(
+                {
+                    "id": cfg.id,
+                    "enabled": cfg.enabled,
+                    "interface": cfg.interface,
+                    "hardware_channel": cfg.hardware_channel,
+                    "bitrate": cfg.bitrate,
+                    "fd": cfg.fd,
+                    "data_bitrate": cfg.data_bitrate,
+                    "protocol_hint": cfg.protocol_hint,
+                    "listen_only": cfg.listen_only,
+                    "dbc_ids": list(cfg.dbc_ids),
+                    "status": st.get("status", "disconnected"),
+                    "bus_load_pct": st.get("bus_load_pct", 0.0),
+                    "fps": st.get("fps", 0.0),
+                    "rx_count": st.get("rx_count", 0),
+                    "tx_count": st.get("tx_count", 0),
+                    "error_count": st.get("error_count", 0),
+                    "bus_warning": st.get("bus_warning"),
+                    "error_message": st.get("error_message"),
+                }
+            )
+
+        stats_snapshot = self.get_statistics_snapshot()
+        channel_dbc_ids, dbc_snapshot = self.snapshot_compare_context()
+        logger_ref = self.logger
+
+        def _list_channels() -> list[dict[str, Any]]:
+            return channels_list
+
+        def _get_statistics() -> dict[str, Any]:
+            return stats_snapshot
+
+        def _list_logs() -> list[str]:
+            return [item["filename"] for item in logger_ref.list_files()]
+
+        def _iter_log(filename: str, channel: str | None, limit: int):
+            path = logger_ref.resolve_recording_path(filename)
+            cap = max(0, min(int(limit), MAX_LOG_ITER_FRAMES))
+            yielded = 0
+            if cap == 0:
+                return
+            for frame in BusSessionLogger.iter_log_frames(path):
+                frame_ch = str(frame.get("channel") or "CAN1")
+                if channel is not None and frame_ch != channel:
+                    continue
+                arb_id = int(frame["arbitration_id"])
+                is_ext = bool(frame.get("is_extended", False))
+                raw_data = bytes(frame.get("data") or b"")
+                yield {
+                    "timestamp": float(frame["timestamp"]),
+                    "channel": frame_ch,
+                    "direction": str(frame.get("direction") or "Rx"),
+                    "arbitration_id": arb_id,
+                    "id_hex": f"0x{arb_id:08X}" if is_ext else f"0x{arb_id:03X}",
+                    "data_hex": raw_data.hex(" ").upper(),
+                    "dlc": len(raw_data),
+                    "is_extended": is_ext,
+                    "is_fd": bool(frame.get("is_fd", False)),
+                    "is_error": bool(frame.get("is_error", False)),
+                    "is_remote": bool(frame.get("is_remote", False)),
+                }
+                yielded += 1
+                if yielded >= cap:
+                    break
+
+        def _decode_frame(
+            channel: str,
+            arbitration_id: int,
+            data_hex_or_bytes: str | bytes | bytearray,
+            is_extended: bool,
+        ) -> dict[str, Any]:
+            if isinstance(data_hex_or_bytes, (bytes, bytearray)):
+                payload = bytes(data_hex_or_bytes)
+            elif isinstance(data_hex_or_bytes, str):
+                cleaned = (
+                    data_hex_or_bytes.replace("0x", "")
+                    .replace("0X", "")
+                    .replace(",", " ")
+                    .replace(" ", "")
+                    .strip()
+                )
+                if len(cleaned) % 2 != 0:
+                    raise ValueError("Hex payload must contain an even number of hex digits")
+                payload = bytes.fromhex(cleaned) if cleaned else b""
+            else:
+                raise ValueError("data_hex_or_bytes must be a hex string or bytes")
+
+            j1939_info = j1939.decode_j1939_id(arbitration_id) if is_extended else None
+            pgn = j1939_info.pgn if j1939_info is not None else None
+            dbc_ids = channel_dbc_ids.get(channel) if channel in channel_dbc_ids else None
+            msg_name, sender, signals = dbc_snapshot.decode_frame(
+                dbc_ids=dbc_ids,
+                arbitration_id=arbitration_id,
+                data=payload,
+                is_extended=is_extended,
+                pgn=pgn,
+            )
+            return {
+                "channel": channel,
+                "arbitration_id": arbitration_id,
+                "id_hex": f"0x{arbitration_id:08X}" if is_extended else f"0x{arbitration_id:03X}",
+                "is_extended": is_extended,
+                "message_name": msg_name,
+                "sender": sender,
+                "signals": {k: v.model_dump() for k, v in signals.items()},
+                "j1939": j1939_info.model_dump() if j1939_info is not None else None,
+            }
+
+        selected = log_filename.strip() if isinstance(log_filename, str) and log_filename.strip() else None
+        return ReadOnlyScriptContext(
+            list_channels=_list_channels,
+            get_statistics=_get_statistics,
+            list_logs=_list_logs,
+            iter_log=_iter_log,
+            decode_frame=_decode_frame,
+            selected_log=selected,
+        )
+
+    def run_automation_script(
+        self,
+        *,
+        code: str,
+        timeout_s: float = 5.0,
+        context: ReadOnlyScriptContext | None = None,
+        log_filename: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a validated read-only automation script without mutating bus state."""
+        mv_ctx = context or self.build_read_only_script_context(log_filename=log_filename)
+        return run_script(code, mv_ctx, timeout_s=timeout_s)
 
     def export_project(self) -> Project:
         databases = [

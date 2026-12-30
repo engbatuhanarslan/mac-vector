@@ -335,6 +335,98 @@ export interface LogCompareResponse {
   logs: LogCompareEntry[];
 }
 
+export interface TrafficAnalysisRequest {
+  filename: string;
+  channel?: string | null;
+  bitrate?: number | null;
+  bucket_count?: number;
+  max_frames?: number;
+  max_anomalies?: number;
+}
+
+export interface TrafficChannelShare {
+  channel: string;
+  frame_count: number;
+  share_pct: number;
+}
+
+export interface TrafficSummary {
+  filename: string;
+  channel_filter: string | null;
+  bitrate: number | null;
+  duration_s: number;
+  total_frames: number;
+  rx_frames: number;
+  tx_frames: number;
+  error_frames: number;
+  remote_frames: number;
+  fd_frames: number;
+  unique_ids: number;
+  avg_fps: number;
+  peak_1s_fps: number;
+  estimated_bus_load_pct: number | null;
+  peak_bucket_bus_load_pct: number | null;
+  truncated: boolean;
+  truncation_reason: string | null;
+  channels_seen: TrafficChannelShare[];
+}
+
+export interface TrafficTimelineBucket {
+  start_rel_s: number;
+  end_rel_s: number;
+  frame_count: number;
+  fps: number;
+  error_count: number;
+  unique_ids: number;
+  estimated_bus_load_pct: number | null;
+}
+
+export interface TrafficIdStat {
+  channel: string;
+  arbitration_id: number;
+  id_hex: string;
+  is_extended: boolean;
+  direction: 'Rx' | 'Tx';
+  dbc_message_name: string | null;
+  frame_count: number;
+  share_pct: number;
+  avg_hz: number;
+  min_dlc: number;
+  max_dlc: number;
+  dlc_varied: boolean;
+  changing_byte_count: number;
+  min_interval_ms: number | null;
+  mean_interval_ms: number | null;
+  p95_interval_ms: number | null;
+  max_interval_ms: number | null;
+  interval_variation_ms: number | null;
+  anomaly_flags: string[];
+}
+
+export type TrafficAnomalyType =
+  | 'burst_window'
+  | 'error_cluster'
+  | 'interval_gap'
+  | 'dlc_change';
+
+export interface TrafficAnomaly {
+  type: TrafficAnomalyType;
+  timestamp: number;
+  relative_time: number;
+  channel: string;
+  arbitration_id: number | null;
+  id_hex: string | null;
+  summary: string;
+  details: string;
+}
+
+export interface TrafficAnalysisResponse {
+  summary: TrafficSummary;
+  timeline: TrafficTimelineBucket[];
+  id_stats: TrafficIdStat[];
+  anomalies: TrafficAnomaly[];
+}
+
 export type UdsRecordStatus =
   | 'decoded'
   | 'negative_response'
@@ -460,4 +552,71 @@ export interface VssCatalogSnapshot {
   version: string | null;
   signal_count: number;
   roots: VssTreeNode[];
+}
+
+export interface AutomationScriptSummary {
+  name: string;
+  size_bytes: number;
+  updated_at: number;
+}
+
+export interface AutomationScriptTemplate {
+  name: string;
+  title: string;
+  description: string;
+  code: string;
+}
+
+export interface AutomationScriptDetail {
+  name: string;
+  code: string;
+  size_bytes: number;
+  updated_at: number;
+}
+
+export interface AutomationScriptListResponse {
+  scripts: AutomationScriptSummary[];
+  templates: AutomationScriptTemplate[];
+}
+
+export interface ScriptDiagnostic {
+  line: number;
+  col: number;
+  kind: 'syntax' | 'policy';
+  message: string;
+}
+
+export interface ScriptValidateResponse {
+  valid: boolean;
+  errors: ScriptDiagnostic[];
+}
+
+export type ScriptRunStatus =
+  | 'ok'
+  | 'syntax_error'
+  | 'policy_error'
+  | 'runtime_error'
+  | 'timeout';
+
+export interface ScriptMetric {
+  name: string;
+  value: number | string;
+  unit: string;
+}
+
+export interface ScriptAlert {
+  severity: 'info' | 'warn' | 'error';
+  message: string;
+}
+
+export interface ScriptRunResponse {
+  status: ScriptRunStatus;
+  duration_ms: number;
+  stdout: string;
+  truncated: boolean;
+  metrics: ScriptMetric[];
+  alerts: ScriptAlert[];
+  error: string | null;
+  error_line: number | null;
+  diagnostics: ScriptDiagnostic[];
 }
