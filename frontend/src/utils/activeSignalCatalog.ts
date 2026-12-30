@@ -57,25 +57,37 @@ export function isFiniteDecodedNumericSignal(rawVal: unknown): rawVal is number 
  */
 export function ingestActiveSignalsFromBatch(
   tracker: Map<string, ActiveSignalTrackerEntry>,
-  frames: CanFrameRecord[],
+  frames: readonly CanFrameRecord[],
   arrivalMonoMs: number,
   ctx: ActiveSignalBatchContext
 ): boolean {
+  if (
+    frames.length === 0 ||
+    ctx.packetType === 'snapshot' ||
+    (ctx.running === false && !ctx.replaying)
+  ) {
+    return false;
+  }
+
   let membershipOrMetaChanged = false;
 
-  for (const frame of frames) {
-    if (!shouldCountFrameForActiveCatalog(frame, ctx)) {
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
+    if (!frame || !shouldCountFrameForActiveCatalog(frame, ctx)) {
       continue;
     }
     const signalsObj = frame.signals;
     if (!signalsObj) continue;
 
     const msgPart = frame.message_name || frame.id_hex;
-    for (const [sigName, sigVal] of Object.entries(signalsObj)) {
+    const prefix = `${frame.channel}.${msgPart}.`;
+    for (const sigName in signalsObj) {
+      if (!Object.prototype.hasOwnProperty.call(signalsObj, sigName)) continue;
+      const sigVal = signalsObj[sigName];
       if (!sigVal || !isFiniteDecodedNumericSignal(sigVal.value)) {
         continue;
       }
-      const key = `${frame.channel}.${msgPart}.${sigName}`;
+      const key = prefix + sigName;
       const unit = sigVal.unit || '';
       const existing = tracker.get(key);
       if (!existing) {

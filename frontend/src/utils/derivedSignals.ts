@@ -186,10 +186,13 @@ export function computeDerivedSeriesFromBuffers(
   const scale = def.scale ?? 1;
   const offset = def.offset ?? 0;
 
-  // Merge sorted timestamps from both operand streams
+  // Merge sorted timestamps from both operand streams using O(1) amortized sample-and-hold pointers
   const out: SignalSamplePoint[] = [];
   let i = 0;
   let j = 0;
+  let idxA = -1;
+  let idxB = -1;
+  let prevScanT = -Infinity;
   let lastT = -Infinity;
 
   while (i < pointsA.length || j < pointsB.length) {
@@ -207,8 +210,22 @@ export function computeDerivedSeriesFromBuffers(
       if (out.length > 0) out.pop();
     }
 
-    const sA = findLatestSampleAtOrBefore(pointsA, t);
-    const sB = findLatestSampleAtOrBefore(pointsB, t);
+    let sA: SignalSamplePoint | null;
+    let sB: SignalSamplePoint | null;
+    if (t >= prevScanT) {
+      while (idxA + 1 < pointsA.length && pointsA[idxA + 1].t <= t) {
+        idxA++;
+      }
+      while (idxB + 1 < pointsB.length && pointsB[idxB + 1].t <= t) {
+        idxB++;
+      }
+      sA = idxA >= 0 ? pointsA[idxA] : null;
+      sB = idxB >= 0 ? pointsB[idxB] : null;
+      prevScanT = t;
+    } else {
+      sA = findLatestSampleAtOrBefore(pointsA, t);
+      sB = findLatestSampleAtOrBefore(pointsB, t);
+    }
     if (!sA || !sB) continue;
     if (t - sA.t > skew || t - sB.t > skew) continue;
 
@@ -325,16 +342,20 @@ export function evaluateIncomingBatchDerivedAlarmValues(
 
   const produced: number[] = [];
 
-  for (const f of incomingFrames) {
+  for (let i = 0; i < incomingFrames.length; i++) {
+    const f = incomingFrames[i];
     if (!f || f.is_error || f.is_remote || !f.signals || !Number.isFinite(f.rel_time)) continue;
     const msgPart = f.message_name || f.id_hex;
+    const prefix = `${f.channel}.${msgPart}.`;
     let updatedOperand = false;
 
-    for (const [sigName, sigVal] of Object.entries(f.signals)) {
+    for (const sigName in f.signals) {
+      if (!Object.prototype.hasOwnProperty.call(f.signals, sigName)) continue;
+      const sigVal = f.signals[sigName];
       if (!sigVal || typeof sigVal.value !== 'number' || !Number.isFinite(sigVal.value)) {
         continue;
       }
-      const key = `${f.channel}.${msgPart}.${sigName}`;
+      const key = prefix + sigName;
       if (key === def.operandAKey) {
         if (!latestA || f.rel_time >= latestA.t - 1e-9) {
           latestA = { t: f.rel_time, v: sigVal.value };

@@ -45,6 +45,7 @@ from ..models import (
     DbcTextUploadRequest,
     DecodedSignalValue,
     LoggingCompareRequest,
+    LoggingPdfReportRequest,
     LoggingStartRequest,
     LoggingTriggerConfig,
     ReplayStartRequest,
@@ -53,6 +54,7 @@ from ..models import (
     TrafficAnalysisRequest,
     TransmitRequest,
     TxMessageDraft,
+    UdsLogInspectRequest,
 )
 
 
@@ -617,6 +619,46 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/logging/uds/inspect")
+    async def inspect_uds_log_endpoint(req: UdsLogInspectRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                coordinator.inspect_uds_log,
+                filename=req.filename,
+                channel=req.channel,
+                request_id=req.request_id,
+                response_id=req.response_id,
+                is_extended=req.is_extended,
+                max_frames=req.max_frames,
+                max_records=req.max_records,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/logging/report/pdf")
+    async def generate_logging_pdf_report(req: LoggingPdfReportRequest) -> Response:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            pdf_bytes, attachment_name = await asyncio.to_thread(
+                coordinator.generate_log_pdf_report,
+                req,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{attachment_name}"',
+            },
+        )
+
     @app.post("/api/replay/start")
     async def start_replay(req: ReplayStartRequest) -> dict[str, Any]:
         target = coordinator.logger.recordings_dir / Path(req.filename).name
@@ -838,39 +880,25 @@ def create_app(
     @app.websocket("/ws/stream")
     async def websocket_stream(ws: WebSocket) -> None:
         await ws.accept()
-        queue = coordinator.subscribe()
+        queue = coordinator.subscribe_ws()
         try:
             # Send initial snapshot immediately
-            await ws.send_json(
-                {
-                    "type": "snapshot",
-                    "server_time": time.time(),
-                    "stats": coordinator.get_status_snapshot(),
-                    "frames": [f.model_dump() for f in coordinator.get_recent_frames(limit=150)],
-                }
-            )
+            await ws.send_text(coordinator.build_ws_snapshot_json(limit=150))
             while True:
                 await asyncio.sleep(0.030)  # ~33 Hz batched push for silky 60 FPS UI
                 batch = []
                 while not queue.empty() and len(batch) < 250:
                     try:
-                        batch.append(queue.get_nowait().model_dump())
+                        batch.append(queue.get_nowait())
                     except asyncio.QueueEmpty:
                         break
-                await ws.send_json(
-                    {
-                        "type": "frame_batch",
-                        "server_time": time.time(),
-                        "stats": coordinator.get_status_snapshot(),
-                        "frames": batch,
-                    }
-                )
+                await ws.send_text(coordinator.build_ws_packet_json("frame_batch", batch))
         except WebSocketDisconnect:
             pass
         except Exception:
             pass
         finally:
-            coordinator.unsubscribe(queue)
+            coordinator.unsubscribe_ws(queue)
 
     if resolved_static is not None and resolved_static.exists():
         app.mount("/", StaticFiles(directory=str(resolved_static), html=True), name="static")

@@ -6,6 +6,7 @@ import {
   IconBell,
   IconBellOff,
   IconClock,
+  IconFileText,
   IconPlay,
   IconRefresh,
   IconSidebarRight,
@@ -65,6 +66,7 @@ interface PulseHeaderProps {
   alarmsMuted: boolean;
   onToggleAlarmsMuted: () => void;
   onOpenLimits: () => void;
+  onOpenPdfReport?: () => void;
   railCollapsed: boolean;
   onToggleRail: () => void;
 }
@@ -83,6 +85,7 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
   alarmsMuted,
   onToggleAlarmsMuted,
   onOpenLimits,
+  onOpenPdfReport,
   railCollapsed,
   onToggleRail,
 }) => {
@@ -142,6 +145,19 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
               ))}
             </select>
           </label>
+        )}
+
+        {onOpenPdfReport && (
+          <button
+            id="btn-open-pdf-report"
+            type="button"
+            className="btn pulse-header-chip"
+            onClick={onOpenPdfReport}
+            title="Export multi-page offline PDF analysis report from a recorded CAN log"
+          >
+            <IconFileText size={14} />
+            <span>PDF Report</span>
+          </button>
         )}
 
         {activeTab === 'bus_config' && onRefreshHardware ? (

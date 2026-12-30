@@ -41,9 +41,13 @@ export interface EngineStatusSnapshot {
   recording: boolean;
   recording_file?: string | null;
   recording_frames?: number;
+  recording_written?: number;
+  recording_dropped?: number;
+  recording_error?: string | null;
   replaying: boolean;
   replay_file?: string | null;
   replay_progress?: string;
+  replay_error?: string | null;
   channels: Record<string, ChannelStats>;
 }
 
@@ -421,6 +425,114 @@ export interface TrafficAnalysisResponse {
   timeline: TrafficTimelineBucket[];
   id_stats: TrafficIdStat[];
   anomalies: TrafficAnomaly[];
+}
+
+export type UdsRecordStatus =
+  | 'decoded'
+  | 'negative_response'
+  | 'unsupported'
+  | 'malformed'
+  | 'incomplete';
+
+export type UdsRecordType = 'request' | 'positive_response' | 'negative_response' | 'error';
+
+export type UdsIsoTpType =
+  | 'single_frame'
+  | 'multi_frame'
+  | 'first_frame'
+  | 'consecutive_frame'
+  | 'flow_control'
+  | 'unknown';
+
+export interface UdsLogInspectRequest {
+  filename: string;
+  channel: string;
+  request_id: number;
+  response_id: number;
+  is_extended: boolean;
+  max_frames?: number;
+  max_records?: number;
+}
+
+export interface UdsLogRecord {
+  index: number;
+  timestamp: number;
+  end_timestamp: number;
+  relative_time: number;
+  channel: string;
+  direction: string;
+  role: 'request' | 'response';
+  arbitration_id: number;
+  id_hex: string;
+  is_extended: boolean;
+  isotp_type: UdsIsoTpType;
+  frame_count: number;
+  status: UdsRecordStatus;
+  record_type: UdsRecordType;
+  service_id: number | null;
+  service_hex: string | null;
+  service_name: string | null;
+  response_sid: number | null;
+  subfunction: number | null;
+  subfunction_name: string | null;
+  did: number | null;
+  did_hex: string | null;
+  did_name: string | null;
+  dids: string[];
+  nrc: number | null;
+  nrc_hex: string | null;
+  nrc_name: string | null;
+  summary: string;
+  issue: string | null;
+  payload_length: number;
+  payload_hex: string;
+  payload_truncated: boolean;
+}
+
+export interface UdsLogSummary {
+  scanned_frames: number;
+  matched_frames: number;
+  ignored_channel_frames: number;
+  ignored_other_id_frames: number;
+  skipped_non_classic_frames: number;
+  skipped_error_or_remote_frames: number;
+  flow_control_frames: number;
+  total_records: number;
+  decoded_count: number;
+  negative_response_count: number;
+  unsupported_count: number;
+  malformed_count: number;
+  incomplete_count: number;
+}
+
+export interface UdsLogInspectResponse {
+  filename: string;
+  channel: string;
+  request_id: number;
+  request_id_hex: string;
+  response_id: number;
+  response_id_hex: string;
+  is_extended: boolean;
+  truncated: boolean;
+  truncation_reason: string | null;
+  limits: {
+    max_frames: number;
+    max_records: number;
+  };
+  summary: UdsLogSummary;
+  records: UdsLogRecord[];
+}
+
+export interface PdfReportRequest {
+  filename: string;
+  title?: string | null;
+  notes?: string | null;
+  channel?: string | null;
+  bitrate?: number | null;
+  include_timeline?: boolean;
+  include_top_ids?: boolean;
+  include_anomalies?: boolean;
+  max_frames?: number;
 }
 export interface VssTreeNode {
   path: string;

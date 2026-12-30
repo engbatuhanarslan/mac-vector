@@ -2,6 +2,8 @@ mod compare;
 mod dbc;
 mod logs;
 mod tp;
+mod tx;
+mod ws;
 use pyo3::prelude::*;
 
 /// Return the normalized 18-bit J1939 PGN from a CAN or DBC identifier.
@@ -25,6 +27,10 @@ fn macvector_rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<logs::LogWriter>()?;
     module.add_class::<dbc::DbcDecoder>()?;
     module.add_class::<tp::TransportReassembler>()?;
+    module.add_class::<tx::PeriodicTxJob>()?;
+    module.add_function(wrap_pyfunction!(ws::serialize_ws_frame, module)?)?;
+    module.add_function(wrap_pyfunction!(ws::serialize_ws_frame_record, module)?)?;
+    module.add_function(wrap_pyfunction!(ws::pack_ws_batch, module)?)?;
     module.add_function(wrap_pyfunction!(extract_pgn, module)?)
 }
 

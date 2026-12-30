@@ -53,6 +53,7 @@ import {
 } from './graphicsConfig';
 import { GraphicsSettingsPopover } from './GraphicsSettingsPopover';
 import { LogComparisonPanel } from './LogComparisonPanel';
+import { UdsLogViewerPanel } from './UdsLogViewerPanel';
 import { RecordingTriggerControl } from './RecordingTriggerControl';
 
 export interface PlottedSignalConfig {
@@ -389,9 +390,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const [mathScaleText, setMathScaleText] = useState<string>('1');
   const [mathError, setMathError] = useState<string | null>(null);
 
-  // Bottom Workspace Inspector Dock Tabs: Watch & Limits | Cursors | Trigger | Math | Log Compare
+  // Bottom Workspace Inspector Dock Tabs: Watch & Limits | Cursors | Trigger | Math | Log Compare | UDS Log
   const [inspectorTab, setInspectorTab] = useState<
-    'watch' | 'cursors' | 'limits' | 'math' | 'trigger' | 'compare'
+    'watch' | 'cursors' | 'limits' | 'math' | 'trigger' | 'compare' | 'uds'
   >('watch');
 
   const [internalSettings, setInternalSettings] = useState<GraphicsDisplaySettings>(() =>
@@ -2637,7 +2638,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               display: 'flex',
               flexDirection: 'column',
               gap: '8px',
-              maxHeight: inspectorTab === 'compare' ? '440px' : '270px',
+              maxHeight: inspectorTab === 'compare' || inspectorTab === 'uds' ? '440px' : '270px',
               overflowY: 'auto',
               flexShrink: 0,
             }}
@@ -2714,6 +2715,16 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                   onClick={() => setInspectorTab('compare')}
                 >
                   Compare 2 Logs
+                </button>
+                <button
+                  id="tab-graphics-uds"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'uds'}
+                  className={`segmented-btn ${inspectorTab === 'uds' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('uds')}
+                >
+                  UDS Log Viewer
                 </button>
               </div>
             </div>
@@ -3328,6 +3339,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
             {/* 6. Feature 13: Two-Log Comparison Overlay */}
             {inspectorTab === 'compare' && <LogComparisonPanel settings={settings} />}
+
+            {/* 7. Passive Offline UDS Log Viewer */}
+            {inspectorTab === 'uds' && <UdsLogViewerPanel channels={channels} />}
           </div>
         </div>
       </div>

@@ -33,6 +33,7 @@ import {
 } from '../utils/txMessageList';
 import type { ActiveCatalogSignal } from '../utils/activeSignalCatalog';
 import { RecordingTriggerControl } from './RecordingTriggerControl';
+import { UdsLogViewerPanel } from './UdsLogViewerPanel';
 
 interface TransmitReplayProps {
   channels: Record<string, ChannelConfig>;
@@ -189,6 +190,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   } | null>(null);
 
   // Logging & Replay state
+  const [loggingPaneTab, setLoggingPaneTab] = useState<'logging' | 'uds'>('logging');
+  const [udsInspectFilename, setUdsInspectFilename] = useState<string | null>(null);
   const [logFormat, setLogFormat] = useState<'asc' | 'blf' | 'csv'>('asc');
   const [logFilename, setLogFilename] = useState<string>('');
   const [logFiles, setLogFiles] = useState<
@@ -2331,9 +2334,35 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             <h2 className="panel-title">Bus Logging (.asc / .blf / .csv) &amp; Offline Replay</h2>
             {status.recording && <span className="badge badge-coral">RECORDING</span>}
           </div>
+          <div className="segmented-toggle" role="tablist" aria-label="Logging Analysis Mode">
+            <button
+              id="tab-logging-record-replay"
+              type="button"
+              role="tab"
+              aria-selected={loggingPaneTab === 'logging'}
+              className={`segmented-btn ${loggingPaneTab === 'logging' ? 'active' : ''}`}
+              onClick={() => setLoggingPaneTab('logging')}
+            >
+              Record &amp; Replay
+            </button>
+            <button
+              id="tab-logging-uds-viewer"
+              type="button"
+              role="tab"
+              aria-selected={loggingPaneTab === 'uds'}
+              className={`segmented-btn ${loggingPaneTab === 'uds' ? 'active' : ''}`}
+              onClick={() => setLoggingPaneTab('uds')}
+            >
+              UDS Log Viewer
+            </button>
+          </div>
         </div>
 
         <div className="panel-body" style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          {loggingPaneTab === 'uds' ? (
+            <UdsLogViewerPanel channels={channels} initialFilename={udsInspectFilename} />
+          ) : (
+            <>
           <div
             style={{
               background: 'var(--bg-canvas)',
@@ -2471,6 +2500,17 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                     >
                       ▶ Replay Offline
                     </button>
+                    <button
+                      id={`btn-uds-${f.filename}`}
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setUdsInspectFilename(f.filename);
+                        setLoggingPaneTab('uds');
+                      }}
+                    >
+                      UDS
+                    </button>
                     <a
                       className="btn btn-xs"
                       href={`${getApiBase()}/api/logging/download/${encodeURIComponent(f.filename)}`}
@@ -2484,6 +2524,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               ))}
             </tbody>
           </table>
+            </>
+          )}
         </div>
       </section>
     </div>

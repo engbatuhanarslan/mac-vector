@@ -9,6 +9,7 @@ import inspect
 import json
 import math
 from pathlib import Path
+import threading
 import time
 import re
 from typing import Any, Callable
@@ -18,20 +19,24 @@ import can
 
 from ..dbc.discovery import DEFAULT_DISCOVERY_MAX_SAMPLES, discover_message_signals
 from ..dbc.engine import DbcEngine
+from ..j1939 import decoder as j1939
 from ..j1939.decoder import J1939TransportReassembler
 from ..logging_io.comparison import compare
+from ..logging_io.pdf_report import generate_pdf_report_from_log
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
 from ..logging_io.traffic_analysis import (
     DEFAULT_BUCKET_COUNT,
     DEFAULT_MAX_ANOMALIES,
-    DEFAULT_MAX_FRAMES,
+    DEFAULT_MAX_FRAMES as DEFAULT_TRAFFIC_MAX_FRAMES,
     analyze_traffic_log,
 )
+from ..logging_io.uds import DEFAULT_MAX_FRAMES, DEFAULT_MAX_RECORDS, inspect_uds_log
 from ..models import (
     CanFrameRecord,
     ChannelConfig,
     ChannelStats,
     J1939FrameInfo,
+    LoggingPdfReportRequest,
     LoggingTriggerConfig,
     LoggingTriggerState,
     TransmitJobInfo,
@@ -48,6 +53,19 @@ from .monitor import LiveBusMonitor
 
 def _format_ascii(data: bytes) -> str:
     return "".join(chr(b) if 32 <= b <= 126 else "." for b in data)
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively replace non-finite floats with None so valid JSON is always emitted."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
 
 
 # PCAN-Basic status bitmask constants (avoiding runtime dependency on PCANBasic)
@@ -216,6 +234,7 @@ class PythonCanChannelTransport(BusTransport):
             else (BusProtocolFamily.CAN_FD if config.fd else BusProtocolFamily.CAN)
         )
         self._bus: can.BusABC | None = None
+        self._bus_lock = threading.RLock()
         self._notifier: can.Notifier | None = None
         self._reader: can.AsyncBufferedReader | None = None
         self._rx_task: asyncio.Task[None] | None = None
@@ -243,9 +262,11 @@ class PythonCanChannelTransport(BusTransport):
                 _ensure_pcan_listen_only_supported()
                 kwargs["listen_only"] = True
 
-        self._bus = can.Bus(**kwargs)
+        bus = can.Bus(**kwargs)
+        with self._bus_lock:
+            self._bus = bus
         self._reader = can.AsyncBufferedReader()
-        self._notifier = can.Notifier(self._bus, [self._reader], timeout=0.2, loop=loop)
+        self._notifier = can.Notifier(bus, [self._reader], timeout=0.2, loop=loop)
         self._rx_task = asyncio.create_task(self._consume_loop())
 
         if (
@@ -288,6 +309,45 @@ class PythonCanChannelTransport(BusTransport):
                     )
                 )
 
+    def send_frame_wire(
+        self,
+        arbitration_id: int,
+        data: bytes,
+        is_extended: bool = False,
+        is_fd: bool = False,
+        is_remote: bool = False,
+    ) -> RawBusEvent:
+        """Thread-safe wire-level CAN send guarded against concurrent disconnect()."""
+        if self.config.listen_only:
+            raise RuntimeError(
+                f"Channel '{self.config.id}' is in listen-only mode; transmit is disabled"
+            )
+        with self._bus_lock:
+            if self._bus is None:
+                raise RuntimeError(f"Channel {self.config.id} is not connected")
+            ts = time.time()
+            msg = can.Message(
+                arbitration_id=arbitration_id,
+                data=data,
+                is_extended_id=is_extended,
+                is_fd=is_fd,
+                is_remote_frame=is_remote,
+                timestamp=ts,
+            )
+            self._bus.send(msg)
+        return RawBusEvent(
+            protocol=self.protocol_family,
+            channel=self.config.id,
+            timestamp=ts,
+            direction="Tx",
+            identifier=arbitration_id,
+            payload=data,
+            is_extended=is_extended,
+            is_fd=is_fd,
+            is_remote=is_remote,
+            is_error=False,
+        )
+
     async def send_frame(
         self,
         arbitration_id: int,
@@ -296,46 +356,27 @@ class PythonCanChannelTransport(BusTransport):
         is_fd: bool = False,
         is_remote: bool = False,
     ) -> None:
-        if self.config.listen_only:
-            raise RuntimeError(
-                f"Channel '{self.config.id}' is in listen-only mode; transmit is disabled"
-            )
-        if self._bus is None:
-            raise RuntimeError(f"Channel {self.config.id} is not connected")
-        ts = time.time()
-        msg = can.Message(
+        evt = self.send_frame_wire(
             arbitration_id=arbitration_id,
             data=data,
-            is_extended_id=is_extended,
+            is_extended=is_extended,
             is_fd=is_fd,
-            is_remote_frame=is_remote,
-            timestamp=ts,
+            is_remote=is_remote,
         )
-        self._bus.send(msg)
         if self._callback is not None:
-            self._callback(
-                RawBusEvent(
-                    protocol=self.protocol_family,
-                    channel=self.config.id,
-                    timestamp=ts,
-                    direction="Tx",
-                    identifier=arbitration_id,
-                    payload=data,
-                    is_extended=is_extended,
-                    is_fd=is_fd,
-                    is_remote=is_remote,
-                    is_error=False,
-                )
-            )
+            self._callback(evt)
 
     def poll_bus_status(self) -> int | None:
         """Query public bus.status() for PCAN channels."""
-        if self.config.interface != "pcan" or self._bus is None:
+        if self.config.interface != "pcan":
             return None
-        status_fn = getattr(self._bus, "status", None)
-        if not callable(status_fn):
-            return None
-        code = status_fn()
+        with self._bus_lock:
+            if self._bus is None:
+                return None
+            status_fn = getattr(self._bus, "status", None)
+            if not callable(status_fn):
+                return None
+            code = status_fn()
         return int(code) if code is not None else None
 
     async def disconnect(self) -> None:
@@ -352,12 +393,13 @@ class PythonCanChannelTransport(BusTransport):
             except Exception:
                 pass
             self._notifier = None
-        if self._bus is not None:
-            try:
-                self._bus.shutdown()
-            except Exception:
-                pass
-            self._bus = None
+        with self._bus_lock:
+            if self._bus is not None:
+                try:
+                    self._bus.shutdown()
+                except Exception:
+                    pass
+                self._bus = None
 
 
 @dataclass
@@ -387,6 +429,7 @@ class _PeriodicTxTask:
     info: TransmitJobInfo
     payload: bytes
     task: asyncio.Task[None] | None = None
+    rust_job: Any = None
 
 
 class WorkspaceSessionCoordinator:
@@ -459,6 +502,7 @@ class WorkspaceSessionCoordinator:
         self._last_ts_by_key: dict[tuple[str, int], float] = {}
         self._recent_frames: deque[CanFrameRecord] = deque(maxlen=4000)
         self._ws_queues: set[asyncio.Queue[CanFrameRecord]] = set()
+        self._ws_raw_queues: set[asyncio.Queue[str | CanFrameRecord]] = set()
         self._trigger_state = LoggingTriggerState()
         self._trigger_prev_value: float | None = None
 
@@ -469,6 +513,49 @@ class WorkspaceSessionCoordinator:
 
     def unsubscribe(self, q: asyncio.Queue[CanFrameRecord]) -> None:
         self._ws_queues.discard(q)
+
+    def subscribe_ws(self) -> asyncio.Queue[str | CanFrameRecord]:
+        """Dedicated WebSocket stream queue carrying pre-serialized JSON frames when Rust is active."""
+        q: asyncio.Queue[str | CanFrameRecord] = asyncio.Queue(maxsize=4096)
+        self._ws_raw_queues.add(q)
+        return q
+
+    def unsubscribe_ws(self, q: asyncio.Queue[str | CanFrameRecord]) -> None:
+        self._ws_raw_queues.discard(q)
+
+    def build_ws_packet_json(
+        self,
+        msg_type: str,
+        frames: list[str | CanFrameRecord],
+        *,
+        server_time: float | None = None,
+    ) -> str:
+        """Assemble a complete WebSocket snapshot or frame_batch JSON payload."""
+        now_ts = time.time() if server_time is None else server_time
+        stats = self.get_status_snapshot()
+        native_pack = getattr(j1939._rust_core, "pack_ws_batch", None)
+        if callable(native_pack):
+            try:
+                return native_pack(msg_type, now_ts, stats, frames)
+            except Exception:
+                pass
+        dumped = [
+            json.loads(f) if isinstance(f, str) else f.model_dump()
+            for f in frames
+        ]
+        payload = {
+            "type": msg_type,
+            "server_time": now_ts if math.isfinite(now_ts) else None,
+            "stats": stats,
+            "frames": dumped,
+        }
+        try:
+            return json.dumps(payload, allow_nan=False)
+        except ValueError:
+            return json.dumps(_sanitize_json_value(payload), allow_nan=False)
+
+    def build_ws_snapshot_json(self, limit: int = 150) -> str:
+        return self.build_ws_packet_json("snapshot", self.get_recent_frames(limit=limit))
 
     def get_recent_frames(self, limit: int = 400) -> list[CanFrameRecord]:
         items = list(self._recent_frames)
@@ -595,6 +682,30 @@ class WorkspaceSessionCoordinator:
                 break
             self._poll_connected_bus_statuses(force=False)
 
+    def _cancel_tx_job_nowait(self, job: _PeriodicTxTask) -> None:
+        if job.rust_job is not None:
+            try:
+                job.rust_job.cancel()
+            except Exception:
+                pass
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
+
+    async def _stop_tx_job_instance(self, job: _PeriodicTxTask) -> None:
+        job.info.active = False
+        if job.rust_job is not None:
+            try:
+                job.rust_job.stop()
+            except Exception:
+                pass
+            job.rust_job = None
+            # Flush any call_soon_threadsafe(_handle_raw_event, ...) already queued by the TX thread.
+            await asyncio.sleep(0)
+        if job.task is not None:
+            job.task.cancel()
+            await asyncio.gather(job.task, return_exceptions=True)
+            job.task = None
+
     def _stop_channel_tx_jobs_for_bus_off(self, ch_id: str, warning: str) -> None:
         stop_reason = f"Cyclic TX stopped: {warning}"
         for job in self._tx_jobs.values():
@@ -602,8 +713,7 @@ class WorkspaceSessionCoordinator:
                 self.stats[ch_id].last_tx_error = stop_reason
                 job.info.active = False
                 job.info.last_error = stop_reason
-                if job.task is not None and not job.task.done():
-                    job.task.cancel()
+                self._cancel_tx_job_nowait(job)
 
     def _handle_pcan_loss(self, ch_id: str, reason: str) -> None:
         """Stop jobs and disconnect only the affected PCAN channel on hardware loss."""
@@ -615,8 +725,7 @@ class WorkspaceSessionCoordinator:
             if job.info.channel == ch_id and job.info.active:
                 job.info.active = False
                 job.info.last_error = stop_reason
-                if job.task is not None and not job.task.done():
-                    job.task.cancel()
+                self._cancel_tx_job_nowait(job)
 
         transport = self._transports.pop(ch_id, None)
         if transport is not None:
@@ -667,11 +776,8 @@ class WorkspaceSessionCoordinator:
         # Stop active TX jobs for this channel only (no auto-TX recovery)
         for job in list(self._tx_jobs.values()):
             if job.info.channel == ch_id and job.info.active:
-                job.info.active = False
                 job.info.last_error = f"Cyclic TX stopped: manual reconnect on '{ch_id}'"
-                if job.task is not None and not job.task.done():
-                    job.task.cancel()
-                    await asyncio.gather(job.task, return_exceptions=True)
+                await self._stop_tx_job_instance(job)
 
         pending = self._disconnect_tasks.pop(ch_id, None)
         if pending is not None:
@@ -1040,6 +1146,46 @@ class WorkspaceSessionCoordinator:
                 q.put_nowait(record)
             except asyncio.QueueFull:
                 pass
+
+        if self._ws_raw_queues:
+            native_ser = getattr(j1939._rust_core, "serialize_ws_frame", None)
+            ws_item: str | CanFrameRecord = record
+            if callable(native_ser):
+                try:
+                    ws_item = native_ser(
+                        record.seq,
+                        record.timestamp,
+                        record.rel_time,
+                        record.dt,
+                        record.channel,
+                        record.direction,
+                        record.arbitration_id,
+                        record.id_hex,
+                        record.frame_type,
+                        record.is_extended,
+                        record.is_fd,
+                        record.is_remote,
+                        record.is_error,
+                        record.dlc,
+                        record.data_hex,
+                        record.data_ascii,
+                        record.message_name,
+                        record.sender,
+                        record.signals,
+                        record.j1939,
+                    )
+                except Exception:
+                    ws_item = record
+            for q in list(self._ws_raw_queues):
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(ws_item)
+                except asyncio.QueueFull:
+                    pass
         return record
 
     def get_logging_trigger(self) -> LoggingTriggerState:
@@ -1184,7 +1330,7 @@ class WorkspaceSessionCoordinator:
         channel: str | None = None,
         bitrate: int | None = None,
         bucket_count: int = DEFAULT_BUCKET_COUNT,
-        max_frames: int = DEFAULT_MAX_FRAMES,
+        max_frames: int = DEFAULT_TRAFFIC_MAX_FRAMES,
         max_anomalies: int = DEFAULT_MAX_ANOMALIES,
         channel_dbc_ids: dict[str, list[str]] | None = None,
         dbc_engine: DbcEngine | None = None,
@@ -1205,6 +1351,60 @@ class WorkspaceSessionCoordinator:
             bucket_count=bucket_count,
             max_frames=max_frames,
             max_anomalies=max_anomalies,
+            channel_dbc_ids=active_bindings,
+            dbc_engine=active_dbc,
+        )
+
+    def inspect_uds_log(
+        self,
+        *,
+        filename: str,
+        channel: str,
+        request_id: int,
+        response_id: int,
+        is_extended: bool = False,
+        max_frames: int = DEFAULT_MAX_FRAMES,
+        max_records: int = DEFAULT_MAX_RECORDS,
+    ) -> dict[str, Any]:
+        """Passively decode classic CAN ISO-TP UDS records from a validated local log file."""
+        path = self.logger.resolve_recording_path(filename)
+        return inspect_uds_log(
+            path,
+            filename=path.name,
+            channel=channel,
+            request_id=request_id,
+            response_id=response_id,
+            is_extended=is_extended,
+            max_frames=max_frames,
+            max_records=max_records,
+        )
+
+    def generate_log_pdf_report(
+        self,
+        req: LoggingPdfReportRequest,
+        *,
+        channel_dbc_ids: dict[str, list[str]] | None = None,
+        dbc_engine: DbcEngine | None = None,
+    ) -> tuple[bytes, str]:
+        """Generate a passive, read-only multi-page PDF 1.4 analysis report for an offline recording."""
+        active_bindings = (
+            channel_dbc_ids
+            if channel_dbc_ids is not None
+            else {ch_id: list(cfg.dbc_ids) for ch_id, cfg in self.channels.items()}
+        )
+        active_dbc = dbc_engine if dbc_engine is not None else self.dbc_engine
+        path = self.logger.resolve_recording_path(req.filename)
+        return generate_pdf_report_from_log(
+            path,
+            filename=req.filename,
+            title=req.title,
+            notes=req.notes,
+            channel=req.channel,
+            bitrate=req.bitrate,
+            include_timeline=req.include_timeline,
+            include_top_ids=req.include_top_ids,
+            include_anomalies=req.include_anomalies,
+            max_frames=req.max_frames,
             channel_dbc_ids=active_bindings,
             dbc_engine=active_dbc,
         )
@@ -1263,6 +1463,9 @@ class WorkspaceSessionCoordinator:
         self._last_ts_by_key.clear()
         self._seq = 0
         for queue in self._ws_queues:
+            while not queue.empty():
+                queue.get_nowait()
+        for queue in self._ws_raw_queues:
             while not queue.empty():
                 queue.get_nowait()
 
@@ -1483,9 +1686,147 @@ class WorkspaceSessionCoordinator:
             return info
 
         job = _PeriodicTxTask(info=info, payload=payload)
-        job.task = asyncio.create_task(self._periodic_tx_loop(job))
         self._tx_jobs[job_id] = job
+        native_tx_cls = getattr(j1939._rust_core, "PeriodicTxJob", None)
+        if callable(native_tx_cls):
+            try:
+                loop = asyncio.get_running_loop()
+                job.rust_job = native_tx_cls(
+                    max(5, int(job.info.period_ms)),
+                    self._make_rust_tx_tick(job, loop),
+                )
+                return info
+            except Exception:
+                job.rust_job = None
+        job.task = asyncio.create_task(self._periodic_tx_loop(job))
         return info
+
+    def _make_rust_tx_tick(
+        self,
+        job: _PeriodicTxTask,
+        loop: asyncio.AbstractEventLoop,
+    ) -> Callable[[], float | bool | None]:
+        interval_s = max(0.005, job.info.period_ms / 1000.0)
+        consecutive_failures = 0
+
+        def _dispatch(fn: Callable[..., Any], *args: Any) -> None:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(fn, *args)
+                except RuntimeError:
+                    pass
+
+        def _tick() -> float | bool | None:
+            nonlocal consecutive_failures
+            if not job.info.active or not self.running:
+                job.info.active = False
+                return False
+
+            transport = self._transports.get(job.info.channel)
+            st = self.stats.get(job.info.channel)
+            cfg = self.channels.get(job.info.channel)
+
+            if cfg is not None and cfg.listen_only:
+                reason = f"Cyclic TX stopped: channel '{job.info.channel}' is in listen-only mode"
+                job.info.last_error = reason
+                job.info.active = False
+                if st is not None:
+                    st.last_tx_error = reason
+                return False
+
+            if transport is None or (st is not None and st.status != "connected"):
+                reason = f"Cyclic TX stopped: channel '{job.info.channel}' is disconnected"
+                job.info.last_error = reason
+                job.info.active = False
+                if st is not None:
+                    st.last_tx_error = reason
+                return False
+
+            if job.info.channel in self._bus_off_channels:
+                reason = (
+                    f"Cyclic TX stopped: {st.bus_warning}"
+                    if st is not None and st.bus_warning
+                    else f"Cyclic TX stopped: channel '{job.info.channel}' is in PCAN BUSOFF"
+                )
+                job.info.last_error = reason
+                job.info.active = False
+                if st is not None:
+                    st.last_tx_error = reason
+                return False
+
+            job.info.attempt_count += 1
+            if st is not None:
+                st.tx_attempt_count += 1
+
+            try:
+                evt = transport.send_frame_wire(
+                    arbitration_id=job.info.arbitration_id,
+                    data=job.payload,
+                    is_extended=job.info.is_extended,
+                    is_fd=job.info.is_fd,
+                )
+            except Exception as exc:
+                job.info.failed_count += 1
+                consecutive_failures += 1
+                if st is not None:
+                    st.tx_failed_count += 1
+                status_code: int | None = None
+                if cfg is not None and cfg.interface == "pcan":
+                    try:
+                        status_code = transport.poll_bus_status()
+                    except Exception:
+                        status_code = None
+                kind, reason = _classify_tx_error(exc, status_code)
+                if kind == "hard":
+                    stop_reason = f"Cyclic TX stopped: {reason}"
+                    job.info.last_error = stop_reason
+                    job.info.active = False
+                    if st is not None:
+                        st.last_tx_error = stop_reason
+                    if cfg is not None and cfg.interface == "pcan" and _is_disconnect_exception(exc):
+                        _dispatch(self._handle_pcan_loss, job.info.channel, reason)
+                    else:
+                        _dispatch(self.bus_monitor.record_error, job.info.channel, stop_reason)
+                        if status_code is not None:
+                            _dispatch(self._poll_channel_bus_status, job.info.channel, True)
+                    return False
+                if consecutive_failures >= _CYCLIC_TX_MAX_CONSECUTIVE_FAILURES:
+                    stop_reason = (
+                        f"Cyclic TX stopped after {consecutive_failures} consecutive failed sends: {reason}"
+                    )
+                    job.info.last_error = stop_reason
+                    job.info.active = False
+                    if st is not None:
+                        st.last_tx_error = stop_reason
+                    _dispatch(self.bus_monitor.record_error, job.info.channel, stop_reason)
+                    return False
+                job.info.last_error = reason
+                if st is not None:
+                    st.last_tx_error = reason
+                _dispatch(self.bus_monitor.record_error, job.info.channel, reason)
+                if status_code is not None:
+                    _dispatch(self._poll_channel_bus_status, job.info.channel, True)
+                backoff_s = max(
+                    interval_s,
+                    _CYCLIC_TX_BACKOFF_SCHEDULE_S[
+                        min(consecutive_failures - 1, len(_CYCLIC_TX_BACKOFF_SCHEDULE_S) - 1)
+                    ],
+                )
+                return backoff_s
+
+            job.info.sent_count += 1
+            consecutive_failures = 0
+            job.info.last_error = None
+            if st is not None:
+                st.last_tx_error = None
+            _dispatch(self._handle_raw_event, evt)
+
+            if job.info.channel in self._bus_off_channels:
+                job.info.active = False
+                return False
+            return None
+
+        return _tick
 
     async def _periodic_tx_loop(self, job: _PeriodicTxTask) -> None:
         interval_s = max(0.005, job.info.period_ms / 1000.0)
@@ -1590,8 +1931,5 @@ class WorkspaceSessionCoordinator:
         job = self._tx_jobs.pop(job_id, None)
         if job is None:
             return False
-        job.info.active = False
-        if job.task is not None:
-            job.task.cancel()
-            await asyncio.gather(job.task, return_exceptions=True)
+        await self._stop_tx_job_instance(job)
         return True

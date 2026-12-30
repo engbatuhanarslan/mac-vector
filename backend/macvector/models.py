@@ -190,6 +190,28 @@ class TrafficAnalysisRequest(BaseModel):
     max_anomalies: int = Field(default=200, ge=1, le=500)
 
 
+class UdsLogInspectRequest(BaseModel):
+    filename: str
+    channel: str = "CAN1"
+    request_id: int
+    response_id: int
+    is_extended: bool = False
+    max_frames: int = Field(default=500_000, ge=1, le=2_000_000)
+    max_records: int = Field(default=1_000, ge=1, le=5_000)
+
+
+class LoggingPdfReportRequest(BaseModel):
+    filename: str
+    title: str | None = None
+    notes: str | None = None
+    channel: str | None = None
+    bitrate: int | None = None
+    include_timeline: bool = True
+    include_top_ids: bool = True
+    include_anomalies: bool = True
+    max_frames: int = 500_000
+
+
 class ReplayStartRequest(BaseModel):
     filename: str
     channel_override: str | None = None
