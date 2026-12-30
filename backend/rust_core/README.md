@@ -141,8 +141,9 @@ thread (`PeriodicTxJob`) rather than `asyncio.sleep(...)`:
 - On macOS, the TX thread requests `QOS_CLASS_USER_INTERACTIVE` via
   `libc::pthread_set_qos_class_self_np`.
 - Scheduling is monotonic deadline-aligned (`Instant`) for zero cumulative
-  period drift; on severe overrun, missed slots are skipped to avoid
-  burst-flooding the CAN bus.
+  period drift; on severe overrun or near-boundary late wakeups, slots closer
+  than `period / 2` are skipped to stay phase-aligned without burst-flooding
+  the CAN bus.
 - Waiting uses `Condvar::wait_timeout` until ~1.5 ms before the deadline,
   followed by a bounded yield/spin finish (GIL released during all waits).
 - Wire-level `bus.send(msg)` runs directly from the TX thread (guarded by a
