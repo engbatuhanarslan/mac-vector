@@ -13,6 +13,8 @@ export interface MessageStat {
   hz: number;
   age_ms: number;
   period_ms: number | null;
+  interval_variation_ms?: number | null;
+  max_gap_ms?: number | null;
   state: 'ok' | 'late' | 'missing' | 'learning' | null;
 }
 interface BusStatisticsData {
@@ -69,6 +71,17 @@ export function timingAlerts(messages: MessageStat[]) {
 
 function hexId(m: MessageStat) {
   return '0x' + m.arbitration_id.toString(16).toUpperCase().padStart(m.is_extended ? 8 : 3, '0');
+}
+
+export function formatRxIntervalMs(
+  direction: MessageStat['direction'],
+  value: number | null | undefined,
+): string | null {
+  if (direction !== 'Rx') return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  if (value === 0) return '0.0 ms';
+  if (value < 0.1) return `${value.toFixed(2)} ms`;
+  return `${value.toFixed(1)} ms`;
 }
 
 function buildPolylinePath(values: number[], width: number, height: number, maxVal: number): string {
@@ -372,27 +385,87 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds}: {
               onChange={e => setQuery(e.target.value)} placeholder="Filter hex ID" />
           </div>
         </div>
-        <div className="stats-scroll">
+        <div className="stats-scroll stats-frequency" tabIndex={0} role="region" aria-label="Message timing and frequency">
           <table aria-label="Live message frequency">
-            <thead><tr><th>Channel</th><th>CAN ID</th><th>Direction</th><th>Count</th><th>Hz</th><th>Last seen</th><th>Expected cycle</th><th>RX timing</th></tr></thead>
+            <thead>
+              <tr>
+                <th scope="col" className="stats-identity" title="CAN ID, channel and direction">CAN ID <span>Source</span></th>
+                <th className="num">Count</th>
+                <th className="num">Hz</th>
+                <th className="num">Last seen</th>
+                <th className="num">Expected cycle</th>
+                <th
+                  className="num"
+                  title="Population standard deviation (ms) of valid observed RX inter-frame intervals since measurement start (requires at least 2 valid intervals)"
+                >
+                  RX variation (σ)
+                </th>
+                <th
+                  className="num"
+                  title="Longest valid observed RX inter-frame gap (ms) since measurement start"
+                >
+                  Max RX gap
+                </th>
+                <th>RX timing</th>
+              </tr>
+            </thead>
             <tbody>
-              {messages.map(m => <tr key={[m.channel,hexId(m),m.direction].join(':')}>
-                <td>{m.channel}</td><td>{hexId(m)}</td><td>{m.direction}</td><td>{m.count}</td>
-                <td>{status.running ? m.hz.toFixed(1) : '0.0'}</td>
-                <td>{status.running ? Math.round(m.age_ms) + ' ms ago' : '—'}</td>
-                <td>{m.period_ms != null ? m.period_ms + ' ms' : '—'}</td>
-                <td>{m.state && status.running && status.channels[m.channel]?.status === 'connected' ?
-                  <span className={'badge ' + (m.state === 'missing' ? 'badge-coral' :
-                    m.state === 'late' ? 'badge-amber' : m.state === 'ok' ? 'badge-emerald' : 'badge-sky')}>
-                    {m.state.toUpperCase()}
-                  </span> : '—'}</td>
-              </tr>)}
+              {messages.map(m => {
+                const variationLabel = formatRxIntervalMs(m.direction, m.interval_variation_ms);
+                const maxGapLabel = formatRxIntervalMs(m.direction, m.max_gap_ms);
+                return (
+                  <tr key={timingKey(m)}>
+                    <th scope="row" className="stats-identity">
+                      {hexId(m)} <span title={m.channel}>{m.channel} · {m.direction}</span>
+                    </th>
+                    <td className="num">{m.count}</td>
+                    <td className="num">{status.running ? m.hz.toFixed(1) : '0.0'}</td>
+                    <td className="num">{status.running ? Math.round(m.age_ms) + ' ms ago' : '—'}</td>
+                    <td className="num">
+                      {m.period_ms != null ? (
+                        <span className="stats-metric-val">{m.period_ms + ' ms'}</span>
+                      ) : (
+                        <span className="stats-unavailable">—</span>
+                      )}
+                    </td>
+                    <td className="num">
+                      {variationLabel !== null ? (
+                        <span className="stats-metric-val">{variationLabel}</span>
+                      ) : (
+                        <span
+                          className="stats-unavailable"
+                          title={m.direction === 'Rx' ? 'Unavailable until at least 2 valid RX intervals are measured' : 'RX only'}
+                        >
+                          —
+                        </span>
+                      )}
+                    </td>
+                    <td className="num">
+                      {maxGapLabel !== null ? (
+                        <span className="stats-metric-val">{maxGapLabel}</span>
+                      ) : (
+                        <span
+                          className="stats-unavailable"
+                          title={m.direction === 'Rx' ? 'Unavailable until at least 1 valid RX interval is measured' : 'RX only'}
+                        >
+                          —
+                        </span>
+                      )}
+                    </td>
+                    <td>{m.state && status.running && status.channels[m.channel]?.status === 'connected' ?
+                      <span className={'badge ' + (m.state === 'missing' ? 'badge-coral' :
+                        m.state === 'late' ? 'badge-amber' : m.state === 'ok' ? 'badge-emerald' : 'badge-sky')}>
+                        {m.state.toUpperCase()}
+                      </span> : <span className="stats-unavailable">—</span>}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
           {!messages.length && <p>{onlyAlerts ? 'No late or missing messages in this selection.' : query ? 'No matching CAN ID.' : status.running ? 'Waiting for live traffic.' : 'Start measurement to collect live traffic.'}</p>}
         </div>
         <p className="stats-footnote">
-          Live frames only · Up to 4,096 recent ID, channel and direction combinations · TX counts driver acceptance · RX timing flags late after 1.5 cycles (≥50 ms) and missing after 3 cycles (≥150 ms).
+          Live frames only · Up to 4,096 recent ID, channel, format and direction combinations · TX counts driver acceptance · RX timing flags late after 1.5 cycles (≥50 ms) and missing after 3 cycles (≥150 ms) · RX variation (σ) is the population standard deviation (ms) of valid observed RX inter-frame intervals since measurement start (≥2 intervals) · Max RX gap is the longest valid observed RX inter-frame interval (ms) since measurement start (— = unavailable).
         </p>
       </section>
 

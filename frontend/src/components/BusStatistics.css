@@ -13,12 +13,19 @@
   flex: 0 0 auto;
 }
 
+.bus-stats .panel-header {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .bus-stats .panel-toolbar {
   flex-wrap: wrap;
+  gap: 6px;
 }
 
 .bus-stats .input {
   width: 140px;
+  min-width: 110px;
 }
 
 .stats-charts-grid {
@@ -108,6 +115,7 @@
 .stats-scroll {
   max-height: 36vh;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .stats-scroll p {
@@ -121,19 +129,35 @@
   width: 100%;
   border-collapse: collapse;
   font: var(--text-sm) var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .stats-scroll th,
 .stats-scroll td {
-  padding: 8px 14px;
+  padding: 7px 11px;
   text-align: left;
   white-space: nowrap;
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.stats-scroll th.num,
+.stats-scroll td.num {
+  text-align: right;
+}
+
+.stats-metric-val {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-unavailable {
+  color: var(--text-muted);
+}
+
 .stats-scroll th {
   position: sticky;
   top: 0;
+  z-index: 1;
   background: var(--bg-panel-header);
   color: var(--text-secondary);
   font-family: var(--font-sans);
@@ -156,10 +180,83 @@
   min-width: 200px;
 }
 
+/* Keep the source of each measurement in view when the table scrolls sideways. */
+.stats-frequency {
+  container-type: inline-size;
+}
+
+.stats-frequency .stats-identity {
+  position: sticky;
+  left: 0;
+  box-shadow: 1px 0 var(--border-subtle), 3px 0 5px -3px rgb(0 0 0 / 30%);
+}
+
+.stats-frequency thead .stats-identity {
+  z-index: 3;
+}
+
+.stats-frequency tbody .stats-identity {
+  top: auto;
+  z-index: 1;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.stats-frequency tbody tr:nth-child(even) .stats-identity {
+  background: var(--bg-row-alt);
+}
+
+.stats-frequency tbody tr:hover .stats-identity {
+  background: var(--bg-row-hover);
+}
+
+.stats-frequency .stats-identity span {
+  display: inline-block;
+  margin-left: 8px;
+  max-width: 18ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+@container (max-width: 900px) {
+  .stats-frequency .stats-identity span {
+    display: block;
+    margin-left: 0;
+    max-width: 12ch;
+    font-size: var(--text-xs);
+  }
+}
+
 .stats-footnote {
   margin: 0;
   padding: 8px 14px;
   font-size: var(--text-xs);
+  line-height: 1.45;
   color: var(--text-muted);
   border-top: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1120px) {
+  .stats-scroll th,
+  .stats-scroll td {
+    padding: 6px 8px;
+    font-size: var(--text-xs);
+  }
+}
+
+@media (max-width: 780px) {
+  .stats-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bus-stats .input {
+    width: auto;
+    flex: 1 1 120px;
+    max-width: 180px;
+  }
 }

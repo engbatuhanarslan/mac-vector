@@ -360,3 +360,157 @@ def test_dbc_timeout_recovers_and_preserves_identifier_format(tmp_path):
     assert [m["state"] for m in snapshot] == ["missing", "learning"]
     coord.bus_monitor.record_frame("CAN1", 256, False, "Rx", now_mono=1.5)
     assert coord.get_statistics_snapshot(now_mono=1.51)["messages"][0]["state"] == "ok"
+
+
+def test_rx_interval_variation_and_max_gap_unavailable_vs_zero_and_gaps():
+    from macvector.can_bus.monitor import LiveBusMonitor
+
+    monitor = LiveBusMonitor()
+
+    def snap(now: float) -> dict:
+        return monitor.snapshot(
+            running=True,
+            channel_active_fn=lambda _ch: True,
+            dbc_cycle_fn=lambda _ch, _id, _ext: None,
+            now_mono=now,
+        )["messages"][0]
+
+    # 1 frame -> 0 valid intervals: both variation and max_gap are unavailable (None)
+    monitor.record_frame("CAN1", 0x120, False, "Rx", now_mono=10.0)
+    m1 = snap(10.5)
+    assert m1["interval_variation_ms"] is None
+    assert m1["max_gap_ms"] is None
+
+    # 2 frames (100 ms interval) -> 1 valid interval: max_gap available, variation still unavailable
+    monitor.record_frame("CAN1", 0x120, False, "Rx", now_mono=10.1)
+    m2 = snap(10.15)
+    assert m2["interval_variation_ms"] is None
+    assert m2["max_gap_ms"] == 100.0
+
+    # 3 frames (two identical 100 ms intervals) -> variation is 0.0 (not None)
+    monitor.record_frame("CAN1", 0x120, False, "Rx", now_mono=10.2)
+    m3 = snap(10.25)
+    assert m3["interval_variation_ms"] == 0.0
+    assert m3["max_gap_ms"] == 100.0
+
+    # Introduce a 350 ms gap, then return to 100 ms cadence -> max_gap persists at 350.0
+    monitor.record_frame("CAN1", 0x120, False, "Rx", now_mono=10.55)
+    monitor.record_frame("CAN1", 0x120, False, "Rx", now_mono=10.65)
+    m5 = snap(10.70)
+    # Valid intervals: [100.0, 100.0, 350.0, 100.0] -> mean=162.5, pop std=sqrt(11718.75)=108.25
+    assert m5["interval_variation_ms"] == pytest.approx(108.25, abs=0.01)
+    assert m5["max_gap_ms"] == 350.0
+    # Without a DBC cycle, the 350 ms spike prevents learned_period_ms -> "learning";
+    # with a 100 ms DBC cycle, state recovers to "ok" while max_gap_ms still preserves 350.0.
+    assert m5["state"] == "learning"
+    m5_dbc = monitor.snapshot(
+        running=True,
+        channel_active_fn=lambda _ch: True,
+        dbc_cycle_fn=lambda _ch, _id, _ext: 100.0,
+        now_mono=10.70,
+    )["messages"][0]
+    assert m5_dbc["state"] == "ok"
+    assert m5_dbc["max_gap_ms"] == 350.0
+
+
+def test_rx_interval_stats_mixed_traffic_and_invalid_nonmonotonic_timing():
+    import math
+    from macvector.can_bus.monitor import LiveBusMonitor
+
+    monitor = LiveBusMonitor()
+
+    # Mix: CAN1 Std Rx, CAN1 Ext Rx, CAN2 Std Rx, CAN1 Std Tx on same arbitration ID 0x100
+    for t in (1.0, 1.1, 1.2):
+        monitor.record_frame("CAN1", 0x100, False, "Rx", now_mono=t)
+    # Inject invalid (NaN, inf), duplicate (1.2), and backwards (1.05) timestamps on CAN1 Std Rx
+    monitor.record_frame("CAN1", 0x100, False, "Rx", now_mono=math.nan)
+    monitor.record_frame("CAN1", 0x100, False, "Rx", now_mono=math.inf)
+    monitor.record_frame("CAN1", 0x100, False, "Rx", now_mono=-math.inf)
+    monitor.record_frame("CAN1", 0x100, False, "Rx", now_mono=1.2)
+    monitor.record_frame("CAN1", 0x100, False, "Rx", now_mono=1.05)
+    # Next valid frame at 1.3 should measure 100 ms from 1.2 (NOT 250 ms from 1.05!)
+    monitor.record_frame("CAN1", 0x100, False, "Rx", now_mono=1.3)
+
+    # CAN1 Ext Rx with jitter: intervals [50 ms, 150 ms] -> mean=100, pop std=50.0, max_gap=150.0
+    for t in (1.0, 1.05, 1.20):
+        monitor.record_frame("CAN1", 0x100, True, "Rx", now_mono=t)
+
+    # CAN2 Std Rx with 1 frame only -> both None
+    monitor.record_frame("CAN2", 0x100, False, "Rx", now_mono=1.0)
+
+    # CAN1 Std Tx with multiple frames -> always None
+    for t in (1.0, 1.1, 1.5):
+        monitor.record_frame("CAN1", 0x100, False, "Tx", now_mono=t)
+
+    msgs = {
+        (m["channel"], m["arbitration_id"], m["is_extended"], m["direction"]): m
+        for m in monitor.snapshot(
+            running=True,
+            channel_active_fn=lambda _ch: True,
+            dbc_cycle_fn=lambda _ch, _id, _ext: None,
+            now_mono=1.35,
+        )["messages"]
+    }
+
+    can1_std_rx = msgs[("CAN1", 0x100, False, "Rx")]
+    assert can1_std_rx["interval_variation_ms"] == 0.0
+    assert can1_std_rx["max_gap_ms"] == 100.0
+
+    can1_ext_rx = msgs[("CAN1", 0x100, True, "Rx")]
+    assert can1_ext_rx["interval_variation_ms"] == 50.0
+    assert can1_ext_rx["max_gap_ms"] == 150.0
+
+    can2_std_rx = msgs[("CAN2", 0x100, False, "Rx")]
+    assert can2_std_rx["interval_variation_ms"] is None
+    assert can2_std_rx["max_gap_ms"] is None
+
+    can1_std_tx = msgs[("CAN1", 0x100, False, "Tx")]
+    assert can1_std_tx["interval_variation_ms"] is None
+    assert can1_std_tx["max_gap_ms"] is None
+    assert can1_std_tx["period_ms"] is None
+    assert can1_std_tx["state"] is None
+
+
+@pytest.mark.asyncio
+async def test_rx_interval_stats_reset_on_new_measurement_and_bounded_memory(tmp_path: Path):
+    from macvector.can_bus.monitor import LEARN_WINDOW_SIZE, MAX_MESSAGE_KEYS, LiveBusMonitor
+
+    # 1. Reset across measurement sessions via coordinator
+    coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
+    coord.channels["CAN1"].simulator_profile = "none"
+    coord.channels["CAN2"].enabled = False
+    await coord.start_measurement()
+    try:
+        for t in (100.0, 100.1, 100.6):
+            coord.bus_monitor.record_frame("CAN1", 0x300, False, "Rx", now_mono=t)
+        first = coord.get_statistics_snapshot(now_mono=100.65)["messages"][0]
+        assert first["max_gap_ms"] == 500.0
+        assert first["interval_variation_ms"] == 200.0
+    finally:
+        await coord.stop_measurement()
+
+    # Starting a new measurement clears prior session's max_gap and variation
+    await coord.start_measurement()
+    try:
+        assert coord.get_statistics_snapshot()["messages"] == []
+        for t in (200.0, 200.05, 200.10):
+            coord.bus_monitor.record_frame("CAN1", 0x300, False, "Rx", now_mono=t)
+        second = coord.get_statistics_snapshot(now_mono=200.12)["messages"][0]
+        assert second["max_gap_ms"] == 50.0
+        assert second["interval_variation_ms"] == 0.0
+    finally:
+        await coord.stop_measurement()
+
+    # 2. Bounded memory: key cap & per-tracker interval window cap
+    monitor = LiveBusMonitor()
+    for i in range(MAX_MESSAGE_KEYS + 25):
+        monitor.record_frame("CAN1", i, False, "Rx", now_mono=1.0)
+    assert len(monitor._messages) == MAX_MESSAGE_KEYS
+
+    for k in range(500):
+        monitor.record_frame("CAN1", 0x18FEF100, True, "Rx", now_mono=10.0 + k * 0.02)
+    tracker = monitor._messages[("CAN1", 0x18FEF100, True, "Rx")]
+    assert len(tracker.intervals_ms) == LEARN_WINDOW_SIZE
+    snap_msg = tracker.snapshot(now_mono=20.0, dbc_cycle_ms=None, evaluate_health=True)
+    assert snap_msg["interval_variation_ms"] == 0.0
+    assert snap_msg["max_gap_ms"] == 20.0

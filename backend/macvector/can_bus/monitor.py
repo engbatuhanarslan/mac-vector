@@ -1,9 +1,21 @@
-"""Live per-ID CAN bus statistics, bounded error history, and missing-frame monitor."""
+"""Live per-ID CAN bus statistics, bounded error history, and missing-frame monitor.
+
+Observed RX interval statistics per ``(channel, arbitration_id, is_extended, direction)``:
+- ``interval_variation_ms``: population standard deviation (ms) of all valid
+  (strictly positive, finite) observed RX inter-frame intervals since measurement
+  start, maintained incrementally via Welford's algorithm in O(1) time and space.
+  Returns ``None`` until at least 2 valid intervals have been measured (distinguishing
+  unavailable from ``0.0`` ms). Always ``None`` for TX records.
+- ``max_gap_ms``: longest valid (strictly positive, finite) observed RX inter-frame
+  interval (ms) since measurement start. Returns ``None`` until at least 1 valid
+  interval has been measured. Always ``None`` for TX records.
+"""
 
 from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+import math
 from statistics import median
 import time
 from typing import Any, Callable, Literal
@@ -30,21 +42,56 @@ class _MessageTracker:
     is_extended: bool
     direction: Literal["Rx", "Tx"]
     count: int = 0
+    has_valid_timestamp: bool = False
     last_seen_mono: float = 0.0
     rate_samples: deque[float] = field(default_factory=deque)
     intervals_ms: deque[float] = field(default_factory=lambda: deque(maxlen=LEARN_WINDOW_SIZE))
     learned_period_ms: float | None = None
+    interval_count: int = 0
+    interval_mean_ms: float = 0.0
+    interval_m2_ms2: float = 0.0
+    max_gap_ms: float | None = None
 
     def record(self, now_mono: float) -> None:
-        if self.count > 0:
-            dt_ms = (now_mono - self.last_seen_mono) * 1000.0
-            if dt_ms > 0.0:
+        self.count += 1
+        try:
+            ts = float(now_mono)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(ts):
+            return
+
+        if not self.has_valid_timestamp:
+            self.has_valid_timestamp = True
+            self.last_seen_mono = ts
+            self.rate_samples.append(ts)
+            self._prune_rate(ts)
+            return
+
+        dt_ms = (ts - self.last_seen_mono) * 1000.0
+        if not math.isfinite(dt_ms) or dt_ms < 0.0:
+            # Ignore nonmonotonic / out-of-order timing without moving last_seen_mono backwards.
+            return
+
+        if dt_ms > 0.0:
+            self.last_seen_mono = ts
+            if self.direction == "Rx":
                 self.intervals_ms.append(dt_ms)
                 self._update_learned_period()
-        self.count += 1
-        self.last_seen_mono = now_mono
-        self.rate_samples.append(now_mono)
-        self._prune_rate(now_mono)
+                self._record_rx_interval(dt_ms)
+
+        self.rate_samples.append(ts)
+        self._prune_rate(ts)
+
+    def _record_rx_interval(self, dt_ms: float) -> None:
+        # Welford's online algorithm: O(1) time and space, numerically stable.
+        self.interval_count += 1
+        delta = dt_ms - self.interval_mean_ms
+        self.interval_mean_ms += delta / self.interval_count
+        delta2 = dt_ms - self.interval_mean_ms
+        self.interval_m2_ms2 += delta * delta2
+        if self.max_gap_ms is None or dt_ms > self.max_gap_ms:
+            self.max_gap_ms = dt_ms
 
     def _prune_rate(self, now_mono: float) -> float:
         cutoff = now_mono - 1.0
@@ -72,8 +119,13 @@ class _MessageTracker:
         dbc_cycle_ms: float | None,
         evaluate_health: bool,
     ) -> dict[str, Any]:
-        hz = round(self._prune_rate(now_mono), 1)
-        age_ms = round(max(0.0, (now_mono - self.last_seen_mono) * 1000.0), 1)
+        if self.has_valid_timestamp and math.isfinite(now_mono):
+            hz = round(self._prune_rate(now_mono), 1)
+            age_ms = round(max(0.0, (now_mono - self.last_seen_mono) * 1000.0), 1)
+        else:
+            hz = 0.0
+            age_ms = 0.0
+
         record: dict[str, Any] = {
             "channel": self.channel,
             "arbitration_id": self.arbitration_id,
@@ -90,6 +142,14 @@ class _MessageTracker:
                 else self.learned_period_ms
             )
             record["period_ms"] = period_ms
+            record["interval_variation_ms"] = (
+                round(math.sqrt(max(0.0, self.interval_m2_ms2 / self.interval_count)), 2)
+                if self.interval_count >= 2
+                else None
+            )
+            record["max_gap_ms"] = (
+                round(self.max_gap_ms, 2) if self.max_gap_ms is not None else None
+            )
             if period_ms is None:
                 record["state"] = "learning"
             elif not evaluate_health:
@@ -108,6 +168,8 @@ class _MessageTracker:
                     record["state"] = "ok"
         else:
             record["period_ms"] = None
+            record["interval_variation_ms"] = None
+            record["max_gap_ms"] = None
             record["state"] = None
         return record
 
