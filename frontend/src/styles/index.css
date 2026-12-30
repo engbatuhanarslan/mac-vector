@@ -2777,6 +2777,111 @@ body,
 .bit-cell.occupied {
   color: var(--text-primary);
 }
+.bit-cell.bit-cell-candidate {
+  background: var(--accent-amber-dim);
+  outline: 1.5px dashed var(--accent-amber);
+  outline-offset: -2px;
+}
+
+/* CANdb++ Observed RX Signal Discovery */
+.candb-discovery-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel-header);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.candb-discovery-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.candb-discovery-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.candb-discovery-subtitle,
+.candb-discovery-hint,
+.candb-discovery-status,
+.candb-discovery-evidence {
+  color: var(--text-secondary);
+}
+.candb-discovery-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.candb-discovery-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.candb-discovery-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.candb-discovery-warnings {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.candb-discovery-error {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-coral-dim);
+  color: var(--accent-coral);
+  border: 1px solid var(--accent-coral);
+}
+.candb-discovery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.candb-discovery-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+.candb-discovery-item.is-active {
+  border-color: var(--accent-amber);
+  background: var(--accent-amber-dim);
+}
+.candb-discovery-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.candb-discovery-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.candb-discovery-editor-note {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-amber-dim);
+  border: 1px solid var(--accent-amber);
+  color: var(--text-primary);
+}
 .bit-cell-inner {
   display: flex;
   flex-direction: column;

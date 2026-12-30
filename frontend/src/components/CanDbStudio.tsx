@@ -4,9 +4,18 @@ import type {
   ChannelConfig,
   DbcDetail,
   DbcMessageSchema,
+  DbcSignalDiscoveryResponse,
   DbcSignalSchema,
   DbcSummary,
+  DiscoveredSignalCandidate,
 } from '../types';
+import {
+  SignalDiscoveryPanel,
+  buildCandidateDraft,
+  buildDiscoveryContextKey,
+  isDiscoveryResultStale,
+  pickDefaultDiscoveryChannel,
+} from './SignalDiscoveryPanel';
 
 interface CanDbStudioProps {
   dbcs: DbcSummary[];
@@ -58,6 +67,15 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
   const [draft, setDraft] = useState<DbcSignalSchema>(EMPTY_SIGNAL);
   const [muxInput, setMuxInput] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [discoveryChannel, setDiscoveryChannel] = useState<string>('');
+  const [discoveryState, setDiscoveryState] = useState<{
+    contextKey: string;
+    result: DbcSignalDiscoveryResponse;
+  } | null>(null);
+  const [discoveryLoading, setDiscoveryLoading] = useState<boolean>(false);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const [reviewingCandidateId, setReviewingCandidateId] = useState<string | null>(null);
+  const discoveryRequestSeqRef = useRef<number>(0);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -84,6 +102,11 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
 
   const currentDbc = dbcDetails[selectedDbcId];
 
+  const channelList = useMemo(
+    () => (channels ? Object.values(channels) : []),
+    [channels]
+  );
+
   const boundChannels = useMemo(() => {
     if (!currentDbc || !channels) return [];
     return Object.values(channels)
@@ -91,11 +114,64 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
       .map((ch) => ch.id);
   }, [currentDbc, channels]);
 
+  useEffect(() => {
+    const preferred = pickDefaultDiscoveryChannel(channelList, boundChannels);
+    setDiscoveryChannel((prev) => {
+      if (prev && channelList.some((ch) => ch.id === prev)) {
+        return prev;
+      }
+      return preferred;
+    });
+  }, [channelList, boundChannels]);
+
+  useEffect(() => {
+    const preferred = pickDefaultDiscoveryChannel(channelList, boundChannels);
+    if (preferred) {
+      setDiscoveryChannel(preferred);
+    }
+  }, [selectedDbcId]);
+
   const activeMessage: DbcMessageSchema | null = useMemo(() => {
     if (!currentDbc || currentDbc.messages.length === 0) return null;
     const found = currentDbc.messages.find((m) => m.frame_id === selectedFrameId);
     return found || currentDbc.messages[0];
   }, [currentDbc, selectedFrameId]);
+
+  const discoveryContextKey = useMemo(
+    () =>
+      buildDiscoveryContextKey(
+        currentDbc?.dbc_id || '',
+        activeMessage?.frame_id ?? null,
+        discoveryChannel,
+        activeMessage?.signals || []
+      ),
+    [currentDbc?.dbc_id, activeMessage?.frame_id, discoveryChannel, activeMessage?.signals]
+  );
+
+  useEffect(() => {
+    discoveryRequestSeqRef.current += 1;
+    setDiscoveryState(null);
+    setDiscoveryError(null);
+    setDiscoveryLoading(false);
+    setReviewingCandidateId(null);
+  }, [discoveryContextKey]);
+
+  const visibleDiscoveryResult =
+    discoveryState &&
+    discoveryState.contextKey === discoveryContextKey &&
+    !isDiscoveryResultStale(discoveryState.result, {
+      dbcId: currentDbc?.dbc_id || '',
+      frameId: activeMessage?.frame_id ?? null,
+      channel: discoveryChannel,
+    })
+      ? discoveryState.result
+      : null;
+
+  const reviewingBitSet = useMemo(() => {
+    if (!visibleDiscoveryResult || !reviewingCandidateId) return null;
+    const cand = visibleDiscoveryResult.candidates.find((c) => c.id === reviewingCandidateId);
+    return cand ? new Set(cand.changing_bit_indices) : null;
+  }, [visibleDiscoveryResult, reviewingCandidateId]);
 
   useEffect(() => {
     if (!activeMessage) return;
@@ -121,6 +197,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
 
   const handleSelectSignal = (sig: DbcSignalSchema) => {
     setIsCreatingNew(false);
+    setReviewingCandidateId(null);
     setSelectedSignalName(sig.name);
     setDraft(sig);
     setMuxInput(
@@ -131,10 +208,65 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
 
   const handleStartNewSignal = () => {
     setIsCreatingNew(true);
+    setReviewingCandidateId(null);
     setSelectedSignalName(null);
     setDraft({ ...EMPTY_SIGNAL, name: `CustomSig_${Math.floor(Math.random() * 90 + 10)}` });
     setMuxInput('');
     setStatusMsg(null);
+  };
+
+  const handleRunDiscovery = async () => {
+    if (!currentDbc || !activeMessage || !discoveryChannel) return;
+    const reqId = ++discoveryRequestSeqRef.current;
+    const capturedContextKey = discoveryContextKey;
+    const capturedDbcId = currentDbc.dbc_id;
+    const capturedFrameId = activeMessage.frame_id;
+    const capturedChannel = discoveryChannel;
+
+    setDiscoveryLoading(true);
+    setDiscoveryError(null);
+    try {
+      const res = await api.discoverSignals(capturedDbcId, capturedFrameId, capturedChannel);
+      if (
+        discoveryRequestSeqRef.current !== reqId ||
+        isDiscoveryResultStale(res, {
+          dbcId: capturedDbcId,
+          frameId: capturedFrameId,
+          channel: capturedChannel,
+        })
+      ) {
+        return;
+      }
+      setDiscoveryState({ contextKey: capturedContextKey, result: res });
+      setReviewingCandidateId(null);
+    } catch (err) {
+      if (discoveryRequestSeqRef.current !== reqId) return;
+      setDiscoveryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (discoveryRequestSeqRef.current === reqId) {
+        setDiscoveryLoading(false);
+      }
+    }
+  };
+
+  const handleClearDiscovery = () => {
+    discoveryRequestSeqRef.current += 1;
+    setDiscoveryState(null);
+    setDiscoveryError(null);
+    setDiscoveryLoading(false);
+    setReviewingCandidateId(null);
+  };
+
+  const handleReviewCandidate = (candidate: DiscoveredSignalCandidate) => {
+    setIsCreatingNew(true);
+    setSelectedSignalName(null);
+    setReviewingCandidateId(candidate.id);
+    setDraft(buildCandidateDraft(candidate));
+    setMuxInput('');
+    setStatusMsg({
+      kind: 'ok',
+      text: `Loaded discovered range '${candidate.suggested_name}' into Signal Editor for review. Nothing is saved until you click 'Add Signal to Message'.`,
+    });
   };
 
   const handleSaveSignal = async (e: React.FormEvent) => {
@@ -178,6 +310,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
           );
       onDbcUpdated(updated);
       setIsCreatingNew(false);
+      setReviewingCandidateId(null);
       setSelectedSignalName(payload.name);
       setStatusMsg({
         kind: 'ok',
@@ -605,10 +738,13 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                           const primary = occupants[0];
                           const isSelectedSig =
                             primary && primary.signal === selectedSignalName && !isCreatingNew;
+                          const isCandidateBit = !primary && Boolean(reviewingBitSet?.has(bitNum));
                           return (
                             <td
                               key={bitInByte}
-                              className={`bit-cell ${primary ? 'occupied' : ''}`}
+                              className={`bit-cell ${primary ? 'occupied' : ''} ${
+                                isCandidateBit ? 'bit-cell-candidate' : ''
+                              }`}
                               style={{
                                 background: primary
                                   ? `${primary.color}${isSelectedSig ? '48' : '24'}`
@@ -656,6 +792,22 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                   </tbody>
                 </table>
               </div>
+
+              {/* Observed RX Signal Discovery */}
+              <SignalDiscoveryPanel
+                channels={channelList}
+                selectedChannel={discoveryChannel}
+                onSelectChannel={setDiscoveryChannel}
+                messageName={activeMessage.name}
+                idHex={activeMessage.id_hex}
+                loading={discoveryLoading}
+                error={discoveryError}
+                result={visibleDiscoveryResult}
+                activeCandidateId={reviewingCandidateId}
+                onScan={handleRunDiscovery}
+                onClear={handleClearDiscovery}
+                onReviewCandidate={handleReviewCandidate}
+              />
 
               {/* Signals Table */}
               <div>
@@ -736,6 +888,13 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
           <h3 className="section-heading" style={{ marginBottom: '10px' }}>
             {isCreatingNew ? 'Create New Signal' : `Edit Signal: ${selectedSignalName || ''}`}
           </h3>
+
+          {isCreatingNew && reviewingCandidateId && (
+            <div className="text-xs candb-discovery-editor-note">
+              Reviewing discovered candidate (unsaved). Verify byte order, signedness, scaling, and
+              unit before applying.
+            </div>
+          )}
 
           <form onSubmit={handleSaveSignal} style={{ display: 'flex', flexDirection: 'column', gap: '9px' }}>
             <div className="form-field">
@@ -850,8 +1009,13 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                   type="number"
                   step="any"
                   className="input mono"
-                  value={draft.minimum ?? 0}
-                  onChange={(e) => setDraft({ ...draft, minimum: Number(e.target.value) })}
+                  value={draft.minimum ?? ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      minimum: e.target.value === '' ? null : Number(e.target.value),
+                    })
+                  }
                 />
               </div>
               <div className="form-field">
@@ -862,8 +1026,13 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                   type="number"
                   step="any"
                   className="input mono"
-                  value={draft.maximum ?? 0}
-                  onChange={(e) => setDraft({ ...draft, maximum: Number(e.target.value) })}
+                  value={draft.maximum ?? ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      maximum: e.target.value === '' ? null : Number(e.target.value),
+                    })
+                  }
                 />
               </div>
 
