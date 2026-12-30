@@ -19,9 +19,15 @@ import uuid
 
 import cantools
 from cantools.database.can import Database, Message, Signal
-from cantools.database.conversion import BaseConversion
+from cantools.database.conversion import (
+    BaseConversion,
+    IdentityConversion,
+    LinearConversion,
+    LinearIntegerConversion,
+    NamedSignalConversion,
+)
 
-from ..j1939.decoder import extract_pgn_from_dbc_frame_id
+from ..j1939 import decoder as j1939
 from ..models import DecodedSignalValue, SignalUpdatePayload
 
 
@@ -122,6 +128,44 @@ def build_bit_matrix(message: Message) -> dict[str, Any]:
     }
 
 
+def _compile_decoder(msg: Message) -> Any:
+    core = j1939._rust_core
+    if core is None or msg.is_container or msg.is_multiplexed():
+        return None
+    schema = []
+    names = set()
+    occupied: set[int] = set()
+    for sig in msg.signals:
+        if (
+            sig.is_float or sig.multiplexer_signal is not None or sig.multiplexer_ids
+            or type(sig.conversion) not in (
+                IdentityConversion, LinearConversion, LinearIntegerConversion, NamedSignalConversion
+            )
+            or sig.name in names or sig.byte_order not in ("little_endian", "big_endian")
+            or not 1 <= sig.length <= 64
+        ):
+            return None
+        # strict=False admits overlaps. Their decoding varies across cantools versions.
+        bits = compute_signal_bits(sig.start, sig.length, sig.byte_order, msg.length)
+        if not occupied.isdisjoint(bits):
+            return None
+        occupied.update(bits)
+        names.add(sig.name)
+        # NamedSignalConversion also delegates numeric conversion to this factory.
+        # Integral factors such as (2.0, 0.0) must produce Python ints.
+        numeric = BaseConversion.factory(scale=sig.scale, offset=sig.offset)
+        # An oversized Python int could otherwise be accepted as a lossy f64.
+        for factor in (numeric.scale, numeric.offset):
+            if type(factor) is int and not -(1 << 63) <= factor < (1 << 63):
+                return None
+        choices = {key: str(value) for key, value in (sig.choices or {}).items()}
+        schema.append((
+            sig.start, sig.length, sig.byte_order == "little_endian", sig.is_signed,
+            numeric.scale, numeric.offset, choices,
+        ))
+    return core.DbcDecoder(msg.length, schema)
+
+
 @dataclass
 class LoadedDbc:
     dbc_id: str
@@ -130,14 +174,23 @@ class LoadedDbc:
     source_path: str | None = None
     pgn_index: dict[int, Message] = field(default_factory=dict)
     frame_index: dict[int, Message] = field(default_factory=dict)
+    _rust_decoders: dict[Message, Any] = field(default_factory=dict, init=False, repr=False)
 
     def rebuild_indices(self) -> None:
+        self._rust_decoders.clear()
         self.pgn_index.clear()
         self.frame_index.clear()
         for msg in self.db.messages:
             self.frame_index[msg.frame_id] = msg
+            try:
+                decoder = _compile_decoder(msg)
+            except Exception:
+                # One unsupported layout or an older extension must not block DBC loading.
+                decoder = None
+            if decoder is not None:
+                self._rust_decoders[msg] = decoder
             if msg.is_extended_frame or msg.protocol == "j1939":
-                pgn = extract_pgn_from_dbc_frame_id(msg.frame_id)
+                pgn = j1939.extract_pgn_from_dbc_frame_id(msg.frame_id)
                 self.pgn_index[pgn] = msg
 
 
@@ -159,7 +212,7 @@ class DbcEngine:
                     "node_count": len(item.db.nodes),
                     "message_count": len(item.db.messages),
                     "signal_count": total_signals,
-                    "comment": item.db.comment or "",
+                    "comment": getattr(item.db, "comment", None) or "",
                 }
             )
         return result
@@ -249,6 +302,21 @@ class DbcEngine:
             sender = msg.senders[0] if msg.senders else None
             # Pad payload if short so partial/simulated frames still decode cleanly
             payload = data if len(data) >= msg.length else data.ljust(msg.length, b"\x00")
+            decoder = loaded._rust_decoders.get(msg)
+            if decoder is not None:
+                try:
+                    values = decoder.decode(bytes(payload))
+                    if len(values) != len(msg.signals):
+                        raise ValueError("native signal count mismatch")
+                    signals_out = {}
+                    for sig, (value, label) in zip(msg.signals, values):
+                        if type(value) not in (int, float) or (label is not None and type(label) is not str):
+                            raise ValueError("invalid native signal")
+                        signals_out[sig.name] = self._signal_value(sig, value, label)
+                    return msg.name, sender, signals_out
+                except Exception:
+                    loaded._rust_decoders.pop(msg, None)
+
             try:
                 decoded_phys = msg.decode(payload, decode_choices=False, allow_truncated=True)
                 decoded_labels = msg.decode(payload, decode_choices=True, allow_truncated=True)
@@ -256,34 +324,28 @@ class DbcEngine:
                 continue
 
             sig_map = {s.name: s for s in msg.signals}
-            signals_out: dict[str, DecodedSignalValue] = {}
+            signals_out = {}
             if isinstance(decoded_phys, dict) and isinstance(decoded_labels, dict):
-                for sig_name, phys_val in decoded_phys.items():
-                    sig_obj = sig_map.get(sig_name)
-                    unit = (sig_obj.unit or "") if sig_obj else ""
-                    spn = self._extract_signal_spn(sig_obj) if sig_obj else None
-                    raw_label = decoded_labels.get(sig_name)
+                for name, value in decoded_phys.items():
+                    raw_label = decoded_labels.get(name)
                     label = str(raw_label) if isinstance(raw_label, str) or hasattr(raw_label, "name") else None
-                    if label is not None and hasattr(raw_label, "value"):
-                        # NamedSignalValue in cantools
-                        label = str(raw_label)
-                    clean_val: int | float | str
-                    if isinstance(phys_val, float):
-                        clean_val = round(phys_val, 4)
-                    elif isinstance(phys_val, int):
-                        clean_val = int(phys_val)
-                    else:
-                        clean_val = str(phys_val)
-                    signals_out[sig_name] = DecodedSignalValue(
-                        raw=clean_val,
-                        value=clean_val,
-                        unit=unit,
-                        label=label,
-                        spn=spn,
-                    )
+                    signals_out[name] = self._signal_value(sig_map.get(name), value, label)
             return msg.name, sender, signals_out
 
         return None, None, {}
+
+    def _signal_value(self, sig: Signal | None, value: Any, label: str | None) -> DecodedSignalValue:
+        clean: int | float | str
+        if isinstance(value, float):
+            clean = round(value, 4)
+        elif isinstance(value, int):
+            clean = int(value)
+        else:
+            clean = str(value)
+        return DecodedSignalValue(
+            raw=clean, value=clean, unit=(sig.unit or "") if sig else "",
+            label=label, spn=self._extract_signal_spn(sig) if sig else None,
+        )
 
     def encode_frame(
         self,
@@ -296,7 +358,7 @@ class DbcEngine:
         for loaded in candidates:
             msg = loaded.frame_index.get(arbitration_id)
             if msg is None:
-                pgn = extract_pgn_from_dbc_frame_id(arbitration_id)
+                pgn = j1939.extract_pgn_from_dbc_frame_id(arbitration_id)
                 msg = loaded.pgn_index.get(pgn)
             if msg is None:
                 continue
@@ -373,7 +435,7 @@ class DbcEngine:
 
         messages_out: list[dict[str, Any]] = []
         for msg in db.messages:
-            pgn = extract_pgn_from_dbc_frame_id(msg.frame_id) if (msg.is_extended_frame or msg.protocol == "j1939") else None
+            pgn = j1939.extract_pgn_from_dbc_frame_id(msg.frame_id) if (msg.is_extended_frame or msg.protocol == "j1939") else None
             msg_attrs = {
                 k: str(v.value) for k, v in (msg.dbc.attributes.items() if (msg.dbc and msg.dbc.attributes) else [])
             }
@@ -438,7 +500,7 @@ class DbcEngine:
             "dbc_id": loaded.dbc_id,
             "filename": loaded.filename,
             "version": db.version or "",
-            "comment": db.comment or "",
+            "comment": getattr(db, "comment", None) or "",
             "attributes": db_attributes,
             "nodes": nodes,
             "value_tables": value_tables,

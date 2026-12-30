@@ -1,3 +1,5 @@
+mod dbc;
+mod tp;
 use pyo3::prelude::*;
 
 /// Return the normalized 18-bit J1939 PGN from a CAN or DBC identifier.
@@ -16,6 +18,8 @@ fn extract_pgn(can_id: u32) -> u32 {
 
 #[pymodule]
 fn macvector_rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<dbc::DbcDecoder>()?;
+    module.add_class::<tp::TransportReassembler>()?;
     module.add_function(wrap_pyfunction!(extract_pgn, module)?)
 }
 

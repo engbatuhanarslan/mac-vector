@@ -27,7 +27,7 @@ Implements SAE J1939-21:
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from types import ModuleType
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -123,18 +123,21 @@ def build_j1939_id(
     )
 
 
-def _load_rust_extractor() -> Callable[[int], int] | None:
+def _load_rust_core() -> ModuleType | None:
     if os.environ.get("MACVECTOR_USE_RUST") != "1":
         return None
     try:
-        from macvector_rust_core import extract_pgn
+        import macvector_rust_core
     except Exception:
         # Optional extensions can also fail during native initialization.
         return None
-    return extract_pgn if callable(extract_pgn) else None
+    return macvector_rust_core
 
 
-_rust_extract_pgn = _load_rust_extractor()
+_rust_core = _load_rust_core()
+_rust_extract_pgn = getattr(_rust_core, "extract_pgn", None)
+if not callable(_rust_extract_pgn):
+    _rust_extract_pgn = None
 
 
 def extract_pgn_from_dbc_frame_id(frame_id: int) -> int:
@@ -166,7 +169,6 @@ class _TpSession:
     total_packets: int
     protocol: Literal["BAM", "RTS/CTS"]
     started_at: float
-    priority: int = 6
     packets: dict[int, bytes] = field(default_factory=dict)
 
 
@@ -187,8 +189,21 @@ class J1939TransportReassembler:
         # Keyed by (channel, sa, da) where da=0xFF for BAM and specific peer DA for RTS/CTS
         self._sessions: dict[tuple[str, int, int], _TpSession] = {}
 
+        self._rust_tp = None
+        if _rust_core is not None:
+            try:
+                self._rust_tp = _rust_core.TransportReassembler(session_timeout_s)
+            except Exception:
+                # Missing or incompatible optional class (including Phase 0 builds).
+                pass
+
     def reset(self) -> None:
         self._sessions.clear()
+        if self._rust_tp is not None:
+            try:
+                self._rust_tp.reset()
+            except Exception:
+                self._rust_tp = None
 
     def _evict_expired(self, now: float) -> None:
         expired = [
@@ -207,8 +222,20 @@ class J1939TransportReassembler:
         data: bytes,
     ) -> tuple[J1939FrameInfo, ReassembledJ1939Message | None]:
         """Process a 29-bit J1939 frame and return (frame_info, optional_reassembled_msg)."""
-        self._evict_expired(timestamp)
         info = decode_j1939_id(arbitration_id)
+        if self._rust_tp is not None:
+            try:
+                result = self._rust_tp.feed(channel, timestamp, arbitration_id & 0x1FFFFFFF, bytes(data))
+                if result is None:
+                    return info, None
+                pgn, da, protocol, length, count, payload = result
+                return info, self._completed(
+                    channel, timestamp, info.sa, da, pgn, protocol, length, count, payload
+                )
+            except Exception:
+                # Do not mix fragments from a failed native session with new Python sessions.
+                self._rust_tp = None
+        self._evict_expired(timestamp)
 
         if info.pgn == PGN_TP_CM and len(data) >= 8:
             ctrl = data[0]
@@ -269,24 +296,22 @@ class J1939TransportReassembler:
                 )[: sess.total_bytes]
                 self._sessions.pop(key, None)
 
-                synthetic_id = build_j1939_id(
-                    pgn=sess.target_pgn,
-                    sa=sess.sa,
-                    priority=sess.priority,
-                    da=sess.da,
-                )
-                reassembled_info = decode_j1939_id(synthetic_id)
-                reassembled_info.is_tp_reassembled = True
-                reassembled_info.tp_protocol = sess.protocol
-                reassembled_info.tp_total_bytes = sess.total_bytes
-                reassembled_info.tp_packets = sess.total_packets
-
-                return info, ReassembledJ1939Message(
-                    channel=channel,
-                    timestamp=timestamp,
-                    synthetic_can_id=synthetic_id,
-                    payload=assembled,
-                    j1939_info=reassembled_info,
+                return info, self._completed(
+                    channel, timestamp, sess.sa, sess.da, sess.target_pgn, sess.protocol,
+                    sess.total_bytes, sess.total_packets, assembled,
                 )
 
         return info, None
+
+    @staticmethod
+    def _completed(
+        channel: str, timestamp: float, sa: int, da: int, pgn: int,
+        protocol: Literal["BAM", "RTS/CTS"], length: int, count: int, payload: bytes,
+    ) -> ReassembledJ1939Message:
+        synthetic_id = build_j1939_id(pgn=pgn, sa=sa, da=da)
+        info = decode_j1939_id(synthetic_id)
+        info.is_tp_reassembled = True
+        info.tp_protocol = protocol
+        info.tp_total_bytes = length
+        info.tp_packets = count
+        return ReassembledJ1939Message(channel, timestamp, synthetic_id, payload, info)
