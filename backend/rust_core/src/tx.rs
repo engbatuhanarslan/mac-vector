@@ -151,7 +151,9 @@ where
                 }
             }
             TickAction::Backoff(delay) => {
-                let target = Instant::now() + delay;
+                let Some(target) = Instant::now().checked_add(delay) else {
+                    break;
+                };
                 if !wait_until(target, &state) {
                     break;
                 }
@@ -175,10 +177,13 @@ fn interpret_tick_result(obj: &Bound<'_, PyAny>) -> TickAction {
     }
     if obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>() {
         if let Ok(delay_s) = obj.extract::<f64>() {
-            if delay_s.is_finite() && delay_s > 0.0 {
-                return TickAction::Backoff(Duration::from_secs_f64(delay_s));
+            // A delay rounded to zero would retry immediately. Invalid delays
+            // must exit normally so the job also publishes its finished state.
+            if let Ok(delay) = Duration::try_from_secs_f64(delay_s) {
+                if !delay.is_zero() {
+                    return TickAction::Backoff(delay);
+                }
             }
-            return TickAction::Stop;
         }
     }
     TickAction::Stop
@@ -192,7 +197,7 @@ fn interpret_tick_result(obj: &Bound<'_, PyAny>) -> TickAction {
 /// Callback return convention:
 /// - `None` or `True`: continue normal monotonic periodic schedule
 /// - positive `float`/`int` (seconds): interruptible backoff wait, then resume pacing
-/// - `False` or `<= 0`: stop the scheduler thread immediately
+/// - `False`, nonpositive or unrepresentable delays: stop the scheduler thread
 #[pyclass]
 pub struct PeriodicTxJob {
     state: Arc<StopState>,

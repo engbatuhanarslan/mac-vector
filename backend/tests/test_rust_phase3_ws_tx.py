@@ -1025,6 +1025,20 @@ def test_ws_raw_queue_overflow_eviction_and_load_project_clears_queues(tmp_path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("delay", [1e-15, 1e100, math.inf, math.nan, -1, 0])
+def test_native_invalid_backoff_finishes_without_retry(delay: float) -> None:
+    if not _is_phase3_rust_active():
+        pytest.skip("PeriodicTxJob inactive under current MACVECTOR_USE_RUST setting")
+    # A second call stops even a broken scheduler, avoiding an unbounded retry loop.
+    tick = Mock(side_effect=[delay, False])
+    job = j1939._rust_core.PeriodicTxJob(10, tick)
+    try:
+        _wait_until(lambda: not job.is_running(), timeout=2.0)
+        tick.assert_called_once_with()
+    finally:
+        job.stop()
+
+
 def test_native_periodic_tx_job_direct_validation() -> None:
     if not _is_phase3_rust_active():
         pytest.skip("PeriodicTxJob inactive under current MACVECTOR_USE_RUST setting")
