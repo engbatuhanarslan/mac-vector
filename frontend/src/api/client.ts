@@ -10,6 +10,7 @@ import type {
   HardwareInterfaceInfo,
   LogCompareResponse,
   LogFileMetadata,
+  PdfReportRequest,
   RecordingTriggerConfig,
   RecordingTriggerState,
   TransmitJobInfo,
@@ -176,6 +177,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  generatePdfReport: async (payload: PdfReportRequest): Promise<Uint8Array> => {
+    const res = await fetch(`${getApiBase()}/api/logging/report/pdf`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(
+        typeof errBody.detail === 'string' && errBody.detail
+          ? errBody.detail
+          : `HTTP ${res.status}`
+      );
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  },
   startReplay: (filename: string, speed = 1.0, channelOverride?: string) =>
     apiJson<{ active: boolean; filename: string; total_frames: number }>('/api/replay/start', {
       method: 'POST',

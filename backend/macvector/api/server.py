@@ -45,6 +45,7 @@ from ..models import (
     DbcTextUploadRequest,
     DecodedSignalValue,
     LoggingCompareRequest,
+    LoggingPdfReportRequest,
     LoggingStartRequest,
     LoggingTriggerConfig,
     ReplayStartRequest,
@@ -614,6 +615,28 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/logging/report/pdf")
+    async def generate_logging_pdf_report(req: LoggingPdfReportRequest) -> Response:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            pdf_bytes, attachment_name = await asyncio.to_thread(
+                coordinator.generate_log_pdf_report,
+                req,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{attachment_name}"',
+            },
+        )
 
     @app.post("/api/replay/start")
     async def start_replay(req: ReplayStartRequest) -> dict[str, Any]:

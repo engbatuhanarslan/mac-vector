@@ -29,6 +29,7 @@ interface TopToolbarProps {
   alarmsMuted?: boolean;
   activeLimitAlertCount?: number;
   onToggleAlarmsMuted?: () => void;
+  onOpenPdfReport?: () => void;
 }
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
@@ -43,6 +44,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   alarmsMuted = false,
   activeLimitAlertCount = 0,
   onToggleAlarmsMuted,
+  onOpenPdfReport,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -179,6 +181,18 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             style={{ display: 'none' }}
             onChange={handleFileInput}
           />
+
+          {onOpenPdfReport && (
+            <button
+              id="btn-toolbar-pdf-report"
+              type="button"
+              className="btn"
+              onClick={onOpenPdfReport}
+              title="Export multi-page offline PDF analysis report from a recorded CAN log"
+            >
+              PDF Report
+            </button>
+          )}
 
           <button
             id="btn-clear-buffers"

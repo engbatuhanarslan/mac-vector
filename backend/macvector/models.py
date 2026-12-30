@@ -191,6 +191,18 @@ class UdsLogInspectRequest(BaseModel):
     max_records: int = Field(default=1_000, ge=1, le=5_000)
 
 
+class LoggingPdfReportRequest(BaseModel):
+    filename: str
+    title: str | None = None
+    notes: str | None = None
+    channel: str | None = None
+    bitrate: int | None = None
+    include_timeline: bool = True
+    include_top_ids: bool = True
+    include_anomalies: bool = True
+    max_frames: int = 500_000
+
+
 class ReplayStartRequest(BaseModel):
     filename: str
     channel_override: str | None = None
