@@ -13,12 +13,19 @@
   flex: 0 0 auto;
 }
 
+.bus-stats .panel-header {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .bus-stats .panel-toolbar {
   flex-wrap: wrap;
+  gap: 6px;
 }
 
 .bus-stats .input {
   width: 140px;
+  min-width: 110px;
 }
 
 .stats-charts-grid {
@@ -108,6 +115,7 @@
 .stats-scroll {
   max-height: 36vh;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .stats-scroll p {
@@ -121,19 +129,35 @@
   width: 100%;
   border-collapse: collapse;
   font: var(--text-sm) var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .stats-scroll th,
 .stats-scroll td {
-  padding: 8px 14px;
+  padding: 7px 11px;
   text-align: left;
   white-space: nowrap;
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.stats-scroll th.num,
+.stats-scroll td.num {
+  text-align: right;
+}
+
+.stats-metric-val {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-unavailable {
+  color: var(--text-muted);
+}
+
 .stats-scroll th {
   position: sticky;
   top: 0;
+  z-index: 1;
   background: var(--bg-panel-header);
   color: var(--text-secondary);
   font-family: var(--font-sans);
@@ -160,6 +184,28 @@
   margin: 0;
   padding: 8px 14px;
   font-size: var(--text-xs);
+  line-height: 1.45;
   color: var(--text-muted);
   border-top: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1120px) {
+  .stats-scroll th,
+  .stats-scroll td {
+    padding: 6px 8px;
+    font-size: var(--text-xs);
+  }
+}
+
+@media (max-width: 780px) {
+  .stats-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bus-stats .input {
+    width: auto;
+    flex: 1 1 120px;
+    max-width: 180px;
+  }
 }
