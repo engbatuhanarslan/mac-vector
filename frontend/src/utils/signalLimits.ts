@@ -89,16 +89,20 @@ export function collectValidAlarmSamplesFromFrames(
   packetType?: string
 ): Map<string, number[]> {
   const out = new Map<string, number[]>();
-  if (packetType === 'snapshot') return out;
+  if (packetType === 'snapshot' || frames.length === 0) return out;
 
-  for (const frame of frames) {
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
     if (!frame || frame.is_error || frame.is_remote || !frame.signals) continue;
     const msgPart = frame.message_name || frame.id_hex;
-    for (const [sigName, sigVal] of Object.entries(frame.signals)) {
+    const prefix = `${frame.channel}.${msgPart}.`;
+    for (const sigName in frame.signals) {
+      if (!Object.prototype.hasOwnProperty.call(frame.signals, sigName)) continue;
+      const sigVal = frame.signals[sigName];
       if (!sigVal || typeof sigVal.value !== 'number' || !Number.isFinite(sigVal.value)) {
         continue;
       }
-      const key = `${frame.channel}.${msgPart}.${sigName}`;
+      const key = prefix + sigName;
       const list = out.get(key);
       if (list) list.push(sigVal.value);
       else out.set(key, [sigVal.value]);

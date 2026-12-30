@@ -26,16 +26,60 @@ export function vssPlot(channel: string, row: DbcVssMapping, node: VssTreeNode) 
   return { key, unit, label: channel + ' · ' + node.path, channel, row, node, convert };
 }
 
+function pushMappedFrameSample(
+  plot: ReturnType<typeof vssPlot>,
+  frame: CanFrameRecord,
+  buffers: Map<string, SignalSamplePoint[]>
+): boolean {
+  if (frame.is_error || frame.is_remote || frame.channel !== plot.channel ||
+    frame.message_name !== plot.row.dbc_message || !frame.signals) return false;
+  const signal = frame.signals[plot.row.dbc_signal];
+  if (typeof signal?.value !== 'number' || typeof signal.unit !== 'string' ||
+    signal.unit.trim() !== plot.row.source_unit) return false;
+  const [point] = plot.convert({ t: frame.rel_time, v: signal.value });
+  if (!point) return false;
+  let history = buffers.get(plot.key);
+  if (!history) {
+    history = [];
+    buffers.set(plot.key, history);
+  }
+  history.push(point);
+  return true;
+}
+
 export function appendMappedFrame(plot: ReturnType<typeof vssPlot>, frame: CanFrameRecord,
   buffers: Map<string, SignalSamplePoint[]>, limit: number) {
-  if (frame.is_error || frame.is_remote || frame.channel !== plot.channel ||
-    frame.message_name !== plot.row.dbc_message) return;
-  const signal = frame.signals[plot.row.dbc_signal];
-  if (typeof signal?.value !== 'number' || signal.unit.trim() !== plot.row.source_unit) return;
-  const [point] = plot.convert({ t: frame.rel_time, v: signal.value });
-  if (!point) return;
-  const history = buffers.get(plot.key) ?? [];
-  history.push(point);
+  if (!pushMappedFrameSample(plot, frame, buffers)) return;
+  const history = buffers.get(plot.key)!;
   if (history.length > limit) history.splice(0, history.length - limit);
-  buffers.set(plot.key, history);
+}
+
+export function appendMappedFramesBatch(
+  plots: Iterable<ReturnType<typeof vssPlot>>,
+  frames: readonly CanFrameRecord[],
+  buffers: Map<string, SignalSamplePoint[]>,
+  limit: number
+): Set<string> {
+  const plotList = Array.isArray(plots) ? plots : Array.from(plots);
+  const touched = new Set<string>();
+  if (plotList.length === 0 || frames.length === 0) return touched;
+
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
+    if (!frame || frame.is_error || frame.is_remote || !frame.signals) continue;
+    for (let j = 0; j < plotList.length; j++) {
+      const plot = plotList[j];
+      if (pushMappedFrameSample(plot, frame, buffers)) {
+        touched.add(plot.key);
+      }
+    }
+  }
+
+  for (const key of touched) {
+    const history = buffers.get(key);
+    if (history && history.length > limit) {
+      history.splice(0, history.length - limit);
+    }
+  }
+  return touched;
 }
