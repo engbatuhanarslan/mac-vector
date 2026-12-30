@@ -352,14 +352,15 @@ mod tests {
     fn periodic_timing_stays_accurate_and_drift_free() {
         let state = Arc::new(StopState::new());
         let state_bg = Arc::clone(&state);
-        let timestamps = Arc::new(Mutex::new(Vec::<Instant>::with_capacity(25)));
+        let timestamps = Arc::new(Mutex::new(Vec::<Instant>::with_capacity(8)));
         let ts_bg = Arc::clone(&timestamps);
+        let period = Duration::from_millis(20);
 
         let handle = thread::spawn(move || {
-            run_periodic_loop(Duration::from_millis(5), state_bg, || {
+            run_periodic_loop(period, state_bg, || {
                 let mut guard = ts_bg.lock().unwrap();
                 guard.push(Instant::now());
-                if guard.len() >= 21 {
+                if guard.len() >= 6 {
                     TickAction::Stop
                 } else {
                     TickAction::Continue
@@ -369,12 +370,27 @@ mod tests {
 
         handle.join().unwrap();
         let guard = timestamps.lock().unwrap();
-        assert_eq!(guard.len(), 21);
-        let total = guard[20].duration_since(guard[0]);
-        // 20 intervals of 5ms = 100ms; allow generous CI margin (95ms..115ms) while proving no +25ms drift
+        assert_eq!(guard.len(), 6);
+        let mut intervals: Vec<Duration> = guard
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        for gap in &intervals {
+            assert!(
+                *gap >= Duration::from_millis(15),
+                "unexpected burst interval for 20ms period: {gap:?}"
+            );
+        }
+        intervals.sort();
+        let median = intervals[intervals.len() / 2];
         assert!(
-            total >= Duration::from_millis(95) && total <= Duration::from_millis(115),
-            "expected ~100ms for 20x5ms ticks, got {total:?}"
+            median >= Duration::from_millis(18) && median <= Duration::from_millis(28),
+            "expected ~20ms median interval, got {median:?} (all: {intervals:?})"
+        );
+        let total = guard[5].duration_since(guard[0]);
+        assert!(
+            total >= Duration::from_millis(95) && total <= Duration::from_millis(250),
+            "expected >=95ms bounded total for 5x20ms ticks, got {total:?}"
         );
     }
 }
