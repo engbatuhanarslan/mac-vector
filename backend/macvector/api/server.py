@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from ..automation.runner import validate_script
 from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
 from ..project import Project
@@ -50,6 +51,9 @@ from ..models import (
     LoggingTriggerConfig,
     ReplayStartRequest,
     SampleDbcLoadRequest,
+    ScriptRunRequest,
+    ScriptSaveRequest,
+    ScriptValidateRequest,
     SignalUpdatePayload,
     TrafficAnalysisRequest,
     TransmitRequest,
@@ -210,16 +214,18 @@ def _evaluate_registered_vss_mappings(
     return MappingResult(samples=samples, issues=issues)
 
 
-def _resolve_default_paths() -> tuple[Path, Path, Path | None]:
+def _resolve_default_paths() -> tuple[Path, Path, Path, Path | None]:
     repo_root = Path(__file__).resolve().parents[3]
     env_sample = os.environ.get("MACVECTOR_SAMPLE_DBC_DIR")
     env_rec = os.environ.get("MACVECTOR_RECORDINGS_DIR")
+    env_scripts = os.environ.get("MACVECTOR_SCRIPTS_DIR")
     env_static = os.environ.get("MACVECTOR_STATIC_DIR")
 
     sample_dir = Path(env_sample) if env_sample else (repo_root / "sample_dbc")
     rec_dir = Path(env_rec) if env_rec else (repo_root / "recordings")
+    scripts_dir = Path(env_scripts) if env_scripts else (rec_dir.parent / "automation_scripts")
     static_dir = Path(env_static) if env_static else (repo_root / "frontend" / "dist")
-    return sample_dir, rec_dir, (static_dir if static_dir.exists() else None)
+    return sample_dir, rec_dir, scripts_dir, (static_dir if static_dir.exists() else None)
 
 
 def create_app(
@@ -227,11 +233,19 @@ def create_app(
     recordings_dir: Path | None = None,
     static_dir: Path | None = None,
     auto_start_measurement: bool = False,
+    scripts_dir: Path | None = None,
 ) -> FastAPI:
-    def_sample, def_rec, def_static = _resolve_default_paths()
+    def_sample, def_rec, def_scripts, def_static = _resolve_default_paths()
+    resolved_rec = recordings_dir or def_rec
+    resolved_scripts = (
+        scripts_dir
+        if scripts_dir is not None
+        else (resolved_rec.parent / "automation_scripts" if recordings_dir is not None else def_scripts)
+    )
     coordinator = WorkspaceSessionCoordinator(
         sample_dbc_dir=sample_dbc_dir or def_sample,
-        recordings_dir=recordings_dir or def_rec,
+        recordings_dir=resolved_rec,
+        scripts_dir=resolved_scripts,
     )
     resolved_static = static_dir if static_dir is not None else def_static
     started_at = time.time()
@@ -874,6 +888,55 @@ def create_app(
             pgn=pgn if isinstance(pgn, int) and not isinstance(pgn, bool) else None,
         )
         return result.model_dump()
+
+    # ---------------- Read-Only Python Automation Scripts ----------------
+
+    @app.get("/api/scripts")
+    async def list_scripts() -> dict[str, Any]:
+        return {
+            "scripts": coordinator.script_store.list_scripts(),
+            "templates": coordinator.script_store.list_templates(),
+        }
+
+    @app.post("/api/scripts/validate")
+    async def validate_automation_script(req: ScriptValidateRequest) -> dict[str, Any]:
+        return validate_script(req.code)
+
+    @app.post("/api/scripts/run")
+    async def run_automation_script_endpoint(req: ScriptRunRequest) -> dict[str, Any]:
+        ctx = coordinator.build_read_only_script_context(log_filename=req.log_filename)
+        return await asyncio.to_thread(
+            coordinator.run_automation_script,
+            code=req.code,
+            timeout_s=req.timeout_s,
+            context=ctx,
+        )
+
+    @app.get("/api/scripts/{name}")
+    async def get_script(name: str) -> dict[str, Any]:
+        try:
+            return coordinator.script_store.read_script(name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/scripts/{name}")
+    async def save_script(name: str, req: ScriptSaveRequest) -> dict[str, Any]:
+        try:
+            return coordinator.script_store.save_script(name, req.code)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/scripts/{name}")
+    async def delete_script(name: str) -> dict[str, Any]:
+        try:
+            coordinator.script_store.delete_script(name)
+            return {"deleted": True, "name": name}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---------------- Real-Time Batched WebSocket Stream ----------------
 

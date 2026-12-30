@@ -553,3 +553,70 @@ export interface VssCatalogSnapshot {
   signal_count: number;
   roots: VssTreeNode[];
 }
+
+export interface AutomationScriptSummary {
+  name: string;
+  size_bytes: number;
+  updated_at: number;
+}
+
+export interface AutomationScriptTemplate {
+  name: string;
+  title: string;
+  description: string;
+  code: string;
+}
+
+export interface AutomationScriptDetail {
+  name: string;
+  code: string;
+  size_bytes: number;
+  updated_at: number;
+}
+
+export interface AutomationScriptListResponse {
+  scripts: AutomationScriptSummary[];
+  templates: AutomationScriptTemplate[];
+}
+
+export interface ScriptDiagnostic {
+  line: number;
+  col: number;
+  kind: 'syntax' | 'policy';
+  message: string;
+}
+
+export interface ScriptValidateResponse {
+  valid: boolean;
+  errors: ScriptDiagnostic[];
+}
+
+export type ScriptRunStatus =
+  | 'ok'
+  | 'syntax_error'
+  | 'policy_error'
+  | 'runtime_error'
+  | 'timeout';
+
+export interface ScriptMetric {
+  name: string;
+  value: number | string;
+  unit: string;
+}
+
+export interface ScriptAlert {
+  severity: 'info' | 'warn' | 'error';
+  message: string;
+}
+
+export interface ScriptRunResponse {
+  status: ScriptRunStatus;
+  duration_ms: number;
+  stdout: string;
+  truncated: boolean;
+  metrics: ScriptMetric[];
+  alerts: ScriptAlert[];
+  error: string | null;
+  error_line: number | null;
+  diagnostics: ScriptDiagnostic[];
+}

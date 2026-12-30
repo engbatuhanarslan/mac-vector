@@ -6,6 +6,7 @@ import { dbcSources, mappingError, type DbcVssMapping } from './components/vssMa
 import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
+import { ScriptEditorPanel } from './components/ScriptEditorPanel';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
 import { PdfReportDialog } from './components/PdfReportDialog';
 import {
@@ -1260,6 +1261,9 @@ export const App: React.FC = () => {
       } else if (meta && e.key === '6') {
         e.preventDefault();
         setActiveTab('dashboard');
+      } else if (meta && e.key === '7') {
+        e.preventDefault();
+        setActiveTab('scripts');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1793,6 +1797,8 @@ export const App: React.FC = () => {
             onOpenBusConfig={() => setActiveTab('bus_config')}
           />
         )}
+
+        {activeTab === 'scripts' && <ScriptEditorPanel />}
 
         {activeTab === 'statistics' && (
           <BusStatistics

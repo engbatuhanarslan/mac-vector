@@ -265,3 +265,10 @@ export const IconFileText: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="M16 13H8M16 17H8M10 9H8" />
   </svg>
 );
+
+export const IconCode: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...svgProps(size, className)}>
+    <polyline points="16 18 22 12 16 6" />
+    <polyline points="8 6 2 12 8 18" />
+  </svg>
+);

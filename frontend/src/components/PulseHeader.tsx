@@ -42,6 +42,10 @@ const VIEW_META: Record<WorkspaceTab, { title: string; subtitle: string }> = {
     title: 'Transmit & Logging',
     subtitle: 'Interactive CAN TX generator, recording & offline replay',
   },
+  scripts: {
+    title: 'Scripts',
+    subtitle: 'Read-only Python automation sandbox for bus & log analysis (no CAN TX)',
+  },
   statistics: {
     title: 'Bus Statistics',
     subtitle: 'Throughput, estimated bus load, timing alerts & errors',

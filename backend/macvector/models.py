@@ -227,3 +227,17 @@ class DbcTextUploadRequest(BaseModel):
 class SampleDbcLoadRequest(BaseModel):
     sample_name: Literal["powertrain_ev", "j1939_heavy_duty"]
     bind_channel: str | None = None
+
+
+class ScriptSaveRequest(BaseModel):
+    code: str
+
+
+class ScriptValidateRequest(BaseModel):
+    code: str
+
+
+class ScriptRunRequest(BaseModel):
+    code: str
+    timeout_s: float = Field(default=5.0, ge=0.5, le=15.0)
+    log_filename: str | None = None
