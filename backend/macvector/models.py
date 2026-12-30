@@ -181,6 +181,16 @@ class LoggingCompareRequest(BaseModel):
     files: list[str]
 
 
+class UdsLogInspectRequest(BaseModel):
+    filename: str
+    channel: str = "CAN1"
+    request_id: int
+    response_id: int
+    is_extended: bool = False
+    max_frames: int = Field(default=500_000, ge=1, le=2_000_000)
+    max_records: int = Field(default=1_000, ge=1, le=5_000)
+
+
 class ReplayStartRequest(BaseModel):
     filename: str
     channel_override: str | None = None

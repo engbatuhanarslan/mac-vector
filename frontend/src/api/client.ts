@@ -15,6 +15,8 @@ import type {
   TransmitJobInfo,
   TransmitMessageDefinition,
   TransmitMessagePayload,
+  UdsLogInspectRequest,
+  UdsLogInspectResponse,
 } from '../types';
 
 declare global {
@@ -168,6 +170,11 @@ export const api = {
     apiJson<LogCompareResponse>('/api/logging/compare', {
       method: 'POST',
       body: JSON.stringify({ files }),
+    }),
+  inspectUdsLog: (payload: UdsLogInspectRequest) =>
+    apiJson<UdsLogInspectResponse>('/api/logging/uds/inspect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   startReplay: (filename: string, speed = 1.0, channelOverride?: string) =>
     apiJson<{ active: boolean; filename: string; total_frames: number }>('/api/replay/start', {
