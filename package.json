@@ -13,7 +13,9 @@
     "prestart": "npm run build:frontend",
     "start": "electron .",
     "pack:mac:dir": "electron-builder --mac dir --x64 --arm64",
-    "dist:mac": "electron-builder --mac dmg zip --x64 --arm64"
+    "dist:mac": "electron-builder --mac dmg zip --x64 --arm64",
+    "test:electron": "node --test electron/*.test.cjs",
+    "generate:update-manifest": "node scripts/generate_update_manifest.cjs"
   },
   "build": {
     "appId": "com.macvector.automotive.analyzer",
@@ -54,7 +56,6 @@
       "gatekeeperAssess": false,
       "entitlements": "electron/entitlements.mac.plist",
       "entitlementsInherit": "electron/entitlements.mac.plist",
-      "identity": null,
       "target": [
         {
           "target": "dir",
@@ -62,6 +63,10 @@
         },
         {
           "target": "dmg",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "zip",
           "arch": ["arm64", "x64"]
         }
       ],

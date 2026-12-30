@@ -3,6 +3,7 @@ name: Build macOS .app & .dmg (Apple Silicon & Intel)
 on:
   push:
     branches: [main, "feat/**", "feature/**"]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -37,6 +38,9 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Run Electron Unit Tests
+        run: node --test electron/*.test.cjs
+
       - name: Run Backend pytest Suite
         run: |
           python3 -m venv backend/.venv
@@ -59,17 +63,22 @@ jobs:
             backend/tests/test_{api_flow,cyclic_tx_status,pcan_diagnostics_tx,rust_phase3_ws_tx}.py
           (cd frontend && npm ci && PYTHONPATH="$RUNNER_TEMP/native" node --test --test-concurrency=1 tests/*.test.mjs)
 
-      - name: Build Standalone MacVector.app and .dmg (${{ matrix.arch }})
+      - name: Build Standalone MacVector.app, .dmg & Update Archive (${{ matrix.arch }})
         env:
           MACVECTOR_ARCH: ${{ matrix.arch }}
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           chmod +x scripts/build_macos_app.sh
           ./scripts/build_macos_app.sh
 
-      - name: Verify packaged app and engine architectures
+      - name: Verify packaged app, engine architectures, and update manifest
         env:
           EXPECTED_ARCH: ${{ matrix.macho_arch }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           for contents in release/mac*/MacVector.app/Contents; do
@@ -78,6 +87,17 @@ jobs:
               lipo "$binary" -verify_arch "$EXPECTED_ARCH"
             done
           done
+          node -e '
+            const fs = require("node:fs");
+            const { parseUpdateManifestYaml } = require("./electron/updater.cjs");
+            const arch = process.env.TARGET_ARCH;
+            const manifestPath = `release/latest-mac-${arch}.yml`;
+            const parsed = parseUpdateManifestYaml(fs.readFileSync(manifestPath, "utf8"));
+            if (parsed.arch !== arch) {
+              throw new Error(`Manifest arch mismatch: ${parsed.arch} != ${arch}`);
+            }
+            console.log("Verified manifest:", manifestPath, parsed.version, parsed.arch, parsed.size);
+          '
 
       # Raw downloads lose Finder metadata. Keep the raw DMG and offer a
       # companion archive for extraction with Archive Utility or ditto.
@@ -94,3 +114,5 @@ jobs:
           path: |
             release/*.dmg
             release/*.zip
+            release/latest-mac*.yml
+            release/SHA512SUMS*.txt

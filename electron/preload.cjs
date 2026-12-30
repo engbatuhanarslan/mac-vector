@@ -9,6 +9,13 @@ contextBridge.exposeInMainWorld('macvectorDesktop', {
     ipcRenderer.invoke('dialog:save-dbc', { defaultFilename, content }),
   saveSignalExport: (defaultFilename, bytes) =>
     ipcRenderer.invoke('dialog:save-signal-export', { defaultFilename, bytes }),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  getUpdateState: () => ipcRenderer.invoke('updater:get-state'),
+  onUpdateState: (callback) => {
+    const handler = (_event, state) => callback(state);
+    ipcRenderer.on('updater:state', handler);
+    return () => ipcRenderer.removeListener('updater:state', handler);
+  },
   onMenuCommand: (callback) => {
     const handler = (_event, command) => callback(command);
     ipcRenderer.on('menu:command', handler);
