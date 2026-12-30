@@ -59,7 +59,7 @@ jobs:
           for contents in release/mac*/MacVector.app/Contents; do
             for binary in "$contents/MacOS/MacVector" "$contents/Resources/backend/macvector-engine/macvector-engine"; do
               echo "Checking $binary for $EXPECTED_ARCH"
-              lipo -verify_arch "$EXPECTED_ARCH" "$binary"
+              lipo "$binary" -verify_arch "$EXPECTED_ARCH"
             done
           done
 
