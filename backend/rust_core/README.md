@@ -118,3 +118,42 @@ keeping the earliest minimum and latest maximum in sample order. Final points
 are sorted by elapsed time. This preserves global peaks but can omit smaller
 local features in the same bucket. The log's `truncated` flag means series
 or samples were omitted. Crossing 50,000 input frames alone does not set it.
+
+## WebSocket batch packaging (`/ws/stream`)
+
+With `MACVECTOR_USE_RUST=1`, `serialize_ws_frame(...)` serializes each emitted
+frame once via `serde_json` whenever WebSocket subscribers are connected, and
+`pack_ws_batch(msg_type, server_time, stats, frames)` assembles the complete
+UTF-8 JSON envelope (`snapshot` or `frame_batch`) in a single pass for
+`await ws.send_text(...)` without per-frame Pydantic `.model_dump()` loops.
+Exact `CanFrameRecord` / `J1939FrameInfo` / `DecodedSignalValue` wire schemas
+and `int` vs `float` types are preserved; non-finite floats (`NaN`, `Inf`) are
+sanitized to `null` so invalid JSON is never emitted. `coordinator.subscribe()`
+remains unchanged for callers expecting `CanFrameRecord` instances. With
+`MACVECTOR_USE_RUST=0` or a missing/older extension, `/ws/stream` falls back
+cleanly to Python JSON serialization.
+
+## High-priority periodic TX scheduler
+
+With `MACVECTOR_USE_RUST=1`, cyclic transmit jobs run on a dedicated Rust OS
+thread (`PeriodicTxJob`) rather than `asyncio.sleep(...)`:
+
+- On macOS, the TX thread requests `QOS_CLASS_USER_INTERACTIVE` via
+  `libc::pthread_set_qos_class_self_np`.
+- Scheduling is monotonic deadline-aligned (`Instant`) for zero cumulative
+  period drift; on severe overrun or near-boundary late wakeups, slots closer
+  than `period / 2` are skipped to stay phase-aligned without burst-flooding
+  the CAN bus.
+- Waiting uses `Condvar::wait_timeout` until ~1.5 ms before the deadline,
+  followed by a bounded yield/spin finish (GIL released during all waits).
+- Wire-level `bus.send(msg)` runs directly from the TX thread (guarded by a
+  per-transport `RLock` against concurrent `disconnect()`), while frame
+  processing, bus monitoring, and PCAN loss handling are dispatched back to
+  the asyncio event loop via `call_soon_threadsafe`.
+- `cancel()` wakes sleeping jobs immediately (e.g. on bus-off or PCAN loss);
+  `stop()` releases the GIL while joining the thread so zero additional
+  `bus.send` calls can occur after stop returns.
+- Transient error backoff (`0.1s`, `0.25s`, `0.5s`, clamped to `>= period_ms`),
+  3-failure stop limit, 1-attempt hard-failure stop, and `listen_only` guards
+  match the Python fallback (`MACVECTOR_USE_RUST=0`). Minimum native period is
+  1 ms (coordinator enforces `>= 5 ms`).

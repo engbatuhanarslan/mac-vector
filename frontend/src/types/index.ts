@@ -41,9 +41,13 @@ export interface EngineStatusSnapshot {
   recording: boolean;
   recording_file?: string | null;
   recording_frames?: number;
+  recording_written?: number;
+  recording_dropped?: number;
+  recording_error?: string | null;
   replaying: boolean;
   replay_file?: string | null;
   replay_progress?: string;
+  replay_error?: string | null;
   channels: Record<string, ChannelStats>;
 }
 

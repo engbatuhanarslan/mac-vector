@@ -817,39 +817,25 @@ def create_app(
     @app.websocket("/ws/stream")
     async def websocket_stream(ws: WebSocket) -> None:
         await ws.accept()
-        queue = coordinator.subscribe()
+        queue = coordinator.subscribe_ws()
         try:
             # Send initial snapshot immediately
-            await ws.send_json(
-                {
-                    "type": "snapshot",
-                    "server_time": time.time(),
-                    "stats": coordinator.get_status_snapshot(),
-                    "frames": [f.model_dump() for f in coordinator.get_recent_frames(limit=150)],
-                }
-            )
+            await ws.send_text(coordinator.build_ws_snapshot_json(limit=150))
             while True:
                 await asyncio.sleep(0.030)  # ~33 Hz batched push for silky 60 FPS UI
                 batch = []
                 while not queue.empty() and len(batch) < 250:
                     try:
-                        batch.append(queue.get_nowait().model_dump())
+                        batch.append(queue.get_nowait())
                     except asyncio.QueueEmpty:
                         break
-                await ws.send_json(
-                    {
-                        "type": "frame_batch",
-                        "server_time": time.time(),
-                        "stats": coordinator.get_status_snapshot(),
-                        "frames": batch,
-                    }
-                )
+                await ws.send_text(coordinator.build_ws_packet_json("frame_batch", batch))
         except WebSocketDisconnect:
             pass
         except Exception:
             pass
         finally:
-            coordinator.unsubscribe(queue)
+            coordinator.unsubscribe_ws(queue)
 
     if resolved_static is not None and resolved_static.exists():
         app.mount("/", StaticFiles(directory=str(resolved_static), html=True), name="static")

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiBase, getWsUrl } from './api/client';
 import { BusStatistics, timingAlerts, useBusStatistics } from './components/BusStatistics';
-import { appendMappedFrame, vssPlot } from './components/vssPlot';
+import { vssPlot } from './components/vssPlot';
 import { dbcSources, mappingError, type DbcVssMapping } from './components/vssMapping';
 import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
@@ -84,22 +84,24 @@ import {
   type ActiveCatalogSignal,
   type ActiveSignalTrackerEntry,
 } from './utils/activeSignalCatalog';
+import type { DerivedSignalDefinition } from './utils/derivedSignals';
 import {
-  computeDerivedSeriesFromBuffers,
-  evaluateIncomingBatchDerivedAlarmValues,
-  extractFreshDerivedAlarmValues,
-  type DerivedSignalDefinition,
-} from './utils/derivedSignals';
-import {
-  collectValidAlarmSamplesFromFrames,
   evaluateSignalLimits,
   playWarningTone,
   type SignalLimitRule,
   type SignalLimitState,
 } from './utils/signalLimits';
+import {
+  appendScrollFramesBuffer,
+  areEngineStatusesEqual,
+  hasVisibleLimitStateChanged,
+  ingestFrameBatchSignals,
+  MAX_SCROLL_BUFFER,
+  MAX_SIGNAL_SAMPLES,
+  parseStreamWsPacket,
+  updateOverwriteMapBatch,
+} from './utils/streamIngestion';
 
-const MAX_SCROLL_BUFFER = 3000;
-const MAX_SIGNAL_SAMPLES = 3600;
 const CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS = 500;
 
 export const App: React.FC = () => {
@@ -790,181 +792,41 @@ export const App: React.FC = () => {
     ) => {
       if (!incoming.length) return;
 
-      setScrollFrames((prev) => {
-        const combined = prev.concat(incoming);
-        return combined.length > MAX_SCROLL_BUFFER
-          ? combined.slice(combined.length - MAX_SCROLL_BUFFER)
-          : combined;
+      setScrollFrames((prev) =>
+        appendScrollFramesBuffer(prev, incoming, MAX_SCROLL_BUFFER)
+      );
+
+      setOverwriteMap((prev) => updateOverwriteMapBatch(prev, incoming));
+
+      const { validAlarmBatches } = ingestFrameBatchSignals({
+        incoming,
+        signalBuffers: signalBuffersRef.current,
+        mappedPlots: mappedPlots.current,
+        derivedSignals: derivedSignalsRef.current,
+        limitRules: limitRulesRef.current,
+        packetType,
+        maxSignalSamples: MAX_SIGNAL_SAMPLES,
       });
-
-      setOverwriteMap((prev) => {
-        const next = new Map(prev);
-        for (const f of incoming) {
-          const groupId = f.j1939 ? `PGN_${f.j1939.pgn}_SA_${f.j1939.sa}` : f.id_hex;
-          const key = `${f.channel}:${f.direction}:${groupId}`;
-          const existing = next.get(key);
-
-          if (!existing) {
-            next.set(key, {
-              key,
-              frame: f,
-              count: 1,
-              firstRelTime: f.rel_time,
-              lastCycleMs: null,
-              avgCycleMs: null,
-              minCycleMs: null,
-              maxCycleMs: null,
-              changedByteMask: [],
-            });
-            continue;
-          }
-
-          const rawDeltaMs = (f.timestamp - existing.frame.timestamp) * 1000;
-          const cycleMs =
-            rawDeltaMs > 0.05 ? rawDeltaMs : f.dt > 0 ? f.dt * 1000 : null;
-
-          const avgCycleMs =
-            cycleMs !== null
-              ? existing.avgCycleMs !== null
-                ? existing.avgCycleMs * 0.75 + cycleMs * 0.25
-                : cycleMs
-              : existing.avgCycleMs;
-          const minCycleMs =
-            cycleMs !== null
-              ? existing.minCycleMs !== null
-                ? Math.min(existing.minCycleMs, cycleMs)
-                : cycleMs
-              : existing.minCycleMs;
-          const maxCycleMs =
-            cycleMs !== null
-              ? existing.maxCycleMs !== null
-                ? Math.max(existing.maxCycleMs, cycleMs)
-                : cycleMs
-              : existing.maxCycleMs;
-
-          const prevBytes = existing.frame.data_hex.trim()
-            ? existing.frame.data_hex.trim().split(/\s+/)
-            : [];
-          const currBytes = f.data_hex.trim() ? f.data_hex.trim().split(/\s+/) : [];
-          const changedByteMask = currBytes.map((b, idx) => prevBytes[idx] !== b);
-
-          next.set(key, {
-            key,
-            frame: f,
-            count: existing.count + 1,
-            firstRelTime: existing.firstRelTime,
-            lastCycleMs: cycleMs ?? existing.lastCycleMs,
-            avgCycleMs,
-            minCycleMs,
-            maxCycleMs,
-            changedByteMask,
-          });
-        }
-        return next;
-      });
-
-      const touchedKeys = new Set<string>();
-      const validAlarmBatches = collectValidAlarmSamplesFromFrames(incoming, packetType);
-
-      // Snapshot pre-batch operand history for any active derived signals so incoming frames can be
-      // evaluated sequentially across buffer rollovers and duplicate timestamps without stale reprocessing.
-      const preBatchDerivedOperands =
-        packetType !== 'snapshot' && derivedSignalsRef.current.length > 0
-          ? new Map<string, { ptsA: SignalSamplePoint[]; ptsB: SignalSamplePoint[] }>(
-              derivedSignalsRef.current.map((def) => [
-                def.id,
-                {
-                  ptsA: [...(signalBuffersRef.current.get(def.operandAKey) || [])],
-                  ptsB: [...(signalBuffersRef.current.get(def.operandBKey) || [])],
-                },
-              ])
-            )
-          : null;
-
-      for (const f of incoming) {
-        if (f.is_error || f.is_remote) continue;
-        for (const plot of mappedPlots.current.values()) {
-          appendMappedFrame(plot, f, signalBuffersRef.current, MAX_SIGNAL_SAMPLES);
-        }
-        const msgPart = f.message_name || f.id_hex;
-        for (const [sigName, sigVal] of Object.entries(f.signals)) {
-          if (typeof sigVal.value !== 'number' || !Number.isFinite(sigVal.value)) continue;
-          const key = `${f.channel}.${msgPart}.${sigName}`;
-          let buf = signalBuffersRef.current.get(key);
-          if (!buf) {
-            buf = [];
-            signalBuffersRef.current.set(key, buf);
-          }
-          buf.push({ t: f.rel_time, v: sigVal.value });
-          if (buf.length > MAX_SIGNAL_SAMPLES) {
-            buf.splice(0, buf.length - MAX_SIGNAL_SAMPLES);
-          }
-          touchedKeys.add(key);
-        }
-      }
-
-      if (derivedSignalsRef.current.length > 0 && touchedKeys.size > 0) {
-        for (const def of derivedSignalsRef.current) {
-          if (touchedKeys.has(def.operandAKey) || touchedKeys.has(def.operandBKey)) {
-            const prevSeries = signalBuffersRef.current.get(def.key);
-            const ptsA = signalBuffersRef.current.get(def.operandAKey) || [];
-            const ptsB = signalBuffersRef.current.get(def.operandBKey) || [];
-            const nextSeries = computeDerivedSeriesFromBuffers(
-              def,
-              ptsA,
-              ptsB,
-              MAX_SIGNAL_SAMPLES
-            );
-            signalBuffersRef.current.set(def.key, nextSeries);
-            if (packetType !== 'snapshot') {
-              const preOps = preBatchDerivedOperands?.get(def.id);
-              const sequentialBatchValues = preOps
-                ? evaluateIncomingBatchDerivedAlarmValues(
-                    def,
-                    preOps.ptsA,
-                    preOps.ptsB,
-                    incoming
-                  )
-                : [];
-              const freshSeriesDelta = extractFreshDerivedAlarmValues(prevSeries, nextSeries);
-              const alarmSamples =
-                sequentialBatchValues.length >= freshSeriesDelta.length
-                  ? sequentialBatchValues
-                  : freshSeriesDelta;
-              if (alarmSamples.length > 0) {
-                validAlarmBatches.set(def.key, alarmSamples);
-              }
-            }
-          }
-        }
-      }
 
       // Evaluate workspace-wide signal limit rules across EVERY valid sample in the incoming batch
       // (ignores historical snapshots, RTR, and error frames; works across all tabs and while Graphics is paused)
       if (packetType !== 'snapshot' && validAlarmBatches.size > 0) {
-        const rules = limitRulesRef.current;
-        let anyMonitoredInBatch = false;
-        for (const key of validAlarmBatches.keys()) {
-          if (rules[key]?.enabled) {
-            anyMonitoredInBatch = true;
-            break;
-          }
-        }
-        if (anyMonitoredInBatch) {
-          const evalRes = evaluateSignalLimits({
-            rules,
-            sampleBatches: validAlarmBatches,
-            prevStates: limitStatesRef.current,
-            nowMs: Date.now(),
-            muted: alarmsMutedRef.current,
-            lastBeepAtMs: lastBeepAtMsRef.current,
-          });
-          limitStatesRef.current = evalRes.states;
-          lastBeepAtMsRef.current = evalRes.nextLastBeepAtMs;
+        const prevStates = limitStatesRef.current;
+        const evalRes = evaluateSignalLimits({
+          rules: limitRulesRef.current,
+          sampleBatches: validAlarmBatches,
+          prevStates,
+          nowMs: Date.now(),
+          muted: alarmsMutedRef.current,
+          lastBeepAtMs: lastBeepAtMsRef.current,
+        });
+        limitStatesRef.current = evalRes.states;
+        lastBeepAtMsRef.current = evalRes.nextLastBeepAtMs;
+        if (hasVisibleLimitStateChanged(prevStates, evalRes.states)) {
           setLimitStates(evalRes.states);
-          if (evalRes.shouldPlaySound) {
-            playWarningTone();
-          }
+        }
+        if (evalRes.shouldPlaySound) {
+          playWarningTone();
         }
       }
 
@@ -1060,21 +922,15 @@ export const App: React.FC = () => {
         }
       };
       ws.onmessage = (evt) => {
-        try {
-          const payload = JSON.parse(evt.data) as {
-            type: string;
-            stats?: EngineStatusSnapshot;
-            frames?: CanFrameRecord[];
-          };
-          if (payload.stats) {
-            statusRef.current = payload.stats;
-            setStatus(payload.stats);
-          }
-          if (payload.frames && payload.frames.length > 0) {
-            ingestFrames(payload.frames, payload.type, payload.stats);
-          }
-        } catch {
-          // ignore malformed packet
+        const packet = parseStreamWsPacket(evt.data);
+        if (!packet) return;
+
+        if (packet.stats && !areEngineStatusesEqual(statusRef.current, packet.stats)) {
+          statusRef.current = packet.stats;
+          setStatus(packet.stats);
+        }
+        if (packet.frames.length > 0) {
+          ingestFrames(packet.frames, packet.type, packet.stats);
         }
       };
       ws.onclose = () => {
@@ -1419,12 +1275,12 @@ export const App: React.FC = () => {
     };
   }, [handleToggleMeasurement, handleClearBuffers, handleOpenDbcShortcut, sidebarCollapsed]);
 
-  const activeLimitAlertCount = useMemo(
+  const visibleWorkspaceAlerts = useMemo(
     () =>
-      Object.values(limitStates).filter((st) => st.breached || st.transientBreach)
-        .length,
+      Object.values(limitStates).filter((st) => st.breached || st.transientBreach),
     [limitStates]
   );
+  const activeLimitAlertCount = visibleWorkspaceAlerts.length;
 
   const errorFrameCount = useMemo(() => {
     let total = 0;
@@ -1618,9 +1474,6 @@ export const App: React.FC = () => {
 
         <main key={projectEpoch} className="workspace-main">
         {(() => {
-          const visibleWorkspaceAlerts = Object.values(limitStates).filter(
-            (st) => st.breached || st.transientBreach
-          );
           const graphicsVisible =
             activeTab === 'graphics' || activeTab === 'split_trace_graphics';
           if (graphicsVisible || visibleWorkspaceAlerts.length === 0) return null;
