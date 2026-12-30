@@ -46,6 +46,10 @@ const VIEW_META: Record<WorkspaceTab, { title: string; subtitle: string }> = {
     title: 'Bus Statistics',
     subtitle: 'Throughput, estimated bus load, timing alerts & errors',
   },
+  ets2: {
+    title: 'ETS2 Telemetry',
+    subtitle: 'Read-only live speed & engine RPM via local Unix socket',
+  },
   bus_config: {
     title: 'Bus & Hardware Config',
     subtitle: 'Interfaces, bitrates, DBC bindings & channel diagnostics',

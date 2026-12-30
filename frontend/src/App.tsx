@@ -7,6 +7,7 @@ import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
+import { Ets2TelemetryPanel } from './components/Ets2TelemetryPanel';
 import { PdfReportDialog } from './components/PdfReportDialog';
 import {
   GraphicsWindow,
@@ -1260,6 +1261,9 @@ export const App: React.FC = () => {
       } else if (meta && e.key === '6') {
         e.preventDefault();
         setActiveTab('dashboard');
+      } else if (meta && e.key === '8') {
+        e.preventDefault();
+        setActiveTab('ets2');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1802,6 +1806,8 @@ export const App: React.FC = () => {
             uniqueIds={overwriteMap.size}
           />
         )}
+
+        {activeTab === 'ets2' && <Ets2TelemetryPanel isVisible />}
 
         {activeTab === 'bus_config' && (
           <BusConfigPanel

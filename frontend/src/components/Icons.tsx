@@ -265,3 +265,11 @@ export const IconFileText: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="M16 13H8M16 17H8M10 9H8" />
   </svg>
 );
+
+export const IconGauge: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...svgProps(size, className)}>
+    <path d="m12 14 4-4" />
+    <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+    <circle cx="12" cy="14" r="1.2" />
+  </svg>
+);
