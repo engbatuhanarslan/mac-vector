@@ -7,6 +7,7 @@ import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
+import { PdfReportDialog } from './components/PdfReportDialog';
 import {
   GraphicsWindow,
   type PlottedSignalConfig,
@@ -113,6 +114,7 @@ export const App: React.FC = () => {
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
     loadCollapsedFlag(RAIL_COLLAPSED_KEY)
   );
+  const [pdfReportOpen, setPdfReportOpen] = useState<boolean>(false);
   const [activity, setActivity] = useState<ActivityEvent[]>(() => [
     {
       id: 'init-ready',
@@ -1362,6 +1364,12 @@ export const App: React.FC = () => {
       }`}
     >
       <ConnectionLossDialog status={status} wsConnected={wsConnected} />
+      <PdfReportDialog
+        open={pdfReportOpen}
+        onClose={() => setPdfReportOpen(false)}
+        channelOptions={Object.keys(channels)}
+        onReportSaved={(filename) => pushActivity('ok', `Exported PDF report: ${filename}`)}
+      />
       <input
         ref={shortcutDbcInputRef}
         id="input-shortcut-dbc-file"
@@ -1468,6 +1476,7 @@ export const App: React.FC = () => {
           alarmsMuted={alarmsMuted}
           onToggleAlarmsMuted={handleToggleAlarmsMuted}
           onOpenLimits={() => setActiveTab('graphics')}
+          onOpenPdfReport={() => setPdfReportOpen(true)}
           railCollapsed={railCollapsed}
           onToggleRail={handleToggleRail}
         />

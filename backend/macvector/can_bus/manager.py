@@ -22,12 +22,14 @@ from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
 from ..j1939.decoder import J1939TransportReassembler
 from ..logging_io.comparison import compare
+from ..logging_io.pdf_report import generate_pdf_report_from_log
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
 from ..models import (
     CanFrameRecord,
     ChannelConfig,
     ChannelStats,
     J1939FrameInfo,
+    LoggingPdfReportRequest,
     LoggingTriggerConfig,
     LoggingTriggerState,
     TransmitJobInfo,
@@ -1313,6 +1315,36 @@ class WorkspaceSessionCoordinator:
                 raise ValueError(f"Recording '{fname}' exceeds the 512 MiB comparison limit.")
             resolved_paths.append((fname, path))
         return compare(resolved_paths, active_dbc, active_bindings)
+
+    def generate_log_pdf_report(
+        self,
+        req: LoggingPdfReportRequest,
+        *,
+        channel_dbc_ids: dict[str, list[str]] | None = None,
+        dbc_engine: DbcEngine | None = None,
+    ) -> tuple[bytes, str]:
+        """Generate a passive, read-only multi-page PDF 1.4 analysis report for an offline recording."""
+        active_bindings = (
+            channel_dbc_ids
+            if channel_dbc_ids is not None
+            else {ch_id: list(cfg.dbc_ids) for ch_id, cfg in self.channels.items()}
+        )
+        active_dbc = dbc_engine if dbc_engine is not None else self.dbc_engine
+        path = self.logger.resolve_recording_path(req.filename)
+        return generate_pdf_report_from_log(
+            path,
+            filename=req.filename,
+            title=req.title,
+            notes=req.notes,
+            channel=req.channel,
+            bitrate=req.bitrate,
+            include_timeline=req.include_timeline,
+            include_top_ids=req.include_top_ids,
+            include_anomalies=req.include_anomalies,
+            max_frames=req.max_frames,
+            channel_dbc_ids=active_bindings,
+            dbc_engine=active_dbc,
+        )
 
     def export_project(self) -> Project:
         databases = [

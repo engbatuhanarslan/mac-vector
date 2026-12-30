@@ -334,6 +334,18 @@ export interface LogCompareRequest {
 export interface LogCompareResponse {
   logs: LogCompareEntry[];
 }
+
+export interface PdfReportRequest {
+  filename: string;
+  title?: string | null;
+  notes?: string | null;
+  channel?: string | null;
+  bitrate?: number | null;
+  include_timeline?: boolean;
+  include_top_ids?: boolean;
+  include_anomalies?: boolean;
+  max_frames?: number;
+}
 export interface VssTreeNode {
   path: string;
   name: string;
