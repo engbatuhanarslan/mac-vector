@@ -364,10 +364,33 @@ mod tests {
     }
 
     #[test]
+    fn deadlines_stay_on_grid_through_repeated_stalls() {
+        let start = Instant::now();
+        let period = Duration::from_millis(20);
+        let mut deadline = start;
+        // Include the half-period boundary and delays spanning multiple slots.
+        for delay_us in [0, 9_999, 10_000, 10_001, 47_591, 64_824]
+            .into_iter()
+            .cycle()
+            .take(1000)
+        {
+            let now = deadline + Duration::from_micros(delay_us);
+            let next = advance_deadline(deadline, period, now);
+            assert_eq!((next - start).as_nanos() % period.as_nanos(), 0);
+            assert!(next >= now + period / 2);
+            assert!(next - period < now + period / 2);
+            deadline = next;
+        }
+    }
+
+    #[test]
     fn periodic_timing_stays_accurate_and_drift_free() {
+        // A short scheduling stall on a shared runner can dominate five samples.
+        // Use a longer median while checking every gap and every five-tick block.
+        const INTERVALS: usize = 25;
         let state = Arc::new(StopState::new());
         let state_bg = Arc::clone(&state);
-        let timestamps = Arc::new(Mutex::new(Vec::<Instant>::with_capacity(8)));
+        let timestamps = Arc::new(Mutex::new(Vec::<Instant>::with_capacity(INTERVALS + 1)));
         let ts_bg = Arc::clone(&timestamps);
         let period = Duration::from_millis(20);
 
@@ -375,7 +398,7 @@ mod tests {
             run_periodic_loop(period, state_bg, || {
                 let mut guard = ts_bg.lock().unwrap();
                 guard.push(Instant::now());
-                if guard.len() >= 6 {
+                if guard.len() > INTERVALS {
                     TickAction::Stop
                 } else {
                     TickAction::Continue
@@ -385,7 +408,7 @@ mod tests {
 
         handle.join().unwrap();
         let guard = timestamps.lock().unwrap();
-        assert_eq!(guard.len(), 6);
+        assert_eq!(guard.len(), INTERVALS + 1);
         let mut intervals: Vec<Duration> = guard
             .windows(2)
             .map(|pair| pair[1].duration_since(pair[0]))
@@ -402,10 +425,12 @@ mod tests {
             median >= Duration::from_millis(18) && median <= Duration::from_millis(45),
             "expected bounded median interval for 20ms period, got {median:?} (all: {intervals:?})"
         );
-        let total = guard[5].duration_since(guard[0]);
-        assert!(
-            total >= Duration::from_millis(95) && total <= Duration::from_millis(500),
-            "expected >=95ms bounded total for 5x20ms ticks, got {total:?}"
-        );
+        for block in guard.windows(6).step_by(5) {
+            let total = block[5].duration_since(block[0]);
+            assert!(
+                total >= Duration::from_millis(95) && total <= Duration::from_millis(500),
+                "expected >=95ms bounded total for 5x20ms ticks, got {total:?}"
+            );
+        }
     }
 }
