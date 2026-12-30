@@ -20,6 +20,7 @@ from ..dbc.engine import DbcEngine
 from ..j1939.decoder import J1939TransportReassembler
 from ..logging_io.comparison import compare
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
+from ..logging_io.uds import DEFAULT_MAX_FRAMES, DEFAULT_MAX_RECORDS, inspect_uds_log
 from ..models import (
     CanFrameRecord,
     ChannelConfig,
@@ -1145,6 +1146,30 @@ class WorkspaceSessionCoordinator:
                 raise ValueError(f"Recording '{fname}' exceeds the 512 MiB comparison limit.")
             resolved_paths.append((fname, path))
         return compare(resolved_paths, active_dbc, active_bindings)
+
+    def inspect_uds_log(
+        self,
+        *,
+        filename: str,
+        channel: str,
+        request_id: int,
+        response_id: int,
+        is_extended: bool = False,
+        max_frames: int = DEFAULT_MAX_FRAMES,
+        max_records: int = DEFAULT_MAX_RECORDS,
+    ) -> dict[str, Any]:
+        """Passively decode classic CAN ISO-TP UDS records from a validated local log file."""
+        path = self.logger.resolve_recording_path(filename)
+        return inspect_uds_log(
+            path,
+            filename=path.name,
+            channel=channel,
+            request_id=request_id,
+            response_id=response_id,
+            is_extended=is_extended,
+            max_frames=max_frames,
+            max_records=max_records,
+        )
 
     def export_project(self) -> Project:
         databases = [

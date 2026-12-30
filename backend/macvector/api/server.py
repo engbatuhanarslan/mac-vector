@@ -52,6 +52,7 @@ from ..models import (
     SignalUpdatePayload,
     TransmitRequest,
     TxMessageDraft,
+    UdsLogInspectRequest,
 )
 
 
@@ -576,6 +577,24 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return Response(content=payload_json, media_type="application/json")
+
+    @app.post("/api/logging/uds/inspect")
+    async def inspect_uds_log_endpoint(req: UdsLogInspectRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                coordinator.inspect_uds_log,
+                filename=req.filename,
+                channel=req.channel,
+                request_id=req.request_id,
+                response_id=req.response_id,
+                is_extended=req.is_extended,
+                max_frames=req.max_frames,
+                max_records=req.max_records,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/replay/start")
     async def start_replay(req: ReplayStartRequest) -> dict[str, Any]:
