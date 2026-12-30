@@ -25,6 +25,10 @@ const VIEW_META: Record<WorkspaceTab, { title: string; subtitle: string }> = {
     title: 'Split: Trace + Graphics',
     subtitle: 'Synchronized frame stream and live waveform oscilloscope',
   },
+  dashboard: {
+    title: 'Signal Dashboard',
+    subtitle: 'Customizable live numeric signal cards with status & source identity',
+  },
   candb: {
     title: 'CANdb++ Studio',
     subtitle: 'DBC database viewer, 8×8 bit matrix & signal editor',

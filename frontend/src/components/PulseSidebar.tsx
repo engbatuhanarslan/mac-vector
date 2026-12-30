@@ -15,6 +15,7 @@ import {
   IconColumns,
   IconDatabase,
   IconEdit,
+  IconLayoutGrid,
   IconList,
   IconMoon,
   IconPanelLeftClose,
@@ -205,6 +206,13 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       label: 'Split: Trace + Graphics',
       shortcut: '⌘3',
       icon: <IconColumns size={15} />,
+    },
+    {
+      id: 'dashboard',
+      domId: 'tab-dashboard',
+      label: 'Signal Dashboard',
+      shortcut: '⌘6',
+      icon: <IconLayoutGrid size={15} />,
     },
     {
       id: 'candb',

@@ -9,6 +9,7 @@ import {
 export type WorkspaceTab =
   | 'trace'
   | 'graphics'
+  | 'dashboard'
   | 'candb'
   | 'vss'
   | 'transmit'
@@ -219,6 +220,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             title="Split Trace and Graphics View (Cmd+3)"
           >
             Split: Trace + Graphics <span className="kbd-hint">⌘3</span>
+          </button>
+          <button
+            id="tab-dashboard"
+            type="button"
+            className={`nav-tab ${activeTab === 'dashboard' ? 'active' : ''}`}
+            onClick={() => onSelectTab('dashboard')}
+            title="Live Signal Dashboard (Cmd+6)"
+          >
+            Signal Dashboard <span className="kbd-hint">⌘6</span>
           </button>
           <button
             id="tab-candb"
