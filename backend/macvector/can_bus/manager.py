@@ -18,6 +18,7 @@ import can
 
 from ..dbc.engine import DbcEngine
 from ..j1939.decoder import J1939TransportReassembler
+from ..logging_io.comparison import compare
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
 from ..models import (
     CanFrameRecord,
@@ -275,6 +276,8 @@ class PythonCanChannelTransport(BusTransport):
                         is_fd=bool(getattr(msg, "is_fd", False)),
                         is_remote=bool(msg.is_remote_frame),
                         is_error=bool(msg.is_error_frame),
+                        metadata={"bitrate_switch": bool(getattr(msg, "bitrate_switch", False)),
+                                  "error_state_indicator": bool(getattr(msg, "error_state_indicator", False))},
                     )
                 )
 
@@ -758,6 +761,10 @@ class WorkspaceSessionCoordinator:
             "recording": self.logger.status.active,
             "recording_file": self.logger.status.filename,
             "recording_frames": self.logger.status.frame_count,
+            "recording_written": self.logger.status.written_frames,
+            "recording_dropped": self.logger.status.dropped_frames,
+            "recording_error": self.logger.status.error,
+            "replay_error": self.replayer.status.error,
             "replaying": self.replayer.status.active,
             "replay_file": self.replayer.status.filename,
             "replay_progress": f"{self.replayer.status.replayed_frames}/{self.replayer.status.total_frames}",
@@ -809,6 +816,8 @@ class WorkspaceSessionCoordinator:
                 payload=bytes(item["data"]),
                 is_extended=bool(item.get("is_extended", False)),
                 is_fd=bool(item.get("is_fd", False)),
+                is_remote=bool(item.get("is_remote", False)),
+                is_error=bool(item.get("is_error", False)),
             ),
             record_to_logger=False,
             is_live=False,
@@ -858,6 +867,8 @@ class WorkspaceSessionCoordinator:
                 is_fd=evt.is_fd,
                 is_remote=evt.is_remote,
                 is_error=evt.is_error,
+                bitrate_switch=bool((evt.metadata or {}).get("bitrate_switch")),
+                error_state_indicator=bool((evt.metadata or {}).get("error_state_indicator")),
             )
 
         j1939_info: J1939FrameInfo | None = None
@@ -917,6 +928,8 @@ class WorkspaceSessionCoordinator:
                     is_fd=evt.is_fd,
                     is_remote=evt.is_remote,
                     is_error=evt.is_error,
+                    bitrate_switch=bool((evt.metadata or {}).get("bitrate_switch")),
+                    error_state_indicator=bool((evt.metadata or {}).get("error_state_indicator")),
                 )
 
     def _emit_processed_frame(
@@ -1125,111 +1138,13 @@ class WorkspaceSessionCoordinator:
         )
         active_dbc = dbc_engine if dbc_engine is not None else self.dbc_engine
 
-        max_file_bytes = 50 * 1024 * 1024
-        max_frames = 50_000
-        max_series = 200
-        max_points_per_series = 2_000
-
-        resolved_paths: list[tuple[str, Path]] = []
+        resolved_paths = []
         for fname in filenames:
             path = self.logger.resolve_recording_path(fname)
-            if path.stat().st_size > max_file_bytes:
-                raise ValueError(f"Recording '{fname}' exceeds the 50 MB comparison limit.")
+            if path.stat().st_size > 512 * 1024 * 1024:
+                raise ValueError(f"Recording '{fname}' exceeds the 512 MiB comparison limit.")
             resolved_paths.append((fname, path))
-
-        logs_out: list[dict[str, Any]] = []
-        for fname, path in resolved_paths:
-            try:
-                frames, truncated = BusSessionLogger.read_log_frames_bounded(
-                    path, max_frames=max_frames
-                )
-            except Exception as exc:
-                raise ValueError(f"Failed to read recording '{fname}': {exc}") from exc
-
-            tp = J1939TransportReassembler()
-            series_map: dict[str, dict[str, Any]] = {}
-            t0 = frames[0]["timestamp"] if frames else 0.0
-
-            def _collect_decoded(
-                ch_name: str,
-                ts: float,
-                arb_id: int,
-                data: bytes,
-                is_ext: bool,
-                pgn: int | None,
-            ) -> None:
-                nonlocal truncated
-                dbc_ids = active_bindings.get(ch_name, [])
-                if not dbc_ids:
-                    return
-                msg_name, _sender, signals = active_dbc.decode_frame(
-                    dbc_ids=dbc_ids,
-                    arbitration_id=arb_id,
-                    data=data,
-                    is_extended=is_ext,
-                    pgn=pgn,
-                )
-                if not msg_name or not signals:
-                    return
-                rel_t = round(max(0.0, ts - t0), 6)
-                for sig_name, sig_val in signals.items():
-                    v = sig_val.value
-                    if isinstance(v, bool) or not isinstance(v, (int, float)):
-                        continue
-                    fv = float(v)
-                    if not math.isfinite(fv):
-                        continue
-                    key = f"{ch_name}.{msg_name}.{sig_name}"
-                    entry = series_map.get(key)
-                    if entry is None:
-                        if len(series_map) >= max_series:
-                            truncated = True
-                            continue
-                        entry = {"key": key, "unit": sig_val.unit or "", "points": []}
-                        series_map[key] = entry
-                    if len(entry["points"]) >= max_points_per_series:
-                        truncated = True
-                        continue
-                    entry["points"].append({"t": rel_t, "v": fv})
-
-            for item in frames:
-                ch_name = str(item.get("channel") or "CAN1")
-                ts = float(item["timestamp"])
-                arb_id = int(item["arbitration_id"])
-                data = bytes(item["data"])
-                is_ext = bool(item.get("is_extended", False))
-
-                j1939_info = None
-                reassembled = None
-                if is_ext:
-                    j1939_info, reassembled = tp.feed(
-                        channel=ch_name,
-                        timestamp=ts,
-                        arbitration_id=arb_id,
-                        data=data,
-                    )
-                pgn = j1939_info.pgn if j1939_info is not None else None
-                _collect_decoded(ch_name, ts, arb_id, data, is_ext, pgn)
-                if reassembled is not None:
-                    _collect_decoded(
-                        reassembled.channel,
-                        reassembled.timestamp,
-                        reassembled.synthetic_can_id,
-                        reassembled.payload,
-                        True,
-                        reassembled.j1939_info.pgn,
-                    )
-
-            series_list = sorted(series_map.values(), key=lambda s: s["key"])
-            logs_out.append(
-                {
-                    "filename": fname,
-                    "series": series_list,
-                    "truncated": truncated,
-                }
-            )
-
-        return {"logs": logs_out}
+        return compare(resolved_paths, active_dbc, active_bindings)
 
     def export_project(self) -> Project:
         databases = [

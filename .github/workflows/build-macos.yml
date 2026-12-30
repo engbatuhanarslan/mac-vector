@@ -43,14 +43,18 @@ jobs:
           backend/.venv/bin/pip install -e "backend[dev]"
           backend/.venv/bin/pytest backend/tests -v
 
-      - name: Verify native DBC and J1939 parity
+      - name: Verify native DBC, J1939 and log engine parity
+        env:
+          MACVECTOR_REQUIRE_PHASE2_RUST: "1"
+          MACVECTOR_REQUIRE_PHASE2_COMPARE: "1"
         run: |
           source backend/.venv/bin/activate
           cargo test --locked --manifest-path backend/rust_core/Cargo.toml
           # Keep the optional test wheel separate from the packaged backend.
           python -m pip install --no-deps --target "$RUNNER_TEMP/native" ./backend/rust_core
           PYTHONPATH="$RUNNER_TEMP/native" MACVECTOR_USE_RUST=1 python -m pytest -q \
-            backend/tests/test_{dbc_engine,j1939,vss_j1939_engine_speed,rust_pgn,rust_phase1_parity}.py
+            backend/tests/test_{dbc_engine,j1939,vss_j1939_engine_speed,rust_pgn,rust_phase1_parity}.py \
+            backend/tests/test_{logging_replay,trigger_and_compare,rust_phase2_log_engine,vector_writer_validation}.py
 
       - name: Build Standalone MacVector.app and .dmg (${{ matrix.arch }})
         env:

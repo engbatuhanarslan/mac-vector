@@ -18,6 +18,7 @@ enum Physical {
 
 type Schema = (usize, u8, bool, bool, Factor, Factor, HashMap<i128, String>);
 
+#[derive(Clone)]
 struct Mask {
     byte: usize,
     mask: u8,
@@ -25,6 +26,7 @@ struct Mask {
     left: u8,
 }
 
+#[derive(Clone)]
 struct Signal {
     parts: Range<usize>,
     sign: u64,
@@ -48,7 +50,8 @@ impl Signal {
     }
 }
 
-#[pyclass(frozen, module = "macvector_rust_core")]
+#[derive(Clone)]
+#[pyclass(frozen, from_py_object, module = "macvector_rust_core")]
 pub struct DbcDecoder {
     length: usize,
     masks: Vec<Mask>,
@@ -114,17 +117,33 @@ impl DbcDecoder {
         }
         let mut result = Vec::with_capacity(self.signals.len());
         for signal in &self.signals {
-            let mut bits = 0u64;
-            for part in &self.masks[signal.parts.clone()] {
-                bits |= (((payload[part.byte] & part.mask) >> part.right) as u64) << part.left;
-            }
-            let raw = (bits ^ signal.sign) as i128 - signal.sign as i128;
+            let raw = self.raw(signal, payload);
             result.push((
                 signal.physical(raw),
                 signal.choices.get(&raw).map(String::as_str),
             ));
         }
         Ok(result)
+    }
+}
+
+impl DbcDecoder {
+    fn raw(&self, signal: &Signal, payload: &[u8]) -> i128 {
+        let mut bits = 0u64;
+        for part in &self.masks[signal.parts.clone()] {
+            bits |= (((payload.get(part.byte).copied().unwrap_or(0) & part.mask) >> part.right)
+                as u64)
+                << part.left;
+        }
+        (bits ^ signal.sign) as i128 - signal.sign as i128
+    }
+    pub fn numeric<'a>(&'a self, payload: &'a [u8]) -> impl Iterator<Item = f64> + 'a {
+        self.signals.iter().map(
+            move |signal| match signal.physical(self.raw(signal, payload)) {
+                Physical::Integer(v) => v as f64,
+                Physical::Float(v) => crate::compare::decimal(v, 4),
+            },
+        )
     }
 }
 

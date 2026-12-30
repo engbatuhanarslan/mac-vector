@@ -25,10 +25,19 @@ pub struct TransportReassembler {
     sessions: HashMap<(String, u8, u8), Session>,
 }
 
+impl TransportReassembler {
+    pub fn pending(&self) -> usize {
+        self.sessions.len()
+    }
+}
+
 #[pymethods]
 impl TransportReassembler {
+    fn pending_count(&self) -> usize {
+        self.pending()
+    }
     #[new]
-    fn new(timeout: f64) -> Self {
+    pub fn new(timeout: f64) -> Self {
         Self {
             timeout,
             sessions: HashMap::new(),
@@ -39,7 +48,7 @@ impl TransportReassembler {
         self.sessions.clear();
     }
 
-    fn feed(
+    pub fn feed(
         &mut self,
         channel: &str,
         timestamp: f64,

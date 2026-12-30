@@ -1,16 +1,24 @@
-"""Bus Session Logger (.asc, .blf, .csv) and Offline Timed Replayer powered by python-can."""
+"""Bus Session Logger (.asc, .blf, .csv) and Offline Timed Replayer with optional native codecs."""
 
 from __future__ import annotations
 
 import asyncio
 import csv
+import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
-import time
-from typing import Any, Callable, Literal
+from queue import Full, Queue
+from threading import Lock, RLock, Thread
+from typing import Any, Callable, Iterator, Literal
 
 import can
+
+from ..j1939 import decoder as j1939
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -21,6 +29,9 @@ class RecordingStatus:
     format: str | None = None
     frame_count: int = 0
     started_at: float | None = None
+    dropped_frames: int = 0
+    written_frames: int = 0
+    error: str | None = None
 
 
 @dataclass
@@ -30,17 +41,112 @@ class ReplayStatus:
     speed: float = 1.0
     replayed_frames: int = 0
     total_frames: int = 0
+    error: str | None = None
+
+
+_FIELDS = ("timestamp", "channel", "direction", "arbitration_id", "data", "is_extended",
+           "is_fd", "is_remote", "is_error", "bitrate_switch", "error_state_indicator")
+_FLAGS = _FIELDS[7:]
+_Row = tuple[float, str, str, int, bytes, bool, bool, bool, bool, bool, bool]
+
+
+class _PythonWriter:
+    def __init__(self, path: Path, ext: str):
+        self.ext = ext
+        self.file = None
+        if ext == "csv":
+            self.file = path.open("w", newline="", encoding="utf-8")
+            self.csv = csv.writer(self.file)
+            self.csv.writerow(["timestamp", "channel", "direction", "arbitration_id_hex",
+                               "is_extended", "is_fd", "dlc", "data_hex", *_FLAGS])
+        else:
+            self.writer = (can.ASCWriter if ext == "asc" else can.BLFWriter)(str(path))
+
+    def write(self, row: _Row) -> None:
+        ts, ch, direction, arb, data, ext, fd, remote, error, brs, esi = row
+        if self.file:
+            self.csv.writerow([f"{ts:.6f}", ch, direction, f"0x{arb:0{8 if ext else 3}X}",
+                               int(ext), int(fd), len(data), data.hex(" ").upper(),
+                               int(remote), int(error), int(brs), int(esi)])
+            return
+        number = int(ch[3:]) if ch.upper().startswith("CAN") and ch[3:].isdigit() else 1
+        # python-can can silently shorten invalid payloads when packing Vector records.
+        if not fd and len(data) > 8:
+            raise ValueError("Classic CAN payload exceeds 8 bytes")
+        if len(data) > 64:
+            raise ValueError("CAN FD payload exceeds 64 bytes")
+        if number > 65535:
+            raise ValueError("Vector channel exceeds 65535")
+        if self.ext == "blf" and fd and error and number > 255:
+            raise ValueError("BLF FD error channel exceeds 255")
+        self.writer.on_message_received(can.Message(
+            timestamp=ts, channel=max(0, number - 1), is_rx=direction != "Tx",
+            arbitration_id=arb, data=data, dlc=len(data), is_extended_id=ext, is_fd=fd,
+            is_remote_frame=remote, is_error_frame=error, bitrate_switch=brs,
+            error_state_indicator=esi,
+        ))
+
+    def stop(self) -> None:
+        if self.file:
+            self.file.close()
+        else:
+            self.writer.stop()
+
+
+def _rows(path: Path, batch: int) -> Iterator[_Row]:
+    if path.suffix.lower() not in (".asc", ".blf", ".csv"):
+        raise ValueError(f"Unsupported log format: {path.suffix}")
+    native = getattr(j1939._rust_core, "LogReader", None)
+    if native:
+        try:
+            reader = native(str(path))
+            while rows := reader.read_batch(batch):
+                yield from rows
+        except OSError as exc:
+            if exc.errno is not None:
+                raise
+            raise ValueError(str(exc)) from exc
+        return
+
+    ext = path.suffix.lower()
+    if ext == ".csv":
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            csv_reader = csv.DictReader(file)
+            if csv_reader.fieldnames and not {"timestamp", "arbitration_id_hex"}.issubset(csv_reader.fieldnames):
+                raise ValueError("Missing CSV timestamp or arbitration_id_hex")
+            for row in csv_reader:
+                arb = (row.get("arbitration_id_hex") or "0").strip()
+                flags = [row.get(k) in ("1", "True", "true") for k in _FIELDS[5:]]
+                yield (float(row.get("timestamp") or 0), row.get("channel") or "CAN1",
+                       row.get("direction") or "Rx", int(arb, 16 if arb.lower().startswith("0x") else 10),
+                       bytes.fromhex((row.get("data_hex") or "").replace(" ", "")), *flags)
+        return
+    reader = (can.ASCReader if ext == ".asc" else can.BLFReader)(str(path))
+    try:
+        for m in reader:
+            if m.is_error_frame and not m.arbitration_id and not m.data:
+                continue
+            ch = f"CAN{m.channel + 1}" if isinstance(m.channel, int) else "CAN1"
+            yield (float(m.timestamp), ch, "Rx" if m.is_rx else "Tx", m.arbitration_id,
+                   bytes(m.data), m.is_extended_id, m.is_fd, m.is_remote_frame,
+                   m.is_error_frame, m.bitrate_switch, m.error_state_indicator)
+    finally:
+        reader.stop()
 
 
 class BusSessionLogger:
     """Records live CAN traffic to Vector-compatible .asc, binary .blf, or .csv files."""
 
-    def __init__(self, recordings_dir: str | Path) -> None:
+    def __init__(self, recordings_dir: str | Path, queue_size: int = 65536) -> None:
         self.recordings_dir = Path(recordings_dir)
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         self._writer: Any = None
-        self._csv_file: Any = None
-        self._csv_writer: Any = None
+        if queue_size <= 0:
+            raise ValueError("queue_size must be positive")
+        self._queue: Queue[_Row | None] = Queue(queue_size)
+        self._thread: Thread | None = None
+        self._lifecycle = RLock()
+        self._gate = Lock()
         self.status = RecordingStatus()
 
     def start(
@@ -49,7 +155,11 @@ class BusSessionLogger:
         filename: str | None = None,
         prefix: str = "macvector_capture",
     ) -> RecordingStatus:
-        self.stop()
+        with self._lifecycle:
+            self.stop()
+            return self._start(fmt, filename, prefix)
+
+    def _start(self, fmt: str, filename: str | None, prefix: str) -> RecordingStatus:
         ext = fmt.lower()
         if filename:
             clean_name = filename
@@ -64,28 +174,43 @@ class BusSessionLogger:
                 path = self.recordings_dir / f"{prefix}_{stamp}_{counter}.{ext}"
                 counter += 1
 
-        if ext == "asc":
-            self._writer = can.ASCWriter(str(path))
-        elif ext == "blf":
-            self._writer = can.BLFWriter(str(path))
-        elif ext == "csv":
-            self._csv_file = path.open("w", newline="", encoding="utf-8")
-            self._csv_writer = csv.writer(self._csv_file)
-            self._csv_writer.writerow(
-                ["timestamp", "channel", "direction", "arbitration_id_hex", "is_extended", "is_fd", "dlc", "data_hex"]
-            )
-        else:
+        if ext not in ("csv", "asc", "blf"):
             raise ValueError(f"Unsupported log format: {fmt}")
+        if path.is_symlink() or path.parent.resolve() != self.recordings_dir.resolve():
+            raise ValueError("Recording path must be inside recordings directory")
+        native = getattr(j1939._rust_core, "LogWriter", None)
+        self._writer = native(str(path)) if native else _PythonWriter(path, ext)
+        status = RecordingStatus(active=True, filename=path.name, filepath=str(path),
+                                 format=ext, started_at=time.time())
+        worker = Thread(target=self._drain, args=(status,), name="MacVector recording", daemon=True)
+        try:
+            worker.start()
+        except Exception:
+            self._writer.stop()
+            raise
+        with self._gate:
+            self.status = status
+            self._thread = worker
+        return status
 
-        self.status = RecordingStatus(
-            active=True,
-            filename=path.name,
-            filepath=str(path),
-            format=ext,
-            frame_count=0,
-            started_at=time.time(),
-        )
-        return self.status
+    def _drain(self, status: RecordingStatus) -> None:
+        # Keep consuming after failure so even a full queue can accept the stop marker.
+        while (row := self._queue.get()) is not None:
+            if status.error is None:
+                try:
+                    self._writer.write(row)
+                    status.written_frames += 1
+                    continue
+                except Exception as exc:
+                    with self._gate:
+                        status.error = f"Write failed: {exc}"
+                        status.active = False
+            with self._gate:
+                status.dropped_frames += 1
+        try:
+            self._writer.stop()
+        except Exception as exc:
+            status.error = f"{status.error or ''} Finalization failed: {exc}".strip()
 
     def record_frame(
         self,
@@ -98,71 +223,33 @@ class BusSessionLogger:
         is_fd: bool = False,
         is_remote: bool = False,
         is_error: bool = False,
+        bitrate_switch: bool = False,
+        error_state_indicator: bool = False,
     ) -> None:
-        if not self.status.active:
-            return
-
-        if self._csv_writer is not None:
-            self._csv_writer.writerow(
-                [
-                    f"{timestamp:.6f}",
-                    channel,
-                    direction,
-                    f"0x{arbitration_id:08X}" if is_extended else f"0x{arbitration_id:03X}",
-                    "1" if is_extended else "0",
-                    "1" if is_fd else "0",
-                    len(data),
-                    data.hex(" ").upper(),
-                ]
-            )
-            self.status.frame_count += 1
-            return
-
-        if self._writer is not None:
-            # ASCWriter/BLFWriter maps integer channels 0, 1, ... cleanly
-            ch_num = 0
-            if channel.upper().startswith("CAN") and channel[3:].isdigit():
-                ch_num = max(0, int(channel[3:]) - 1)
-            msg = can.Message(
-                timestamp=timestamp,
-                arbitration_id=arbitration_id,
-                is_extended_id=is_extended,
-                is_fd=is_fd,
-                is_remote_frame=is_remote,
-                is_error_frame=is_error,
-                dlc=len(data),
-                data=data,
-                channel=ch_num,
-                is_rx=(direction != "Tx"),
-            )
-            self._writer.on_message_received(msg)
-            self.status.frame_count += 1
+        # Never hold this gate over disk I/O, blocking queue operations or join.
+        with self._gate:
+            if not self.status.active:
+                return
+            try:
+                self._queue.put_nowait((timestamp, channel, direction, arbitration_id, bytes(data),
+                                        is_extended, is_fd, is_remote, is_error,
+                                        bitrate_switch, error_state_indicator))
+                self.status.frame_count += 1
+            except Full:
+                self.status.dropped_frames += 1
 
     def stop(self) -> RecordingStatus:
-        final = RecordingStatus(
-            active=False,
-            filename=self.status.filename,
-            filepath=self.status.filepath,
-            format=self.status.format,
-            frame_count=self.status.frame_count,
-            started_at=self.status.started_at,
-        )
-        if self._writer is not None:
-            try:
-                self._writer.stop()
-            except Exception:
-                pass
-            self._writer = None
-        if self._csv_file is not None:
-            try:
-                self._csv_file.flush()
-                self._csv_file.close()
-            except Exception:
-                pass
-            self._csv_file = None
-            self._csv_writer = None
-        self.status = final
-        return final
+        with self._lifecycle:
+            with self._gate:
+                self.status.active = False
+            if self._thread is not None:
+                self._queue.put(None)
+                self._thread.join()
+                self._thread = self._writer = None
+                if self.status.error or self.status.dropped_frames:
+                    _LOG.warning("Recording %s stopped with %d drops, error=%s",
+                                 self.status.filename, self.status.dropped_frames, self.status.error)
+            return self.status
 
     def list_files(self) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
@@ -182,7 +269,7 @@ class BusSessionLogger:
 
     def resolve_recording_path(self, filename: str) -> Path:
         """Validate and resolve a recording filename strictly inside recordings_dir."""
-        if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        if not isinstance(filename, str) or not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
             raise ValueError(f"Invalid recording filename: {filename!r}")
         if Path(filename).name != filename:
             raise ValueError(f"Invalid recording filename: {filename!r}")
@@ -200,72 +287,23 @@ class BusSessionLogger:
         return candidate
 
     @staticmethod
+    def iter_log_frames(path: str | Path, batch: int = 1024) -> Iterator[dict[str, Any]]:
+        for row in _rows(Path(path), batch):
+            if not abs(row[0]) <= 1e12 or not 0 <= row[3] <= 0x1FFFFFFF or len(row[4]) > 64:
+                raise ValueError("Invalid CAN frame")
+            yield dict(zip(_FIELDS, row))
+
+    @staticmethod
     def read_log_frames_bounded(
-        path: str | Path,
-        max_frames: int | None = None,
+        path: str | Path, max_frames: int | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
-        """Parse frames from .asc, .blf, or .csv log file, optionally bounded by max_frames."""
-        p = Path(path)
-        ext = p.suffix.lstrip(".").lower()
-        frames: list[dict[str, Any]] = []
-        truncated = False
-        if ext == "csv":
-            with p.open("r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    if max_frames is not None and len(frames) >= max_frames:
-                        truncated = True
-                        break
-                    arb_str = (row.get("arbitration_id_hex") or "0").strip()
-                    arb_id = int(arb_str, 16) if arb_str.lower().startswith("0x") else int(arb_str)
-                    raw_hex = (row.get("data_hex") or "").replace(" ", "")
-                    frames.append(
-                        {
-                            "timestamp": float(row.get("timestamp") or 0.0),
-                            "channel": row.get("channel") or "CAN1",
-                            "direction": row.get("direction") or "Rx",
-                            "arbitration_id": arb_id,
-                            "is_extended": row.get("is_extended") in ("1", "True", "true"),
-                            "is_fd": row.get("is_fd") in ("1", "True", "true"),
-                            "data": bytes.fromhex(raw_hex) if raw_hex else b"",
-                        }
-                    )
-            return frames, truncated
-
-        if ext not in ("asc", "blf"):
-            raise ValueError(f"Unsupported log format: {ext}")
-
-        reader_obj = can.ASCReader(str(p)) if ext == "asc" else can.BLFReader(str(p))
+        limit = None if max_frames is None else max(0, max_frames)
+        rows = BusSessionLogger.iter_log_frames(path, 1024 if limit is None else 1)
         try:
-            for msg in reader_obj:
-                if msg.is_error_frame and msg.arbitration_id == 0 and not msg.data:
-                    continue
-                if max_frames is not None and len(frames) >= max_frames:
-                    truncated = True
-                    break
-                ch_val = msg.channel
-                if isinstance(ch_val, int):
-                    ch_name = f"CAN{ch_val + 1}"
-                elif isinstance(ch_val, str) and ch_val:
-                    ch_name = ch_val if ch_val.upper().startswith("CAN") else "CAN1"
-                else:
-                    ch_name = "CAN1"
-                frames.append(
-                    {
-                        "timestamp": float(msg.timestamp or 0.0),
-                        "channel": ch_name,
-                        "direction": "Rx" if getattr(msg, "is_rx", True) else "Tx",
-                        "arbitration_id": int(msg.arbitration_id),
-                        "is_extended": bool(msg.is_extended_id),
-                        "is_fd": bool(getattr(msg, "is_fd", False)),
-                        "data": bytes(msg.data),
-                    }
-                )
+            frames = list(islice(rows, limit))
+            return frames, limit is not None and next(rows, None) is not None
         finally:
-            stop_fn = getattr(reader_obj, "stop", None)
-            if callable(stop_fn):
-                stop_fn()
-        return frames, truncated
+            rows.close()
 
     @staticmethod
     def read_log_frames(path: str | Path) -> list[dict[str, Any]]:
@@ -281,6 +319,7 @@ class OfflineLogReplayer:
         self._emit = emit_callback
         self._task: asyncio.Task[None] | None = None
         self.status = ReplayStatus()
+        self._generation = 0
 
     async def start(
         self,
@@ -288,47 +327,63 @@ class OfflineLogReplayer:
         speed: float = 1.0,
         channel_override: str | None = None,
     ) -> ReplayStatus:
+        # A stop or newer start can arrive during cancellation or the count pass.
+        generation = self._generation + 1
         await self.stop()
-        frames = BusSessionLogger.read_log_frames(filepath)
+        if generation != self._generation:
+            return self.status
+
+        def count() -> int:
+            total = 0
+            for _ in _rows(Path(filepath), 1024):
+                if self._generation != generation:
+                    break
+                total += 1
+            return total
+
+        total = await asyncio.to_thread(count)
+        if generation != self._generation:
+            return self.status
+        frames = BusSessionLogger.iter_log_frames(filepath)
         self.status = ReplayStatus(
             active=True,
             filename=Path(filepath).name,
             speed=speed,
             replayed_frames=0,
-            total_frames=len(frames),
+            total_frames=total,
         )
         self._task = asyncio.create_task(self._run_replay(frames, speed, channel_override))
         return self.status
 
     async def stop(self) -> ReplayStatus:
+        self._generation += 1
         self.status.active = False
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         return self.status
 
     async def _run_replay(
         self,
-        frames: list[dict[str, Any]],
+        frames: Iterator[dict[str, Any]],
         speed: float,
         channel_override: str | None,
     ) -> None:
-        if not frames:
+        prev_ts = None
+        try:
+            while batch := await asyncio.to_thread(lambda: list(islice(frames, 512))):
+                for item in batch:
+                    ts = item["timestamp"]
+                    if prev_ts is not None and ts > prev_ts:
+                        await asyncio.sleep(min((ts - prev_ts) / max(speed, 0.1), 0.5))
+                    prev_ts = ts
+                    item["timestamp"] = time.time()
+                    if channel_override:
+                        item["channel"] = channel_override
+                    self._emit(item)
+                    self.status.replayed_frames += 1
+        except Exception as exc:
+            self.status.error = str(exc)
+        finally:
             self.status.active = False
-            return
-        prev_ts = frames[0]["timestamp"]
-        for item in frames:
-            if not self.status.active:
-                break
-            dt = max(0.0, item["timestamp"] - prev_ts)
-            prev_ts = item["timestamp"]
-            if dt > 0:
-                await asyncio.sleep(min(dt / max(speed, 0.1), 0.5))
-            emitted = dict(item)
-            emitted["timestamp"] = time.time()
-            if channel_override:
-                emitted["channel"] = channel_override
-            self._emit(emitted)
-            self.status.replayed_frames += 1
-        self.status.active = False

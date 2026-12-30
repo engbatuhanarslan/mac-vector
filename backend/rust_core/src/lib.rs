@@ -1,4 +1,6 @@
+mod compare;
 mod dbc;
+mod logs;
 mod tp;
 use pyo3::prelude::*;
 
@@ -18,6 +20,9 @@ fn extract_pgn(can_id: u32) -> u32 {
 
 #[pymodule]
 fn macvector_rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(compare::compare_logs, module)?)?;
+    module.add_class::<logs::LogReader>()?;
+    module.add_class::<logs::LogWriter>()?;
     module.add_class::<dbc::DbcDecoder>()?;
     module.add_class::<tp::TransportReassembler>()?;
     module.add_function(wrap_pyfunction!(extract_pgn, module)?)

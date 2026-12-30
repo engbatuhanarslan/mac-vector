@@ -197,6 +197,12 @@ class J1939TransportReassembler:
                 # Missing or incompatible optional class (including Phase 0 builds).
                 pass
 
+    @property
+    def pending_count(self) -> int:
+        if hasattr(self._rust_tp, "pending_count"):
+            return self._rust_tp.pending_count()
+        return len(self._sessions)
+
     def reset(self) -> None:
         self._sessions.clear()
         if self._rust_tp is not None:

@@ -9,4 +9,9 @@ name = "macvector_rust_core"
 crate-type = ["cdylib"]
 
 [dependencies]
+chrono = "0.4.46"
+csv = "1.4.0"
+csv-core = "0.1.13"
+flate2 = "1.2.0"
 pyo3 = "0.30"
+rayon = "1.12.0"

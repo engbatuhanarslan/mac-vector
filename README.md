@@ -24,7 +24,7 @@ npm start
 
 `npm start` builds the interface (`frontend/dist`) and opens the Electron desktop app. The app starts its local Python engine automatically.
 
-For optional Rust acceleration of live DBC decoding, J1939 PGN extraction and BAM/RTS/CTS reassembly, follow the [build instructions](backend/rust_core/README.md) and run `MACVECTOR_USE_RUST=1 npm start`. Python remains the default.
+For optional Rust acceleration of DBC decoding, J1939 processing, ASC/BLF/CSV recording and replay, and parallel log comparison, follow the [build instructions](backend/rust_core/README.md) and run `MACVECTOR_USE_RUST=1 npm start`. Python remains the default.
 
 To launch the latest changes after pulling updates, close any older MacVector or Electron windows and re-run from the repository root:
 
@@ -97,7 +97,7 @@ In **Transmit & Logging** (⌘5), choose ASC, BLF or CSV and select **Start Reco
 ![Transmit and Logging with a saved, idle virtual CAN1 message on the left and manual and triggered recording controls on the right](docs/screenshots/transmit-logging.png)
 
 - **Replay a recording** from the file list at the selected speed. Keep the matching DBCs loaded to decode signals.
-- **Compare two runs** in **Graphics Plotter → Compare 2 Logs**. Select two different files and choose signals to overlay by elapsed time.
+- **Compare two runs** in **Graphics Plotter → Compare 2 Logs**. Select two different files and choose signals to overlay by elapsed time. Each file can contain up to 512 MiB and 20 million frames. The plot shows up to 200 series per file and 2,000 points per series. Longer series retain their endpoints and the minimum and maximum in each group of samples.
 - **Prepare a transmission** in **DBC Signals Mode** or **Raw Hex Mode**. **Add to TX List** saves the definition without sending it. With measurement running, send once or start a periodic cycle. Stop the cycle before editing its row.
 
 ## Connect hardware
