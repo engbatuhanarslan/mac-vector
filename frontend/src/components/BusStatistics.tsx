@@ -385,13 +385,11 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds}: {
               onChange={e => setQuery(e.target.value)} placeholder="Filter hex ID" />
           </div>
         </div>
-        <div className="stats-scroll">
+        <div className="stats-scroll stats-frequency" tabIndex={0} role="region" aria-label="Message timing and frequency">
           <table aria-label="Live message frequency">
             <thead>
               <tr>
-                <th>Channel</th>
-                <th>CAN ID</th>
-                <th>Direction</th>
+                <th scope="col" className="stats-identity" title="CAN ID, channel and direction">CAN ID <span>Source</span></th>
                 <th className="num">Count</th>
                 <th className="num">Hz</th>
                 <th className="num">Last seen</th>
@@ -417,9 +415,9 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds}: {
                 const maxGapLabel = formatRxIntervalMs(m.direction, m.max_gap_ms);
                 return (
                   <tr key={timingKey(m)}>
-                    <td>{m.channel}</td>
-                    <td>{hexId(m)}</td>
-                    <td>{m.direction}</td>
+                    <th scope="row" className="stats-identity">
+                      {hexId(m)} <span title={m.channel}>{m.channel} · {m.direction}</span>
+                    </th>
                     <td className="num">{m.count}</td>
                     <td className="num">{status.running ? m.hz.toFixed(1) : '0.0'}</td>
                     <td className="num">{status.running ? Math.round(m.age_ms) + ' ms ago' : '—'}</td>

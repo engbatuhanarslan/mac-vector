@@ -180,6 +180,57 @@
   min-width: 200px;
 }
 
+/* Keep the source of each measurement in view when the table scrolls sideways. */
+.stats-frequency {
+  container-type: inline-size;
+}
+
+.stats-frequency .stats-identity {
+  position: sticky;
+  left: 0;
+  box-shadow: 1px 0 var(--border-subtle), 3px 0 5px -3px rgb(0 0 0 / 30%);
+}
+
+.stats-frequency thead .stats-identity {
+  z-index: 3;
+}
+
+.stats-frequency tbody .stats-identity {
+  top: auto;
+  z-index: 1;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.stats-frequency tbody tr:nth-child(even) .stats-identity {
+  background: var(--bg-row-alt);
+}
+
+.stats-frequency tbody tr:hover .stats-identity {
+  background: var(--bg-row-hover);
+}
+
+.stats-frequency .stats-identity span {
+  display: inline-block;
+  margin-left: 8px;
+  max-width: 18ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+@container (max-width: 900px) {
+  .stats-frequency .stats-identity span {
+    display: block;
+    margin-left: 0;
+    max-width: 12ch;
+    font-size: var(--text-xs);
+  }
+}
+
 .stats-footnote {
   margin: 0;
   padding: 8px 14px;

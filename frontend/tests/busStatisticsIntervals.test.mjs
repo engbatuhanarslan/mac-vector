@@ -162,6 +162,8 @@ test('BusStatistics tolerates older API responses omitting interval_variation_ms
   );
 
   assert.ok(markup.includes('0x321'));
+  assert.match(markup, /<th scope="row" class="stats-identity">0x321\s*<span[^>]*>CAN1 · Rx<\/span><\/th>/);
+  assert.ok(markup.includes('aria-label="Message timing and frequency"'));
   assert.ok(markup.includes('LATE'));
   assert.ok(markup.includes('stats-unavailable'));
 });
