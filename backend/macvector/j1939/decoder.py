@@ -26,6 +26,8 @@ Implements SAE J1939-21:
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -121,9 +123,37 @@ def build_j1939_id(
     )
 
 
+def _load_rust_extractor() -> Callable[[int], int] | None:
+    if os.environ.get("MACVECTOR_USE_RUST") != "1":
+        return None
+    try:
+        from macvector_rust_core import extract_pgn
+    except Exception:
+        # Optional extensions can also fail during native initialization.
+        return None
+    return extract_pgn if callable(extract_pgn) else None
+
+
+_rust_extract_pgn = _load_rust_extractor()
+
+
 def extract_pgn_from_dbc_frame_id(frame_id: int) -> int:
     """Extract normalized 18-bit PGN from a cantools/DBC frame_id."""
-    return decode_j1939_id(frame_id & 0x1FFFFFFF).pgn
+    global _rust_extract_pgn
+    can_id = frame_id & 0x1FFFFFFF
+    extract = _rust_extract_pgn
+    if extract is not None:
+        try:
+            pgn = extract(can_id)
+        except Exception:
+            pass
+        else:
+            # Phase 0 also rejects plausible but incorrect values from stale builds.
+            mask = 0x3FF00 if ((can_id >> 16) & 0xFF) < 240 else 0x3FFFF
+            if type(pgn) is int and pgn == ((can_id >> 8) & mask):
+                return pgn
+        _rust_extract_pgn = None
+    return decode_j1939_id(can_id).pgn
 
 
 @dataclass

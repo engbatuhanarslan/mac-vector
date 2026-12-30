@@ -24,6 +24,8 @@ npm start
 
 `npm start` builds the interface (`frontend/dist`) and opens the Electron desktop app. The app starts its local Python engine automatically.
 
+For optional Rust support in J1939 PGN extraction, follow the [build instructions](backend/rust_core/README.md) and run `MACVECTOR_USE_RUST=1 npm start`. Python remains the default.
+
 To launch the latest changes after pulling updates, close any older MacVector or Electron windows and re-run from the repository root:
 
 ```bash

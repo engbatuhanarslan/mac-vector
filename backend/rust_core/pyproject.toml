@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "macvector-rust-core"
+dynamic = ["version"]
+requires-python = ">=3.10"
+
+[tool.maturin]
+bindings = "pyo3"
+module-name = "macvector_rust_core"

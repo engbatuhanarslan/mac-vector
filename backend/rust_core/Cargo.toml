@@ -1,0 +1,12 @@
+[package]
+name = "macvector-rust-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "macvector_rust_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = "0.30"
