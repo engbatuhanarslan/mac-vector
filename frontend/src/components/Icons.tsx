@@ -236,3 +236,24 @@ export const IconUpload: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="m17 8-5-5-5 5M12 3v12" />
   </svg>
 );
+
+export const IconLayoutGrid: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...svgProps(size, className)}>
+    <rect x="3" y="3" width="7" height="7" rx="1.5" />
+    <rect x="14" y="3" width="7" height="7" rx="1.5" />
+    <rect x="3" y="14" width="7" height="7" rx="1.5" />
+    <rect x="14" y="14" width="7" height="7" rx="1.5" />
+  </svg>
+);
+
+export const IconArrowLeft: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...svgProps(size, className)}>
+    <path d="m15 18-6-6 6-6" />
+  </svg>
+);
+
+export const IconArrowRight: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...svgProps(size, className)}>
+    <path d="m9 18 6-6-6-6" />
+  </svg>
+);

@@ -65,6 +65,7 @@ import {
 import { ProjectControls } from './components/ProjectControls';
 import { TraceWindow, type OverwriteEntry, type TraceFilters } from './components/TraceWindow';
 import { TransmitReplay } from './components/TransmitReplay';
+import { LiveSignalDashboard } from './components/LiveSignalDashboard';
 import type {
   CanFrameRecord,
   ChannelConfig,
@@ -1398,6 +1399,9 @@ export const App: React.FC = () => {
       } else if (meta && e.key === '5') {
         e.preventDefault();
         setActiveTab('transmit');
+      } else if (meta && e.key === '6') {
+        e.preventDefault();
+        setActiveTab('dashboard');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1863,6 +1867,27 @@ export const App: React.FC = () => {
                 theme={theme}
               />
             }
+          />
+        )}
+
+        {activeTab === 'dashboard' && (
+          <LiveSignalDashboard
+            signalBuffersRef={signalBuffersRef}
+            activeSignalsTrackerRef={activeSignalsTrackerRef}
+            availableSignals={activeCatalogSignals}
+            activeWindowSeconds={activeWindowSeconds}
+            bufferSessionEpoch={bufferSessionEpoch}
+            projectEpoch={projectEpoch}
+            channels={channels}
+            dbcDetails={dbcDetails}
+            derivedSignals={derivedSignals}
+            status={status}
+            wsConnected={wsConnected}
+            limitStates={limitStates}
+            onPlotSignal={(key, unit, label) => {
+              handlePlotFromTrace(key, unit, label);
+              setActiveTab('graphics');
+            }}
           />
         )}
 
