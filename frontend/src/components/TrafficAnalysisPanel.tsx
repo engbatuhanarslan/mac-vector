@@ -1,0 +1,651 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { api } from '../api/client';
+import type {
+  ChannelConfig,
+  LogFileMetadata,
+  TrafficAnalysisResponse,
+} from '../types';
+import {
+  buildTimelineSvgPath,
+  buildTrafficIdsCsv,
+  filterAndSortTrafficIds,
+  formatAnomalyTypeLabel,
+  formatBusLoadPct,
+  formatIntervalMs,
+  getAnomalyBadgeClass,
+  selectTopTalkers,
+  type TrafficIdSortDir,
+  type TrafficIdSortField,
+} from '../utils/trafficAnalysis';
+
+interface TrafficAnalysisPanelProps {
+  channels?: Record<string, ChannelConfig>;
+  initialFiles?: LogFileMetadata[];
+  initialResult?: TrafficAnalysisResponse | null;
+}
+
+const BITRATE_OPTIONS: { label: string; value: string }[] = [
+  { label: 'None (omit load %)', value: '' },
+  { label: '125 kbps', value: '125000' },
+  { label: '250 kbps', value: '250000' },
+  { label: '500 kbps', value: '500000' },
+  { label: '1 Mbps', value: '1000000' },
+];
+
+export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
+  channels = {},
+  initialFiles,
+  initialResult = null,
+}) => {
+  const [logFiles, setLogFiles] = useState<LogFileMetadata[]>(initialFiles ?? []);
+  const [selectedFile, setSelectedFile] = useState<string>(initialFiles?.[0]?.filename || '');
+  const [channelFilter, setChannelFilter] = useState<string>('');
+  const [bitrateValue, setBitrateValue] = useState<string>('');
+  const [loadingFiles, setLoadingFiles] = useState<boolean>(false);
+  const [analyzing, setAnalyzing] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<TrafficAnalysisResponse | null>(initialResult);
+
+  // Per-ID table controls
+  const [query, setQuery] = useState<string>('');
+  const [directionFilter, setDirectionFilter] = useState<'all' | 'Rx' | 'Tx'>('all');
+  const [onlyAnomalies, setOnlyAnomalies] = useState<boolean>(false);
+  const [sortField, setSortField] = useState<TrafficIdSortField>('frame_count');
+  const [sortDir, setSortDir] = useState<TrafficIdSortDir>('desc');
+
+  const availableChannels = useMemo(() => {
+    const names = new Set<string>(Object.keys(channels));
+    for (const ch of result?.summary.channels_seen ?? []) {
+      names.add(ch.channel);
+    }
+    return Array.from(names).sort();
+  }, [channels, result]);
+
+  const refreshFiles = useCallback(async () => {
+    setLoadingFiles(true);
+    try {
+      const files = await api.listLogFiles();
+      setLogFiles(files);
+      setSelectedFile((prev) =>
+        prev && files.some((f) => f.filename === prev) ? prev : files[0]?.filename || ''
+      );
+    } catch (err) {
+      setError(
+        `Could not load recorded log files: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setLoadingFiles(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!initialFiles) {
+      void refreshFiles();
+    }
+  }, [initialFiles, refreshFiles]);
+
+  const handleAnalyze = async () => {
+    if (!selectedFile) {
+      setError('Select a recorded log file (.asc, .blf, or .csv) to analyze.');
+      return;
+    }
+    setAnalyzing(true);
+    setError(null);
+    try {
+      const bitrate = bitrateValue ? Number.parseInt(bitrateValue, 10) : null;
+      const res = await api.analyzeTrafficLog({
+        filename: selectedFile,
+        channel: channelFilter || null,
+        bitrate,
+      });
+      setResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const filteredIds = useMemo(
+    () =>
+      filterAndSortTrafficIds(result?.id_stats ?? [], {
+        query,
+        direction: directionFilter,
+        onlyAnomalies,
+        sortField,
+        sortDir,
+      }),
+    [result, query, directionFilter, onlyAnomalies, sortField, sortDir]
+  );
+
+  const topTalkers = useMemo(
+    () => selectTopTalkers(result?.id_stats ?? [], 8),
+    [result]
+  );
+
+  const maxTimelineFps = useMemo(() => {
+    const peak = Math.max(0, ...(result?.timeline ?? []).map((b) => b.fps));
+    return Math.max(10, peak * 1.12);
+  }, [result]);
+
+  const timelinePath = useMemo(
+    () => buildTimelineSvgPath(result?.timeline ?? [], 540, 130, maxTimelineFps),
+    [result, maxTimelineFps]
+  );
+
+  const handleToggleSort = (field: TrafficIdSortField) => {
+    if (sortField === field) {
+      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortField(field);
+      setSortDir('desc');
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (!result || filteredIds.length === 0) return;
+    const csv = buildTrafficIdsCsv(filteredIds);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const stem = result.summary.filename.replace(/\.[^.]+$/, '');
+    a.download = `${stem}_traffic_analysis.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="traffic-analysis" role="region" aria-label="Offline Log Traffic Analysis">
+      {/* Controls Bar */}
+      <section className="panel" aria-label="Traffic Analysis Controls">
+        <div className="panel-header">
+          <div className="panel-title-group">
+            <h3 className="panel-title">Offline Log Traffic Profiler &amp; Anomaly Inspector</h3>
+            <span className="badge badge-teal">Read-Only · Local Logs</span>
+          </div>
+          <div className="panel-toolbar">
+            <button
+              id="btn-traffic-refresh-files"
+              type="button"
+              className="btn btn-xs"
+              disabled={loadingFiles}
+              onClick={() => void refreshFiles()}
+            >
+              ↻ Files ({logFiles.length})
+            </button>
+            <button
+              id="btn-export-traffic-csv"
+              type="button"
+              className="btn btn-xs"
+              disabled={!result || filteredIds.length === 0}
+              onClick={handleExportCsv}
+            >
+              Export IDs CSV
+            </button>
+          </div>
+        </div>
+
+        <div className="traffic-controls-grid">
+          <div className="form-field" style={{ margin: 0 }}>
+            <label htmlFor="sel-traffic-log-file">Recorded Log File</label>
+            <select
+              id="sel-traffic-log-file"
+              className="select select-xs mono"
+              value={selectedFile}
+              onChange={(e) => setSelectedFile(e.target.value)}
+            >
+              <option value="">— Select .asc / .blf / .csv —</option>
+              {logFiles.map((f) => (
+                <option key={f.filename} value={f.filename}>
+                  {f.filename} ({f.format.toUpperCase()})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-field" style={{ margin: 0 }}>
+            <label htmlFor="sel-traffic-channel">Channel Filter</label>
+            <select
+              id="sel-traffic-channel"
+              className="select select-xs mono"
+              value={channelFilter}
+              onChange={(e) => setChannelFilter(e.target.value)}
+            >
+              <option value="">All channels</option>
+              {availableChannels.map((ch) => (
+                <option key={ch} value={ch}>
+                  {ch}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-field" style={{ margin: 0 }}>
+            <label htmlFor="sel-traffic-bitrate">Classic CAN Bitrate (Load Est.)</label>
+            <select
+              id="sel-traffic-bitrate"
+              className="select select-xs mono"
+              value={bitrateValue}
+              onChange={(e) => setBitrateValue(e.target.value)}
+            >
+              {BITRATE_OPTIONS.map((opt) => (
+                <option key={opt.value || 'none'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+            <button
+              id="btn-run-traffic-analysis"
+              type="button"
+              className="btn btn-xs btn-primary"
+              style={{ width: '100%' }}
+              disabled={analyzing || !selectedFile}
+              onClick={() => void handleAnalyze()}
+            >
+              {analyzing ? 'Analyzing…' : 'Analyze Traffic'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Empty logs notice */}
+      {logFiles.length === 0 && !error && !result && (
+        <div id="traffic-empty-logs" className="notice-banner notice-banner-warn text-xs">
+          No recorded local log files (.asc, .blf, .csv) are available yet. Record a session in
+          Transmit &amp; Logging first to run offline traffic profiling.
+        </div>
+      )}
+
+      {/* Error banner */}
+      {error && (
+        <div id="traffic-error-banner" role="alert" className="notice-banner notice-banner-error text-xs">
+          {error}
+        </div>
+      )}
+
+      {/* Truncation banner */}
+      {result?.summary.truncated && (
+        <div id="traffic-truncation-banner" className="notice-banner notice-banner-warn text-xs">
+          Analysis bounded/truncated:{' '}
+          <strong>{result.summary.truncation_reason || 'Resource limit reached.'}</strong>
+        </div>
+      )}
+
+      {result && (
+        <>
+          {/* KPI Summary Row */}
+          <div className="pulse-kpi-grid">
+            <div className="pulse-kpi-card">
+              <span className="pulse-kpi-label">Total Frames</span>
+              <div className="pulse-kpi-value-row">
+                <span className="pulse-kpi-value">
+                  {result.summary.total_frames.toLocaleString()}
+                </span>
+                <span className="text-muted-xs mono">
+                  RX {result.summary.rx_frames.toLocaleString()} · TX{' '}
+                  {result.summary.tx_frames.toLocaleString()}
+                </span>
+              </div>
+            </div>
+
+            <div className="pulse-kpi-card">
+              <span className="pulse-kpi-label">Avg / Peak 1s FPS</span>
+              <div className="pulse-kpi-value-row">
+                <span className="pulse-kpi-value">{result.summary.avg_fps.toFixed(1)}</span>
+                <span className="text-muted-xs mono">
+                  peak {result.summary.peak_1s_fps.toFixed(0)} · {result.summary.duration_s.toFixed(2)}s
+                </span>
+              </div>
+            </div>
+
+            <div className="pulse-kpi-card">
+              <span className="pulse-kpi-label">Est. Bus Load</span>
+              <div className="pulse-kpi-value-row">
+                <span className="pulse-kpi-value">
+                  {formatBusLoadPct(result.summary.estimated_bus_load_pct)}
+                </span>
+                <span className="text-muted-xs mono">
+                  {result.summary.bitrate
+                    ? `peak ${formatBusLoadPct(result.summary.peak_bucket_bus_load_pct)}`
+                    : 'bitrate omitted'}
+                </span>
+              </div>
+            </div>
+
+            <div className="pulse-kpi-card">
+              <span className="pulse-kpi-label">Unique IDs / Errors</span>
+              <div className="pulse-kpi-value-row">
+                <span className="pulse-kpi-value">{result.summary.unique_ids}</span>
+                <span
+                  className="text-muted-xs mono"
+                  style={{
+                    color:
+                      result.summary.error_frames > 0
+                        ? 'var(--accent-coral)'
+                        : 'var(--text-muted)',
+                  }}
+                >
+                  err {result.summary.error_frames} · fd {result.summary.fd_frames}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {result.summary.total_frames === 0 ? (
+            <div id="traffic-empty-frames" className="notice-banner notice-banner-warn text-xs">
+              Selected log matched 0 CAN frames
+              {result.summary.channel_filter
+                ? ` on channel ${result.summary.channel_filter}`
+                : ''}
+              .
+            </div>
+          ) : (
+            <>
+              {/* Timeline + Top Talkers Row */}
+              <div className="stats-charts-grid">
+                <div className="pulse-card">
+                  <div className="pulse-card-head">
+                    <div>
+                      <h3 className="pulse-card-title">Traffic Timeline</h3>
+                      <p className="pulse-card-subtitle">
+                        FPS across {result.timeline.length} time bucket(s) · red markers = error buckets
+                      </p>
+                    </div>
+                    <div className="pulse-legend">
+                      <span className="pulse-legend-item">
+                        <span
+                          className="pulse-legend-dot"
+                          style={{ background: 'var(--accent-blue)' }}
+                        />
+                        FPS
+                      </span>
+                      <span className="pulse-legend-item">
+                        <span
+                          className="pulse-legend-dot"
+                          style={{ background: 'var(--accent-coral)' }}
+                        />
+                        Errors
+                      </span>
+                    </div>
+                  </div>
+                  <div className="stats-svg-wrap">
+                    <svg
+                      viewBox="0 0 540 130"
+                      preserveAspectRatio="none"
+                      aria-label="Offline traffic FPS timeline"
+                    >
+                      {[0.25, 0.5, 0.75, 1].map((frac) => (
+                        <line
+                          key={frac}
+                          x1="8"
+                          x2="532"
+                          y1={10 + (1 - frac) * 110}
+                          y2={10 + (1 - frac) * 110}
+                          stroke="var(--border-subtle)"
+                          strokeDasharray="3 3"
+                        />
+                      ))}
+                      {timelinePath && (
+                        <path
+                          d={timelinePath}
+                          fill="none"
+                          stroke="var(--accent-blue)"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      )}
+                      {result.timeline.map((b, idx) => {
+                        if (b.error_count <= 0) return null;
+                        const x =
+                          result.timeline.length === 1
+                            ? 270
+                            : 8 + (idx / (result.timeline.length - 1)) * 524;
+                        const y =
+                          10 +
+                          110 -
+                          (Math.min(maxTimelineFps, Math.max(0, b.fps)) / maxTimelineFps) * 110;
+                        return (
+                          <circle
+                            key={`err-${idx}`}
+                            cx={x}
+                            cy={y}
+                            r="4"
+                            fill="var(--accent-coral)"
+                          />
+                        );
+                      })}
+                    </svg>
+                    <div className="stats-svg-axis">
+                      <span>{Math.round(maxTimelineFps)} fps</span>
+                      <span>0</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="pulse-card">
+                  <div className="pulse-card-head">
+                    <div>
+                      <h3 className="pulse-card-title">Top Talkers (Top {topTalkers.length})</h3>
+                      <p className="pulse-card-subtitle">
+                        Share of total frames by CAN ID &amp; direction
+                      </p>
+                    </div>
+                  </div>
+                  <div className="traffic-talkers-list">
+                    {topTalkers.map((row) => (
+                      <div
+                        key={`${row.channel}:${row.id_hex}:${row.direction}`}
+                        className="traffic-talker-row"
+                      >
+                        <div className="traffic-talker-meta">
+                          <span className="mono" style={{ fontWeight: 600 }}>
+                            {row.id_hex}
+                          </span>
+                          <span className="text-muted-xs">
+                            {row.channel} · {row.direction}
+                            {row.dbc_message_name ? ` · ${row.dbc_message_name}` : ''}
+                          </span>
+                          <span className="mono" style={{ marginLeft: 'auto' }}>
+                            {row.share_pct.toFixed(1)}% ({row.frame_count.toLocaleString()})
+                          </span>
+                        </div>
+                        <div className="traffic-talker-bar-bg">
+                          <div
+                            className="traffic-talker-bar-fill"
+                            style={{ width: `${Math.min(100, Math.max(1, row.share_pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Per-ID Analytics Table */}
+              <section className="panel" aria-label="Per-ID Traffic Analytics">
+                <div className="panel-header">
+                  <div className="panel-title-group">
+                    <h3 className="panel-title">
+                      Per-ID Breakdown · {filteredIds.length} of {result.id_stats.length}
+                    </h3>
+                  </div>
+                  <div className="panel-toolbar">
+                    <label style={{ display: 'flex', gap: 5, alignItems: 'center', fontSize: 'var(--text-sm)' }}>
+                      <input
+                        id="chk-traffic-only-anomalies"
+                        type="checkbox"
+                        checked={onlyAnomalies}
+                        onChange={(e) => setOnlyAnomalies(e.target.checked)}
+                      />
+                      Flagged only
+                    </label>
+                    <select
+                      id="sel-traffic-direction"
+                      aria-label="Filter by direction"
+                      className="select select-xs"
+                      value={directionFilter}
+                      onChange={(e) => setDirectionFilter(e.target.value as 'all' | 'Rx' | 'Tx')}
+                    >
+                      <option value="all">Rx &amp; Tx</option>
+                      <option value="Rx">Rx only</option>
+                      <option value="Tx">Tx only</option>
+                    </select>
+                    <input
+                      id="inp-traffic-id-query"
+                      type="search"
+                      className="input input-xs"
+                      placeholder="Filter ID, DBC, flag…"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="stats-scroll" tabIndex={0} role="region" aria-label="Per-ID traffic table">
+                  <table aria-label="Per-ID traffic analytics">
+                    <thead>
+                      <tr>
+                        <th>ID / Source</th>
+                        <th>DBC Message</th>
+                        <th className="num">
+                          <button
+                            type="button"
+                            className="traffic-sort-btn"
+                            onClick={() => handleToggleSort('frame_count')}
+                          >
+                            Frames {sortField === 'frame_count' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                          </button>
+                        </th>
+                        <th className="num">
+                          <button
+                            type="button"
+                            className="traffic-sort-btn"
+                            onClick={() => handleToggleSort('share_pct')}
+                          >
+                            Share {sortField === 'share_pct' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                          </button>
+                        </th>
+                        <th className="num">
+                          <button
+                            type="button"
+                            className="traffic-sort-btn"
+                            onClick={() => handleToggleSort('avg_hz')}
+                          >
+                            Avg Hz {sortField === 'avg_hz' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                          </button>
+                        </th>
+                        <th className="num">DLC</th>
+                        <th className="num">Δ Bytes</th>
+                        <th className="num">Mean Δt</th>
+                        <th className="num">P95 Δt</th>
+                        <th className="num">Max Δt</th>
+                        <th className="num">σ (ms)</th>
+                        <th>Flags</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredIds.map((row) => (
+                        <tr key={`${row.channel}:${row.arbitration_id}:${row.is_extended}:${row.direction}`}>
+                          <td className="mono">
+                            <strong>{row.id_hex}</strong>{' '}
+                            <span className="text-muted-xs">
+                              {row.channel} · {row.direction}
+                            </span>
+                          </td>
+                          <td>
+                            {row.dbc_message_name ? (
+                              <span>{row.dbc_message_name}</span>
+                            ) : (
+                              <span className="stats-unavailable">—</span>
+                            )}
+                          </td>
+                          <td className="num">{row.frame_count.toLocaleString()}</td>
+                          <td className="num">{row.share_pct.toFixed(2)}%</td>
+                          <td className="num">{row.avg_hz.toFixed(2)}</td>
+                          <td className="num">
+                            {row.dlc_varied ? `${row.min_dlc}–${row.max_dlc}` : String(row.max_dlc)}
+                          </td>
+                          <td className="num">{row.changing_byte_count}/8</td>
+                          <td className="num">{formatIntervalMs(row.mean_interval_ms)}</td>
+                          <td className="num">{formatIntervalMs(row.p95_interval_ms)}</td>
+                          <td className="num">{formatIntervalMs(row.max_interval_ms)}</td>
+                          <td className="num">{formatIntervalMs(row.interval_variation_ms)}</td>
+                          <td>
+                            {row.anomaly_flags.length > 0 ? (
+                              <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                                {row.anomaly_flags.map((flag) => (
+                                  <span key={flag} className="badge badge-amber mono">
+                                    {flag}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="stats-unavailable">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {filteredIds.length === 0 && <p>No CAN IDs match the current filter.</p>}
+                </div>
+              </section>
+
+              {/* Factual Anomalies & Bursts Table */}
+              <section className="panel" aria-label="Observed Anomalies and Bursts">
+                <div className="panel-header">
+                  <div className="panel-title-group">
+                    <h3 className="panel-title">
+                      Factual Anomalies &amp; Bursts · {result.anomalies.length}
+                    </h3>
+                  </div>
+                </div>
+                <div className="stats-scroll" tabIndex={0} role="region" aria-label="Anomalies table">
+                  {result.anomalies.length === 0 ? (
+                    <p>No burst windows, error clusters, RX interval gaps, or DLC changes observed.</p>
+                  ) : (
+                    <table aria-label="Observed anomalies and bursts">
+                      <thead>
+                        <tr>
+                          <th>Rel Time</th>
+                          <th>Type</th>
+                          <th>Channel / ID</th>
+                          <th>Observed Event</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.anomalies.map((a, idx) => (
+                          <tr key={`${a.type}-${a.timestamp}-${idx}`}>
+                            <td className="mono">+{a.relative_time.toFixed(3)}s</td>
+                            <td>
+                              <span className={`badge ${getAnomalyBadgeClass(a.type)}`}>
+                                {formatAnomalyTypeLabel(a.type)}
+                              </span>
+                            </td>
+                            <td className="mono">
+                              {a.channel}
+                              {a.id_hex ? ` · ${a.id_hex}` : ''}
+                            </td>
+                            <td className="stats-warning">
+                              <div>{a.summary}</div>
+                              <div className="text-muted-xs">{a.details}</div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </section>
+            </>
+          )}
+        </>
+      )}
+    </div>
+  );
+};

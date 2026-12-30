@@ -50,6 +50,7 @@ from ..models import (
     ReplayStartRequest,
     SampleDbcLoadRequest,
     SignalUpdatePayload,
+    TrafficAnalysisRequest,
     TransmitRequest,
     TxMessageDraft,
 )
@@ -595,6 +596,26 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return Response(content=payload_json, media_type="application/json")
+
+    @app.post("/api/logging/traffic/analyze")
+    async def analyze_traffic_log_endpoint(req: TrafficAnalysisRequest) -> dict[str, Any]:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            return await asyncio.to_thread(
+                coordinator.analyze_traffic_log,
+                filename=req.filename,
+                channel=req.channel,
+                bitrate=req.bitrate,
+                bucket_count=req.bucket_count,
+                max_frames=req.max_frames,
+                max_anomalies=req.max_anomalies,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/replay/start")
     async def start_replay(req: ReplayStartRequest) -> dict[str, Any]:

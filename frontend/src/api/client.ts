@@ -12,6 +12,8 @@ import type {
   LogFileMetadata,
   RecordingTriggerConfig,
   RecordingTriggerState,
+  TrafficAnalysisRequest,
+  TrafficAnalysisResponse,
   TransmitJobInfo,
   TransmitMessageDefinition,
   TransmitMessagePayload,
@@ -168,6 +170,11 @@ export const api = {
     apiJson<LogCompareResponse>('/api/logging/compare', {
       method: 'POST',
       body: JSON.stringify({ files }),
+    }),
+  analyzeTrafficLog: (payload: TrafficAnalysisRequest) =>
+    apiJson<TrafficAnalysisResponse>('/api/logging/traffic/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   startReplay: (filename: string, speed = 1.0, channelOverride?: string) =>
     apiJson<{ active: boolean; filename: string; total_frames: number }>('/api/replay/start', {
