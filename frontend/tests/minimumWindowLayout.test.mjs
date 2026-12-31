@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { loadTsModule } from './loadTsModule.mjs';
 
@@ -99,11 +99,11 @@ test('Trace columns compact cleanly at 1024x680 so TYPE, PGN, DLC, COUNT, and DA
 
 test('ScriptEditorPanel and shell CSS include responsive compact rules for 1024x680 viewports', () => {
   const indexCss = fs.readFileSync(
-    path.resolve('frontend/src/styles/index.css'),
+    fileURLToPath(new URL('../src/styles/index.css', import.meta.url)),
     'utf-8'
   );
   const scriptCss = fs.readFileSync(
-    path.resolve('frontend/src/components/ScriptEditorPanel.css'),
+    fileURLToPath(new URL('../src/components/ScriptEditorPanel.css', import.meta.url)),
     'utf-8'
   );
 

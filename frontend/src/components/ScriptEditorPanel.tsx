@@ -9,6 +9,7 @@ import type {
   ScriptValidateResponse,
 } from '../types';
 import {
+  applyDeletedScriptToDraft,
   applyLoadedScriptToDraft,
   applyNewScriptToDraft,
   applySavedScriptToDraft,
@@ -219,7 +220,9 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
   };
 
   const handleSaveScript = async () => {
-    const check = validateScriptFilename(filenameDraft);
+    const submittedFilename = filenameDraft;
+    const submittedCode = code;
+    const check = validateScriptFilename(submittedFilename);
     if (!check.valid) {
       setFilenameError(check.error);
       return;
@@ -228,9 +231,10 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setNotice(null);
     setBusyAction('save');
     try {
-      const saved = await api.saveScript(check.normalized, code);
-      setDraft((prev) => applySavedScriptToDraft(prev, saved.name, code));
-      setPendingAction(null);
+      const saved = await api.saveScript(check.normalized, submittedCode);
+      setDraft((prev) =>
+        applySavedScriptToDraft(prev, saved.name, submittedCode, submittedFilename)
+      );
       setNotice(`Saved ${saved.name} (${saved.size_bytes} B)`);
       const list = await api.listScripts();
       setScripts(list.scripts);
@@ -246,9 +250,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setNotice(null);
     try {
       await api.deleteScript(name);
-      if (activeScriptName === name) {
-        setDraft((prev) => ({ ...prev, activeScriptName: '' }));
-      }
+      setDraft((prev) => applyDeletedScriptToDraft(prev, name));
       setNotice(`Deleted ${name}`);
       const list = await api.listScripts();
       setScripts(list.scripts);

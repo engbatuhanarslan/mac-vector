@@ -21,8 +21,8 @@ export interface ScriptDraftState {
   activeScriptName: string;
   filenameDraft: string;
   code: string;
-  savedBaselineCode: string;
-  savedBaselineFilename: string;
+  savedBaselineCode: string | null;
+  savedBaselineFilename: string | null;
   selectedLog: string;
   timeoutSec: number;
   validation: ScriptValidateResponse | null;
@@ -60,6 +60,9 @@ export function createInitialScriptDraft(options?: {
 }
 
 export function isScriptDraftDirty(draft: ScriptDraftState): boolean {
+  if (draft.savedBaselineCode === null || draft.savedBaselineFilename === null) {
+    return draft.code.length > 0;
+  }
   return (
     draft.code !== draft.savedBaselineCode ||
     draft.filenameDraft.trim() !== draft.savedBaselineFilename.trim()
@@ -117,16 +120,33 @@ export function applyNewScriptToDraft(draft: ScriptDraftState): ScriptDraftState
 export function applySavedScriptToDraft(
   draft: ScriptDraftState,
   savedName: string,
-  savedCode: string
+  savedCode: string,
+  submittedFilename?: string
 ): ScriptDraftState {
+  const filenameStillMatchesSubmitted =
+    submittedFilename === undefined || draft.filenameDraft === submittedFilename;
   return {
     ...draft,
     activeScriptName: savedName,
-    filenameDraft: savedName,
-    code: savedCode,
+    filenameDraft: filenameStillMatchesSubmitted ? savedName : draft.filenameDraft,
     savedBaselineCode: savedCode,
     savedBaselineFilename: savedName,
     initializedFromServer: true,
+  };
+}
+
+export function applyDeletedScriptToDraft(
+  draft: ScriptDraftState,
+  deletedName: string
+): ScriptDraftState {
+  if (draft.activeScriptName !== deletedName) {
+    return draft;
+  }
+  return {
+    ...draft,
+    activeScriptName: '',
+    savedBaselineCode: null,
+    savedBaselineFilename: null,
   };
 }
 

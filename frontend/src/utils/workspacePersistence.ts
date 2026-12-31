@@ -18,8 +18,12 @@ import type { DerivedSignalDefinition, DerivedSignalOperator } from './derivedSi
 import {
   createEmptyDashboardLayout,
   DASHBOARD_SCHEMA_VERSION,
+  DASHBOARD_STORAGE_PREFIX,
+  loadScopedDashboardLayout,
   sanitizeDashboardLayout,
+  saveScopedDashboardLayout,
   type DashboardLayoutConfig,
+  type DashboardScopeSignature,
   type StorageLike,
 } from './liveSignalDashboard';
 import type { SignalLimitRule } from './signalLimits';
@@ -95,8 +99,16 @@ export interface ProjectView extends ProjectViewV1 {
   vssMappings?: DbcVssMapping[];
 }
 
-export interface WorkspaceAutosaveSnapshot extends FullWorkspaceState {
+export interface WorkspaceAutosaveSnapshot {
   version: typeof WORKSPACE_AUTOSAVE_VERSION;
+  traceViews?: ViewCollectionState<TraceViewState>;
+  graphicsViews?: ViewCollectionState<GraphicsViewState>;
+  derivedSignals?: DerivedSignalDefinition[];
+  limitRules?: Record<string, SignalLimitRule>;
+  alarmsMuted?: boolean;
+  dashboardLayout?: DashboardLayoutConfig;
+  dashboardScopeKey?: string;
+  vssMappings?: DbcVssMapping[];
   activeTab?: WorkspaceTab;
   savedAtMs: number;
 }
@@ -505,10 +517,61 @@ export function normalizeProjectViewToWorkspace(view: ProjectView): FullWorkspac
   };
 }
 
+function sanitizePartialViewCollection<T extends { id: string; name: string }>(
+  value: unknown,
+  validateItem: (item: unknown) => item is T,
+  cloneItem: (item: T) => T
+): ViewCollectionState<T> | undefined {
+  if (!isPlainObject(value) || !Array.isArray(value.views)) return undefined;
+  const seen = new Set<string>();
+  const views: T[] = [];
+  for (const item of value.views) {
+    if (!validateItem(item) || seen.has(item.id)) continue;
+    seen.add(item.id);
+    views.push(cloneItem(item));
+  }
+  if (views.length === 0) return undefined;
+  const activeId =
+    typeof value.activeId === 'string' && seen.has(value.activeId)
+      ? value.activeId
+      : views[0].id;
+  const rawSeq = value.nextSequence;
+  const nextSequence =
+    typeof rawSeq === 'number' && Number.isInteger(rawSeq) && rawSeq >= 1
+      ? Math.max(rawSeq, views.length + 1)
+      : views.length + 1;
+  return { views, activeId, nextSequence };
+}
+
+function sanitizePartialLimitRules(value: unknown): Record<string, SignalLimitRule> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const out: Record<string, SignalLimitRule> = {};
+  let validCount = 0;
+  let totalCount = 0;
+  for (const [entryKey, rule] of Object.entries(value)) {
+    totalCount += 1;
+    if (!isPlainObject(rule)) continue;
+    if (typeof rule.key !== 'string' || rule.key !== entryKey || !rule.key.trim()) continue;
+    if (typeof rule.enabled !== 'boolean') continue;
+    if (rule.min !== null && (typeof rule.min !== 'number' || !Number.isFinite(rule.min))) continue;
+    if (rule.max !== null && (typeof rule.max !== 'number' || !Number.isFinite(rule.max))) continue;
+    out[entryKey] = {
+      key: entryKey,
+      enabled: rule.enabled,
+      min: rule.min,
+      max: rule.max,
+    };
+    validCount += 1;
+  }
+  if (totalCount > 0 && validCount === 0) return undefined;
+  return out;
+}
+
 export function serializeWorkspaceAutosave(
   workspace: FullWorkspaceState,
   activeTab?: WorkspaceTab,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  dashboardScopeKey?: string | null
 ): string {
   const payload: WorkspaceAutosaveSnapshot = {
     version: WORKSPACE_AUTOSAVE_VERSION,
@@ -517,62 +580,165 @@ export function serializeWorkspaceAutosave(
     derivedSignals: workspace.derivedSignals.map((d) => ({ ...d })),
     limitRules: cloneLimitRules(workspace.limitRules),
     alarmsMuted: Boolean(workspace.alarmsMuted),
-    dashboardLayout:
-      sanitizeDashboardLayout(workspace.dashboardLayout) ?? createEmptyDashboardLayout(),
     vssMappings: workspace.vssMappings.map((m) => ({ ...m })),
     savedAtMs: nowMs,
   };
+  // Only persist dashboardLayout when not explicitly suppressed (dashboardScopeKey !== null).
+  // When backend metadata has not loaded yet, callers pass null so an empty default never
+  // poisons autosave or overwrites an existing scoped dashboard layout on relaunch.
+  if (dashboardScopeKey !== null) {
+    payload.dashboardLayout =
+      sanitizeDashboardLayout(workspace.dashboardLayout) ?? createEmptyDashboardLayout();
+    if (
+      typeof dashboardScopeKey === 'string' &&
+      dashboardScopeKey.startsWith(DASHBOARD_STORAGE_PREFIX)
+    ) {
+      payload.dashboardScopeKey = dashboardScopeKey;
+    }
+  }
   if (activeTab && VALID_WORKSPACE_TABS.has(activeTab)) {
     payload.activeTab = activeTab;
   }
   return JSON.stringify(payload);
 }
 
+/**
+ * Parses workspace autosave resiliently field-by-field so a single corrupted field
+ * never discards the rest of the user's autosaved workspace.
+ */
 export function parseWorkspaceAutosave(raw: string | null): WorkspaceAutosaveSnapshot | null {
   if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isPlainObject(parsed)) return null;
     if (parsed.version !== WORKSPACE_AUTOSAVE_VERSION) return null;
-    if (!isValidViewCollection(parsed.traceViews, isValidTraceView)) return null;
-    if (!isValidViewCollection(parsed.graphicsViews, isValidGraphicsView)) return null;
+
+    const snapshot: WorkspaceAutosaveSnapshot = {
+      version: WORKSPACE_AUTOSAVE_VERSION,
+      savedAtMs:
+        typeof parsed.savedAtMs === 'number' && Number.isFinite(parsed.savedAtMs)
+          ? parsed.savedAtMs
+          : Date.now(),
+    };
+    let recoveredFields = 0;
+
+    const traceViews = sanitizePartialViewCollection(
+      parsed.traceViews,
+      isValidTraceView,
+      (view) => ({
+        ...view,
+        filters: { ...view.filters },
+        columns: normalizeTraceColumns(view.columns),
+      })
+    );
+    if (traceViews) {
+      snapshot.traceViews = traceViews;
+      recoveredFields += 1;
+    }
+
+    const graphicsViews = sanitizePartialViewCollection(
+      parsed.graphicsViews,
+      isValidGraphicsView,
+      (view) => ({
+        ...view,
+        selectedSignals: view.selectedSignals.map((sig) => ({ ...sig })),
+        settings: { ...view.settings },
+      })
+    );
+    if (graphicsViews) {
+      snapshot.graphicsViews = graphicsViews;
+      recoveredFields += 1;
+    }
+
+    if (Array.isArray(parsed.derivedSignals)) {
+      const validDerived = parsed.derivedSignals
+        .filter(isValidDerivedSignal)
+        .map((d) => ({ ...d }));
+      if (parsed.derivedSignals.length === 0 || validDerived.length > 0) {
+        snapshot.derivedSignals = validDerived;
+        recoveredFields += 1;
+      }
+    }
+
+    const limitRules = sanitizePartialLimitRules(parsed.limitRules);
+    if (limitRules !== undefined) {
+      snapshot.limitRules = limitRules;
+      recoveredFields += 1;
+    }
+
+    if (typeof parsed.alarmsMuted === 'boolean') {
+      snapshot.alarmsMuted = parsed.alarmsMuted;
+      recoveredFields += 1;
+    }
+
+    if (parsed.dashboardLayout !== undefined && isValidDashboardLayout(parsed.dashboardLayout)) {
+      const sanitizedDash = sanitizeDashboardLayout(parsed.dashboardLayout);
+      if (sanitizedDash) {
+        snapshot.dashboardLayout = sanitizedDash;
+        recoveredFields += 1;
+      }
+    }
+
     if (
-      !Array.isArray(parsed.derivedSignals) ||
-      !parsed.derivedSignals.every(isValidDerivedSignal)
+      typeof parsed.dashboardScopeKey === 'string' &&
+      parsed.dashboardScopeKey.startsWith(DASHBOARD_STORAGE_PREFIX)
     ) {
-      return null;
+      snapshot.dashboardScopeKey = parsed.dashboardScopeKey;
     }
-    if (!isValidLimitRules(parsed.limitRules)) return null;
-    if (typeof parsed.alarmsMuted !== 'boolean') return null;
-    if (!isValidDashboardLayout(parsed.dashboardLayout)) return null;
-    if (!Array.isArray(parsed.vssMappings) || !parsed.vssMappings.every(isValidVssMapping)) {
-      return null;
+
+    if (Array.isArray(parsed.vssMappings)) {
+      const validMappings = parsed.vssMappings
+        .filter(isValidVssMapping)
+        .map((m) => ({ ...m }));
+      if (parsed.vssMappings.length === 0 || validMappings.length > 0) {
+        snapshot.vssMappings = validMappings;
+        recoveredFields += 1;
+      }
     }
-    const activeTab =
+
+    if (
       typeof parsed.activeTab === 'string' &&
       VALID_WORKSPACE_TABS.has(parsed.activeTab as WorkspaceTab)
-        ? (parsed.activeTab as WorkspaceTab)
-        : undefined;
-    const savedAtMs =
-      typeof parsed.savedAtMs === 'number' && Number.isFinite(parsed.savedAtMs)
-        ? parsed.savedAtMs
-        : Date.now();
-    return {
-      version: WORKSPACE_AUTOSAVE_VERSION,
-      traceViews: cloneTraceCollection(parsed.traceViews),
-      graphicsViews: cloneGraphicsCollection(parsed.graphicsViews),
-      derivedSignals: parsed.derivedSignals.map((d) => ({ ...d })),
-      limitRules: cloneLimitRules(parsed.limitRules),
-      alarmsMuted: parsed.alarmsMuted,
-      dashboardLayout:
-        sanitizeDashboardLayout(parsed.dashboardLayout) ?? createEmptyDashboardLayout(),
-      vssMappings: parsed.vssMappings.map((m) => ({ ...m })),
-      activeTab,
-      savedAtMs,
-    };
+    ) {
+      snapshot.activeTab = parsed.activeTab as WorkspaceTab;
+      recoveredFields += 1;
+    }
+
+    return recoveredFields > 0 ? snapshot : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Reconciles an autosaved dashboard layout against the active DBC/channel scope.
+ * - Never applies an autosaved layout saved under a different (or missing) DBC scope.
+ * - Never overwrites an existing non-empty scoped layout with an empty default.
+ */
+export function reconcileAutosavedDashboardForScope(input: {
+  storage: StorageLike | null | undefined;
+  scope: DashboardScopeSignature;
+  autosavedDashboard?: DashboardLayoutConfig;
+  autosavedDashboardScopeKey?: string;
+}): DashboardLayoutConfig {
+  const existing = loadScopedDashboardLayout(input.storage, input.scope);
+  const autosaved = input.autosavedDashboard
+    ? sanitizeDashboardLayout(input.autosavedDashboard)
+    : null;
+  const scopeMatches =
+    Boolean(input.autosavedDashboardScopeKey) &&
+    input.autosavedDashboardScopeKey === input.scope.storageKey;
+
+  if (autosaved && scopeMatches) {
+    const wouldClobberExistingWithEmpty =
+      autosaved.cards.length === 0 && existing.found && existing.layout.cards.length > 0;
+    if (!wouldClobberExistingWithEmpty) {
+      saveScopedDashboardLayout(input.storage, input.scope, autosaved);
+      return autosaved;
+    }
+  }
+
+  return existing.found ? existing.layout : createEmptyDashboardLayout();
 }
 
 export function loadWorkspaceAutosave(
@@ -590,13 +756,14 @@ export function saveWorkspaceAutosave(
   storage: StorageLike | null | undefined,
   workspace: FullWorkspaceState,
   activeTab?: WorkspaceTab,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  dashboardScopeKey?: string | null
 ): boolean {
   if (!storage) return false;
   try {
     storage.setItem(
       WORKSPACE_AUTOSAVE_STORAGE_KEY,
-      serializeWorkspaceAutosave(workspace, activeTab, nowMs)
+      serializeWorkspaceAutosave(workspace, activeTab, nowMs, dashboardScopeKey)
     );
     return true;
   } catch {

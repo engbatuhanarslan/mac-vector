@@ -13,19 +13,20 @@ import {
   formatClearSnapshotSummary,
   hasClearableBufferData,
   isEditableEventTarget,
+  restoreClearBuffersSnapshot,
   shouldTriggerClearBuffersShortcut,
   type ClearBuffersSnapshot,
 } from './utils/clearBuffersGuard';
 import {
   computeDashboardScope,
   createEmptyDashboardLayout,
-  loadScopedDashboardLayout,
   saveScopedDashboardLayout,
   type DashboardLayoutConfig,
   type StorageLike,
 } from './utils/liveSignalDashboard';
 import {
   loadWorkspaceAutosave,
+  reconcileAutosavedDashboardForScope,
   saveWorkspaceAutosave,
   type FullWorkspaceState,
 } from './utils/workspacePersistence';
@@ -210,6 +211,7 @@ export const App: React.FC = () => {
   );
   const [clearConfirmPending, setClearConfirmPending] = useState<boolean>(false);
   const [clearUndoSnapshot, setClearUndoSnapshot] = useState<ClearBuffersSnapshot | null>(null);
+  const clearUndoSnapshotRef = useRef<ClearBuffersSnapshot | null>(null);
   const clearUndoTimerRef = useRef<number | null>(null);
   const [activity, setActivity] = useState<ActivityEvent[]>(() => [
     {
@@ -285,10 +287,18 @@ export const App: React.FC = () => {
     () => initialAutosave?.vssMappings ?? []
   );
   const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig>(
-    () => initialAutosave?.dashboardLayout ?? createEmptyDashboardLayout()
+    () => createEmptyDashboardLayout()
   );
-  const pendingAutosaveDashboardRef = useRef<DashboardLayoutConfig | null>(
-    initialAutosave?.dashboardLayout ?? null
+  const pendingAutosaveDashboardRef = useRef<{
+    layout?: DashboardLayoutConfig;
+    scopeKey?: string;
+  } | null>(
+    initialAutosave?.dashboardLayout
+      ? {
+          layout: initialAutosave.dashboardLayout,
+          scopeKey: initialAutosave.dashboardScopeKey,
+        }
+      : null
   );
   const [dbcs, setDbcs] = useState<DbcSummary[]>([]);
   const [dbcDetails, setDbcDetails] = useState<Record<string, DbcDetail>>({});
@@ -361,7 +371,7 @@ export const App: React.FC = () => {
   });
   const limitRulesRef = useRef<Record<string, SignalLimitRule>>(limitRules);
   const [alarmsMuted, setAlarmsMuted] = useState<boolean>(() => {
-    if (initialAutosave) {
+    if (initialAutosave && typeof initialAutosave.alarmsMuted === 'boolean') {
       return initialAutosave.alarmsMuted;
     }
     try {
@@ -913,16 +923,15 @@ export const App: React.FC = () => {
       }
       const storage = getSafeLocalStorage();
       const scope = computeDashboardScope(chRes.configs, nextDetails);
-      if (pendingAutosaveDashboardRef.current) {
-        saveScopedDashboardLayout(storage, scope, pendingAutosaveDashboardRef.current);
-        setDashboardLayout(pendingAutosaveDashboardRef.current);
-        pendingAutosaveDashboardRef.current = null;
-      } else {
-        const { layout: scopedLayout, found } = loadScopedDashboardLayout(storage, scope);
-        if (found) {
-          setDashboardLayout(scopedLayout);
-        }
-      }
+      const pendingDash = pendingAutosaveDashboardRef.current;
+      pendingAutosaveDashboardRef.current = null;
+      const reconciledDashboard = reconcileAutosavedDashboardForScope({
+        storage,
+        scope,
+        autosavedDashboard: pendingDash?.layout,
+        autosavedDashboardScopeKey: pendingDash?.scopeKey,
+      });
+      setDashboardLayout(reconciledDashboard);
       setChannels(chRes.configs);
       setStatus(chRes.status);
       setInterfaces(hwRes);
@@ -1113,6 +1122,7 @@ export const App: React.FC = () => {
     setLimitStates({});
     clearActiveSignalCatalog();
     setClearConfirmPending(false);
+    clearUndoSnapshotRef.current = null;
     setClearUndoSnapshot(null);
     if (clearUndoTimerRef.current !== null) {
       window.clearTimeout(clearUndoTimerRef.current);
@@ -1147,7 +1157,13 @@ export const App: React.FC = () => {
     const snapshot = captureClearBuffersSnapshot(
       scrollFramesRef.current,
       overwriteMapRef.current,
-      signalBuffersRef.current
+      signalBuffersRef.current,
+      Date.now(),
+      {
+        activeSignalsTracker: activeSignalsTrackerRef.current,
+        limitStates: limitStatesRef.current,
+        nowMonoMs: performance.now(),
+      }
     );
     setScrollFrames([]);
     setOverwriteMap(new Map());
@@ -1157,48 +1173,55 @@ export const App: React.FC = () => {
     setLimitStates({});
     clearActiveSignalCatalog();
     setClearConfirmPending(false);
+    clearUndoSnapshotRef.current = snapshot;
     setClearUndoSnapshot(snapshot);
     pushActivity('info', `Cleared ${formatClearSnapshotSummary(snapshot)}`);
     if (clearUndoTimerRef.current !== null) {
       window.clearTimeout(clearUndoTimerRef.current);
     }
     clearUndoTimerRef.current = window.setTimeout(() => {
+      clearUndoSnapshotRef.current = null;
       setClearUndoSnapshot(null);
       clearUndoTimerRef.current = null;
     }, 15000);
   }, [clearActiveSignalCatalog, pushActivity]);
 
   const handleUndoClearBuffers = useCallback(() => {
-    setClearUndoSnapshot((snapshot) => {
-      if (!snapshot) return null;
-      setScrollFrames((current) =>
-        appendScrollFramesBuffer(snapshot.scrollFrames, current, MAX_SCROLL_BUFFER)
-      );
-      setOverwriteMap((current) => {
-        const merged = new Map(snapshot.overwriteMap);
-        for (const [k, v] of current.entries()) {
-          merged.set(k, v);
-        }
-        return merged;
-      });
-      for (const [key, savedPts] of snapshot.signalBuffers.entries()) {
-        const currentPts = signalBuffersRef.current.get(key) || [];
-        const combined = [...savedPts, ...currentPts];
-        signalBuffersRef.current.set(
-          key,
-          combined.length > MAX_SIGNAL_SAMPLES
-            ? combined.slice(combined.length - MAX_SIGNAL_SAMPLES)
-            : combined
-        );
-      }
-      setBufferSessionEpoch((n) => n + 1);
-      pushActivity('ok', `Restored ${formatClearSnapshotSummary(snapshot)}`);
-      return null;
-    });
+    const snapshot = clearUndoSnapshotRef.current;
+    if (!snapshot) return;
+    clearUndoSnapshotRef.current = null;
+    setClearUndoSnapshot(null);
     if (clearUndoTimerRef.current !== null) {
       window.clearTimeout(clearUndoTimerRef.current);
       clearUndoTimerRef.current = null;
     }
+
+    const restored = restoreClearBuffersSnapshot({
+      snapshot,
+      currentScrollFrames: scrollFramesRef.current,
+      currentOverwriteMap: overwriteMapRef.current,
+      currentSignalBuffers: signalBuffersRef.current,
+      currentActiveSignalsTracker: activeSignalsTrackerRef.current,
+      currentLimitStates: limitStatesRef.current,
+      maxScrollBuffer: MAX_SCROLL_BUFFER,
+      maxSignalSamples: MAX_SIGNAL_SAMPLES,
+      activeWindowMs: activeWindowMsRef.current,
+      nowMs: Date.now(),
+      nowMonoMs: performance.now(),
+    });
+
+    scrollFramesRef.current = restored.scrollFrames;
+    overwriteMapRef.current = restored.overwriteMap;
+    signalBuffersRef.current = restored.signalBuffers;
+    activeSignalsTrackerRef.current = restored.activeSignalsTracker;
+    limitStatesRef.current = restored.limitStates;
+
+    setScrollFrames(restored.scrollFrames);
+    setOverwriteMap(restored.overwriteMap);
+    setActiveCatalogSignals(restored.activeCatalogSignals);
+    setLimitStates(restored.limitStates);
+    setBufferSessionEpoch((n) => n + 1);
+    pushActivity('ok', `Restored ${formatClearSnapshotSummary(snapshot)}`);
   }, [pushActivity]);
 
   useEffect(() => {
@@ -1238,6 +1261,7 @@ export const App: React.FC = () => {
       limitStatesRef.current = {};
       setLimitStates({});
       setClearConfirmPending(false);
+      clearUndoSnapshotRef.current = null;
       setClearUndoSnapshot(null);
       if (clearUndoTimerRef.current !== null) {
         window.clearTimeout(clearUndoTimerRef.current);
@@ -1631,26 +1655,64 @@ export const App: React.FC = () => {
     ]
   );
 
+  const hasLoadedChannels = Object.keys(channels).length > 0;
+  const activeDashboardScopeKey = useMemo<string | null>(
+    () => (hasLoadedChannels ? computeDashboardScope(channels, dbcDetails).storageKey : null),
+    [hasLoadedChannels, channels, dbcDetails]
+  );
+
   const autosaveStateRef = useRef<{
     workspace: FullWorkspaceState;
     activeTab: WorkspaceTab;
+    dashboardScopeKey: string | null;
   }>({
     workspace: currentWorkspaceState,
     activeTab,
+    dashboardScopeKey: activeDashboardScopeKey,
   });
 
   useEffect(() => {
-    autosaveStateRef.current = { workspace: currentWorkspaceState, activeTab };
+    // When backend channels have not loaded yet, preserve any previously autosaved
+    // scoped dashboard layout instead of overwriting it with an empty default.
+    const effectiveWorkspace =
+      activeDashboardScopeKey === null && pendingAutosaveDashboardRef.current?.layout
+        ? {
+            ...currentWorkspaceState,
+            dashboardLayout: pendingAutosaveDashboardRef.current.layout,
+          }
+        : currentWorkspaceState;
+    const effectiveScopeKey =
+      activeDashboardScopeKey !== null
+        ? activeDashboardScopeKey
+        : pendingAutosaveDashboardRef.current?.scopeKey ?? null;
+
+    autosaveStateRef.current = {
+      workspace: effectiveWorkspace,
+      activeTab,
+      dashboardScopeKey: effectiveScopeKey,
+    };
     const timer = window.setTimeout(() => {
-      saveWorkspaceAutosave(getSafeLocalStorage(), currentWorkspaceState, activeTab);
+      saveWorkspaceAutosave(
+        getSafeLocalStorage(),
+        effectiveWorkspace,
+        activeTab,
+        Date.now(),
+        effectiveScopeKey
+      );
     }, WORKSPACE_AUTOSAVE_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [currentWorkspaceState, activeTab]);
+  }, [currentWorkspaceState, activeTab, activeDashboardScopeKey]);
 
   useEffect(() => {
     const flushAutosave = () => {
       const snap = autosaveStateRef.current;
-      saveWorkspaceAutosave(getSafeLocalStorage(), snap.workspace, snap.activeTab);
+      saveWorkspaceAutosave(
+        getSafeLocalStorage(),
+        snap.workspace,
+        snap.activeTab,
+        Date.now(),
+        snap.dashboardScopeKey
+      );
     };
     window.addEventListener('beforeunload', flushAutosave);
     window.addEventListener('pagehide', flushAutosave);
@@ -1826,7 +1888,13 @@ export const App: React.FC = () => {
                 ...restoredWorkspace,
                 graphicsViews: nextGraphicsViews,
               };
-              saveWorkspaceAutosave(getSafeLocalStorage(), finalWorkspace, 'bus_config');
+              saveWorkspaceAutosave(
+                getSafeLocalStorage(),
+                finalWorkspace,
+                'bus_config',
+                Date.now(),
+                nextScope.storageKey
+              );
 
               setProjectEpoch((n) => n + 1);
               setActiveTab('bus_config');
@@ -1955,6 +2023,7 @@ export const App: React.FC = () => {
                 type="button"
                 className="btn btn-xs"
                 onClick={() => {
+                  clearUndoSnapshotRef.current = null;
                   setClearUndoSnapshot(null);
                   if (clearUndoTimerRef.current !== null) {
                     window.clearTimeout(clearUndoTimerRef.current);
@@ -2231,7 +2300,7 @@ export const App: React.FC = () => {
             status={status}
             wsConnected={wsConnected}
             limitStates={limitStates}
-            initialLayout={dashboardLayout}
+            initialLayout={hasLoadedChannels ? dashboardLayout : undefined}
             onLayoutChange={setDashboardLayout}
             onPlotSignal={(key, unit, label) => {
               handlePlotFromTrace(key, unit, label);

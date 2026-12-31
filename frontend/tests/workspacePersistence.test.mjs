@@ -300,3 +300,216 @@ test('workspace autosave persists and restores all views and config without live
   storage.setItem(WORKSPACE_AUTOSAVE_STORAGE_KEY, '{not json');
   assert.equal(loadWorkspaceAutosave(storage), null);
 });
+
+test('dashboard autosave never overwrites an existing scoped layout after an offline load or across DBC scopes', async () => {
+  const {
+    loadWorkspaceAutosave,
+    reconcileAutosavedDashboardForScope,
+    saveWorkspaceAutosave,
+  } = await loadTsModule('src/utils/workspacePersistence.ts');
+  const {
+    computeDashboardScope,
+    createEmptyDashboardLayout,
+    loadScopedDashboardLayout,
+    saveScopedDashboardLayout,
+  } = await loadTsModule('src/utils/liveSignalDashboard.ts');
+  const {
+    createInitialGraphicsViewCollection,
+    createInitialTraceViewCollection,
+  } = await loadTsModule('src/utils/workspaceViews.ts');
+
+  const storage = createMemoryStorage();
+  const scopeA = computeDashboardScope(
+    { CAN1: { id: 'CAN1', dbc_ids: ['dbc_a'] } },
+    { dbc_a: { dbc_id: 'dbc_a', filename: 'powertrain.dbc' } }
+  );
+  const scopeB = computeDashboardScope(
+    { CAN1: { id: 'CAN1', dbc_ids: ['dbc_b'] } },
+    { dbc_b: { dbc_id: 'dbc_b', filename: 'chassis.dbc' } }
+  );
+
+  const layoutA = {
+    version: 1,
+    density: 'standard',
+    cards: [
+      {
+        key: 'CAN1.Inverter.MotorRPM',
+        channel: 'CAN1',
+        message: 'Inverter',
+        signal: 'MotorRPM',
+        unit: 'rpm',
+      },
+    ],
+  };
+  const layoutB = {
+    version: 1,
+    density: 'compact',
+    cards: [
+      {
+        key: 'CAN1.Brake.Pressure',
+        channel: 'CAN1',
+        message: 'Brake',
+        signal: 'Pressure',
+        unit: 'bar',
+      },
+    ],
+  };
+
+  // Existing saved layout for scopeA, no autosave yet
+  saveScopedDashboardLayout(storage, scopeA, layoutA);
+
+  // Defect 3: First load with backend unreachable (dashboardScopeKey = null) must not persist an empty dashboard
+  saveWorkspaceAutosave(
+    storage,
+    {
+      traceViews: createInitialTraceViewCollection(),
+      graphicsViews: createInitialGraphicsViewCollection(),
+      derivedSignals: [],
+      limitRules: {},
+      alarmsMuted: false,
+      dashboardLayout: createEmptyDashboardLayout(),
+      vssMappings: [],
+    },
+    'trace',
+    1700000001,
+    null
+  );
+  const offlineAutosave = loadWorkspaceAutosave(storage);
+  assert.ok(offlineAutosave);
+  assert.equal(offlineAutosave.dashboardLayout, undefined);
+  assert.equal(offlineAutosave.dashboardScopeKey, undefined);
+
+  // Second load with backend up reconciles scopeA -> preserves layoutA
+  const afterOfflineReconcile = reconcileAutosavedDashboardForScope({
+    storage,
+    scope: scopeA,
+    autosavedDashboard: offlineAutosave.dashboardLayout,
+    autosavedDashboardScopeKey: offlineAutosave.dashboardScopeKey,
+  });
+  assert.deepEqual(afterOfflineReconcile, layoutA);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeA).layout, layoutA);
+
+  // Even an explicit empty autosave for the same scope must never clobber an existing non-empty layout
+  const guardedEmpty = reconcileAutosavedDashboardForScope({
+    storage,
+    scope: scopeA,
+    autosavedDashboard: createEmptyDashboardLayout(),
+    autosavedDashboardScopeKey: scopeA.storageKey,
+  });
+  assert.deepEqual(guardedEmpty, layoutA);
+
+  // Defect 4: Autosaving layoutB under scopeB must NOT overwrite scopeA's layout on relaunch under scopeA
+  saveWorkspaceAutosave(
+    storage,
+    {
+      traceViews: createInitialTraceViewCollection(),
+      graphicsViews: createInitialGraphicsViewCollection(),
+      derivedSignals: [],
+      limitRules: {},
+      alarmsMuted: false,
+      dashboardLayout: layoutB,
+      vssMappings: [],
+    },
+    'dashboard',
+    1700000002,
+    scopeB.storageKey
+  );
+  const scopeBAutosave = loadWorkspaceAutosave(storage);
+  assert.equal(scopeBAutosave.dashboardScopeKey, scopeB.storageKey);
+
+  const relaunchUnderA = reconcileAutosavedDashboardForScope({
+    storage,
+    scope: scopeA,
+    autosavedDashboard: scopeBAutosave.dashboardLayout,
+    autosavedDashboardScopeKey: scopeBAutosave.dashboardScopeKey,
+  });
+  assert.deepEqual(relaunchUnderA, layoutA);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeA).layout, layoutA);
+
+  // Relaunching under scopeB DOES restore layoutB
+  const relaunchUnderB = reconcileAutosavedDashboardForScope({
+    storage,
+    scope: scopeB,
+    autosavedDashboard: scopeBAutosave.dashboardLayout,
+    autosavedDashboardScopeKey: scopeBAutosave.dashboardScopeKey,
+  });
+  assert.deepEqual(relaunchUnderB, layoutB);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeB).layout, layoutB);
+});
+
+test('partial autosave parsing keeps valid fields when one field or entry is invalid', async () => {
+  const {
+    parseWorkspaceAutosave,
+    serializeWorkspaceAutosave,
+  } = await loadTsModule('src/utils/workspacePersistence.ts');
+  const {
+    createGraphicsView,
+    createInitialGraphicsViewCollection,
+    createInitialTraceViewCollection,
+    createTraceView,
+  } = await loadTsModule('src/utils/workspaceViews.ts');
+
+  const validJson = serializeWorkspaceAutosave(
+    {
+      traceViews: createTraceView(createInitialTraceViewCollection()),
+      graphicsViews: createGraphicsView(createInitialGraphicsViewCollection()),
+      derivedSignals: [
+        {
+          id: 'drv-1',
+          key: 'MATH.Power',
+          name: 'Power',
+          operandAKey: 'CAN1.BMS.V',
+          operator: '*',
+          operandBKey: 'CAN1.BMS.I',
+          unit: 'W',
+        },
+      ],
+      limitRules: {
+        'MATH.Power': { key: 'MATH.Power', enabled: true, min: 0, max: 1000 },
+      },
+      alarmsMuted: true,
+      dashboardLayout: {
+        version: 1,
+        density: 'compact',
+        cards: [
+          {
+            key: 'MATH.Power',
+            channel: 'MATH',
+            message: 'Derived',
+            signal: 'Power',
+            unit: 'W',
+          },
+        ],
+      },
+      vssMappings: [
+        {
+          dbc_message: 'CCVS1',
+          dbc_signal: 'WheelBasedVehicleSpeed',
+          source_unit: 'km/h',
+          vss_path: 'Vehicle.Speed',
+        },
+      ],
+    },
+    'graphics',
+    1700000010
+  );
+
+  // Corrupt vssMappings completely, corrupt one limit rule, and corrupt one derived signal entry
+  const corrupted = JSON.parse(validJson);
+  corrupted.vssMappings = 'not-an-array';
+  corrupted.limitRules.BAD = { key: 'BAD', enabled: true, min: 'nan', max: 10 };
+  corrupted.derivedSignals.push({ id: 'bad', operator: '^' });
+  corrupted.activeTab = 'nonexistent_tab';
+
+  const recovered = parseWorkspaceAutosave(JSON.stringify(corrupted));
+  assert.ok(recovered, 'Autosave with one invalid field must still recover valid fields');
+  assert.equal(recovered.traceViews?.views.length, 2);
+  assert.equal(recovered.graphicsViews?.views.length, 2);
+  assert.equal(recovered.derivedSignals?.length, 1);
+  assert.equal(recovered.derivedSignals?.[0].key, 'MATH.Power');
+  assert.deepEqual(Object.keys(recovered.limitRules || {}), ['MATH.Power']);
+  assert.equal(recovered.alarmsMuted, true);
+  assert.equal(recovered.dashboardLayout?.cards.length, 1);
+  assert.equal(recovered.vssMappings, undefined);
+  assert.equal(recovered.activeTab, undefined);
+});

@@ -163,3 +163,131 @@ test('captureClearBuffersSnapshot clones frames, overwrite entries, and signal b
     '1 frame, 1 unique ID, 1 signal series'
   );
 });
+
+test('Clear Undo restores frames, signal buffers, active signal catalog, and limit states without duplicating samples', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const {
+    captureClearBuffersSnapshot,
+    restoreClearBuffersSnapshot,
+  } = await loadTsModule('src/utils/clearBuffersGuard.ts');
+
+  const frame1 = {
+    seq: 1,
+    timestamp: 10.0,
+    channel: 'CAN1',
+    direction: 'Rx',
+    arbitration_id: 0x100,
+    id_hex: '0x100',
+    is_extended: false,
+    is_fd: false,
+    is_remote: false,
+    is_error: false,
+    dlc: 8,
+    data_hex: '01 02 03 04 05 06 07 08',
+  };
+  const frame2 = { ...frame1, seq: 2, timestamp: 11.0 };
+
+  const overwrite = new Map([
+    [
+      'CAN1:Rx:std:256',
+      {
+        key: 'CAN1:Rx:std:256',
+        frame: frame1,
+        count: 5,
+        firstRelTime: 1.0,
+        lastCycleMs: 20,
+        avgCycleMs: 20,
+        minCycleMs: 19,
+        maxCycleMs: 21,
+        changedByteMask: [],
+      },
+    ],
+  ]);
+  const signals = new Map([
+    ['CAN1.Motor.RPM', [{ t: 10.0, v: 3200 }]],
+  ]);
+  const activeTracker = new Map([
+    [
+      'CAN1.Motor.RPM',
+      {
+        key: 'CAN1.Motor.RPM',
+        channel: 'CAN1',
+        message: 'Motor',
+        signal: 'RPM',
+        unit: 'rpm',
+        lastValue: 3200,
+        lastSeenMonoMs: 1000,
+      },
+    ],
+  ]);
+  const limitStates = {
+    'CAN1.Motor.RPM': {
+      key: 'CAN1.Motor.RPM',
+      breached: true,
+      direction: 'high',
+      value: 3200,
+      threshold: 3000,
+      breachedSinceMs: 5000,
+      transientBreach: true,
+      transientDirection: 'high',
+      transientPeakValue: 3200,
+      transientThreshold: 3000,
+      transientUntilMs: 9000,
+    },
+  };
+
+  const snap = captureClearBuffersSnapshot([frame1], overwrite, signals, 6000, {
+    activeSignalsTracker: activeTracker,
+    limitStates,
+    nowMonoMs: 1500,
+  });
+
+  // Simulate clear wiping live state, then one new frame arriving before Undo
+  const restored = restoreClearBuffersSnapshot({
+    snapshot: snap,
+    currentScrollFrames: [frame2],
+    currentOverwriteMap: new Map(),
+    currentSignalBuffers: new Map([['CAN1.Motor.RPM', [{ t: 11.0, v: 3300 }]]]),
+    currentActiveSignalsTracker: new Map(),
+    currentLimitStates: {},
+    maxScrollBuffer: 3000,
+    maxSignalSamples: 3600,
+    activeWindowMs: 5000,
+    nowMs: 8000,
+    nowMonoMs: 3500,
+  });
+
+  // Exact merge with zero duplicate samples
+  assert.deepEqual(
+    restored.scrollFrames.map((f) => f.seq),
+    [1, 2]
+  );
+  assert.deepEqual(restored.signalBuffers.get('CAN1.Motor.RPM'), [
+    { t: 10.0, v: 3200 },
+    { t: 11.0, v: 3300 },
+  ]);
+  assert.equal(restored.overwriteMap.get('CAN1:Rx:std:256').count, 5);
+
+  // Active signal catalog and limit states are restored with pause-shifted expiry
+  assert.equal(restored.activeSignalsTracker.has('CAN1.Motor.RPM'), true);
+  assert.equal(restored.activeCatalogSignals.length, 1);
+  assert.equal(restored.activeCatalogSignals[0].key, 'CAN1.Motor.RPM');
+  assert.equal(restored.limitStates['CAN1.Motor.RPM'].breached, true);
+  assert.equal(restored.limitStates['CAN1.Motor.RPM'].transientUntilMs, 11000);
+
+  // App.tsx handleUndoClearBuffers must not mutate refs or call setters inside a React state updater
+  const appSource = fs.readFileSync(
+    fileURLToPath(new URL('../src/App.tsx', import.meta.url)),
+    'utf-8'
+  );
+  const undoMatch = appSource.match(
+    /const handleUndoClearBuffers = useCallback\(\(\) => \{[\s\S]*?\}, \[pushActivity\]\);/
+  );
+  assert.ok(undoMatch, 'handleUndoClearBuffers must exist in App.tsx');
+  assert.doesNotMatch(
+    undoMatch[0],
+    /setClearUndoSnapshot\(\(/,
+    'handleUndoClearBuffers must not execute side effects inside a setClearUndoSnapshot updater'
+  );
+});

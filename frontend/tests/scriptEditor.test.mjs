@@ -221,3 +221,82 @@ test('scriptEditor draft preservation: tracks dirty state across edits, saves, t
     'load template "Health Audit"'
   );
 });
+
+test('scriptEditor regression: typing while Save is in flight preserves newer text and keeps draft dirty', async () => {
+  const {
+    applySavedScriptToDraft,
+    createInitialScriptDraft,
+    isScriptDraftDirty,
+  } = await loadTsModule('src/utils/scriptEditor.ts');
+
+  const submittedCode = 'x = 1\n';
+  const beforeSave = createInitialScriptDraft({
+    code: submittedCode,
+    filename: 'audit.py',
+    activeScriptName: 'audit.py',
+    initializedFromServer: true,
+  });
+
+  // User types newer code while Save('x = 1\n') is still in flight
+  const editedDuringSave = { ...beforeSave, code: 'x = 1\ny = 2\n' };
+  const afterSaveResponse = applySavedScriptToDraft(
+    editedDuringSave,
+    'audit.py',
+    submittedCode,
+    'audit.py'
+  );
+
+  assert.equal(afterSaveResponse.code, 'x = 1\ny = 2\n');
+  assert.equal(afterSaveResponse.savedBaselineCode, 'x = 1\n');
+  assert.equal(afterSaveResponse.activeScriptName, 'audit.py');
+  assert.equal(isScriptDraftDirty(afterSaveResponse), true);
+
+  // If user also edited filename during save, preserve the newer filenameDraft too
+  const renamedDuringSave = { ...beforeSave, filenameDraft: 'audit_v2.py' };
+  const afterSaveWithRename = applySavedScriptToDraft(
+    renamedDuringSave,
+    'audit.py',
+    submittedCode,
+    'audit.py'
+  );
+  assert.equal(afterSaveWithRename.filenameDraft, 'audit_v2.py');
+  assert.equal(afterSaveWithRename.savedBaselineFilename, 'audit.py');
+  assert.equal(isScriptDraftDirty(afterSaveWithRename), true);
+});
+
+test('scriptEditor regression: deleting the active script marks leftover editor code as unsaved', async () => {
+  const {
+    applyDeletedScriptToDraft,
+    applySavedScriptToDraft,
+    createInitialScriptDraft,
+    isScriptDraftDirty,
+  } = await loadTsModule('src/utils/scriptEditor.ts');
+
+  const savedDraft = createInitialScriptDraft({
+    code: 'mv.log("keep me")\n',
+    filename: 'audit.py',
+    activeScriptName: 'audit.py',
+    initializedFromServer: true,
+  });
+  assert.equal(isScriptDraftDirty(savedDraft), false);
+
+  // Deleting an unrelated script must not mark the active script dirty
+  const afterOtherDelete = applyDeletedScriptToDraft(savedDraft, 'other.py');
+  assert.equal(afterOtherDelete.activeScriptName, 'audit.py');
+  assert.equal(isScriptDraftDirty(afterOtherDelete), false);
+
+  // Deleting the active script leaves its code in the editor as unsaved so New/Load must prompt
+  const afterActiveDelete = applyDeletedScriptToDraft(savedDraft, 'audit.py');
+  assert.equal(afterActiveDelete.activeScriptName, '');
+  assert.equal(afterActiveDelete.code, 'mv.log("keep me")\n');
+  assert.equal(isScriptDraftDirty(afterActiveDelete), true);
+
+  // Saving the leftover code clears dirty state again
+  const reSaved = applySavedScriptToDraft(
+    afterActiveDelete,
+    'audit.py',
+    afterActiveDelete.code,
+    afterActiveDelete.filenameDraft
+  );
+  assert.equal(isScriptDraftDirty(reSaved), false);
+});
