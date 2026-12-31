@@ -620,3 +620,49 @@ export interface ScriptRunResponse {
   error_line: number | null;
   diagnostics: ScriptDiagnostic[];
 }
+
+export type Ets2ReceiverState = 'stopped' | 'waiting' | 'live' | 'paused' | 'disconnected' | 'error';
+
+export interface Ets2SignalReading {
+  path: string;            // "Vehicle.Speed" | "Vehicle.Powertrain.CombustionEngine.Speed"
+  value: number | null;    // null when missing/unavailable — NEVER coerce to 0
+  raw_mps?: number | null; // present on Vehicle.Speed
+  unit: string;            // "km/h" | "rpm"
+  available: boolean;
+}
+
+export interface Ets2HistorySample {
+  sequence: number;
+  segment_id: number;
+  paused: boolean;
+  paused_simulation_us: number;
+  sample_interval_ms: number | null;
+  timer_restart: boolean;
+  is_fixture_data: boolean;
+  received_monotonic_s: number;
+  speed_kmh: number | null;
+  speed_mps: number | null;
+  rpm: number | null;
+}
+
+export interface Ets2TelemetryStatus {
+  running: boolean;
+  state: Ets2ReceiverState;
+  socket_path: string;
+  is_fixture_data: boolean;
+  source: string | null;
+  sequence: number | null;
+  segment_id: number;
+  paused: boolean;
+  paused_simulation_us: number | null;
+  sample_interval_ms: number | null;
+  sample_count: number;
+  dropped_count: number;
+  last_received_age_ms: number | null;
+  signals: {
+    'Vehicle.Speed': Ets2SignalReading;
+    'Vehicle.Powertrain.CombustionEngine.Speed': Ets2SignalReading;
+  };
+  history: Ets2HistorySample[];
+  error: string | null;
+}
