@@ -268,5 +268,8 @@ export function createSingleFlightFrameScheduler(
     isInFlight() {
       return inFlight;
     },
+    hasPending() {
+      return inFlight || pending !== null || debounceTimer !== null;
+    },
   };
 }

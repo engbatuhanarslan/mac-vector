@@ -647,3 +647,52 @@ def test_cancellation_isolated_per_client_id() -> None:
     assert ev_b.is_set() is False
     _finish_request("frames", "/same/file.csv", ev_a, "client-a")
     _finish_request("frames", "/same/file.csv", ev_b, "client-b")
+
+
+def test_long_out_of_order_recording_exact_cursor_and_fast_seek(tmp_path: Path) -> None:
+    """Regression test for Bug #1: >50,000-frame out-of-order CSV/ASC/BLF must return exact cursor."""
+    client = _make_client(tmp_path, load_dbc=True)
+    rec_dir = tmp_path / "recordings"
+    dbc_loaded = client.app.state.coordinator.dbc_engine.get_loaded("dbc_powertrain_ev")
+    assert dbc_loaded is not None
+    msg = next(m for m in dbc_loaded.db.messages if not m.is_extended_frame and m.signals)
+    sig = msg.signals[0]
+    lo = sig.minimum if sig.minimum is not None else 0.0
+    hi = sig.maximum if sig.maximum is not None else (lo + 10.0)
+
+    def enc(frac: float) -> bytes:
+        payload = {s.name: (s.minimum if s.minimum is not None else 0) for s in msg.signals}
+        payload[sig.name] = max(lo, min(hi, lo + (hi - lo) * frac))
+        return msg.encode(payload, strict=False)
+
+    # 60,000 frames (> MAX_CURSOR_BACKSCAN_FRAMES = 50,000), single swapped pair at indices 500 & 501.
+    N = 60_000
+    enc_table = [enc((k % 11) / 10.0) for k in range(11)]
+    val_table = [float(msg.decode(d, decode_choices=False)[sig.name]) for d in enc_table]
+    rows: list[tuple[float, str, str, int, bytes, bool]] = []
+    for i in range(N):
+        rows.append((i * 0.001, "CAN1", "Rx", msg.frame_id, enc_table[i % 11], False))
+    # Swap 500 and 501 so the whole file is flagged has_out_of_order = True.
+    rows[500], rows[501] = rows[501], rows[500]
+    rows[500] = (501 * 0.001, *rows[500][1:])
+    rows[501] = (500 * 0.001, *rows[501][1:])
+
+    fname = "ooo_60k.csv"
+    _write_csv(rec_dir / fname, rows)
+    key = make_signal_key("CAN1", msg.frame_id, False, msg.name, sig.name)
+    opened = client.post("/api/logging/review/open", json={"filename": fname}).json()
+    assert opened["has_out_of_order"] is True
+    assert opened["frame_count"] == N
+
+    # Probe before and well after frame 50,000: must match brute-force exact value, NEVER stale 49.999s!
+    for probe_t in (10.0, 49.5, 55.0, 59.999):
+        target_i = int(round(probe_t * 1000))
+        expected_val = val_table[target_i % 11]
+        win = client.post(
+            "/api/logging/review/frames",
+            json={"filename": fname, "time_s": probe_t, "limit": 50, "signal_keys": [key]},
+        ).json()
+        cv = win["cursor_values"][key]
+        assert cv["status"] == "ok", f"unexpected status at {probe_t}: {cv}"
+        assert cv["rel_time"] == pytest.approx(probe_t, abs=1e-6)
+        assert cv["value"] == pytest.approx(expected_val, rel=1e-4, abs=1e-4)

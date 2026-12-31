@@ -982,18 +982,34 @@ def open_recording_review(
 def _find_seek_checkpoint_index(
     checkpoints: list[_Checkpoint], target_ts: float, has_out_of_order: bool
 ) -> int:
-    if not checkpoints or has_out_of_order:
+    """Return a checkpoint index guaranteed to precede the first row with ``ts > target_ts``.
+
+    Works for both monotonic and out-of-order logs: any checkpoint whose ``max_ts <= target_ts``
+    cannot contain the first row exceeding ``target_ts``, so we start one checkpoint before the
+    first checkpoint with ``max_ts > target_ts - 1e-6``.
+    """
+    if not checkpoints:
         return 0
-    lo, hi = 0, len(checkpoints) - 1
-    best = 0
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        if checkpoints[mid].min_ts <= target_ts:
-            best = mid
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return max(0, best - 1)
+    if not has_out_of_order:
+        lo, hi = 0, len(checkpoints) - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if checkpoints[mid].min_ts <= target_ts:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return max(0, best - 1)
+
+    # Out-of-order: linear scan over small checkpoint list (<= ~1,200 entries for 5M frames).
+    threshold = target_ts - 1e-6
+    first_possible = len(checkpoints) - 1
+    for i, cp in enumerate(checkpoints):
+        if cp.max_ts >= threshold:
+            first_possible = i
+            break
+    return max(0, first_possible - 1)
 
 
 def _iter_rows_from_checkpoint(
@@ -1186,24 +1202,45 @@ def _resolve_cursor_values(
         return row_rel, idx + 1, ts, decoded
 
     if index.has_out_of_order:
-        # Out-of-order: scan all checkpoints that could hold a frame <= target_rel_t
-        # (bounded by MAX_CURSOR_BACKSCAN_FRAMES) and pick the latest (row_rel, seq).
+        # Out-of-order: scan candidate checkpoints (min_ts <= target_abs) ordered by highest
+        # max_ts first so we find the latest possible sample immediately and can PROVE optimality.
+        # Never return status="ok" unless no remaining unchecked checkpoint can beat our best sample.
         target_abs = start_time + target_rel_t
         best_for_key: dict[str, tuple[float, int, dict[str, Any]]] = {}
         scanned = 0
         hit_limit = False
 
         if index.checkpoints:
-            for ci, cp in enumerate(index.checkpoints):
+            candidates: list[tuple[float, int, _Checkpoint]] = [
+                (cp.max_ts, ci, cp)
+                for ci, cp in enumerate(index.checkpoints)
+                if cp.min_ts <= target_abs + 1e-6
+            ]
+            # Sort descending by (min(cp.max_ts, target_abs), cp_index) — checkpoints closer to
+            # target_abs first, breaking ties by later file index.
+            candidates.sort(key=lambda item: (min(item[0], target_abs), item[1]), reverse=True)
+
+            # Precompute suffix maximum of effective cp.max_ts so we know in O(1) whether ANY
+            # remaining candidate checkpoint could contain a sample newer than best_for_key[k].
+            for pos, (cp_max_ts, ci, _cp) in enumerate(candidates):
                 if cancel_event is not None and cancel_event.is_set():
+                    hit_limit = True
                     break
-                if cp.min_ts > target_abs + 1e-6:
-                    continue
+                # Stop early ONLY when every requested signal has a proven optimal sample:
+                # its rel_time is strictly greater than EVERY remaining candidate's effective max_ts.
+                max_remaining_rel = _rel_time_rounded(
+                    max(min(c[0], target_abs) for c in candidates[pos:]), start_time
+                )
+                if (
+                    len(best_for_key) == len(remaining)
+                    and all(best_for_key[k][0] > max_remaining_rel for k in remaining)
+                ):
+                    break
                 if scanned >= MAX_CURSOR_BACKSCAN_FRAMES:
                     hit_limit = True
                     break
                 chunk = _iter_single_checkpoint(index, ci, cancel_event)
-                for row in chunk:
+                for row in reversed(chunk):
                     if scanned >= MAX_CURSOR_BACKSCAN_FRAMES:
                         hit_limit = True
                         break
@@ -1215,10 +1252,14 @@ def _resolve_cursor_values(
                     targets = targets_by_fkey[(row[2], row[4], row[6])]
                     for full_key, sig_name in targets:
                         entry = decoded.get(sig_name)
-                        if entry is None or entry.value is None or (isinstance(entry.value, float) and not math.isfinite(entry.value)):
+                        if (
+                            entry is None
+                            or entry.value is None
+                            or (isinstance(entry.value, float) and not math.isfinite(entry.value))
+                        ):
                             continue
                         prev = best_for_key.get(full_key)
-                        if prev is None or (row_rel, seq) >= (prev[0], prev[1]):
+                        if prev is None or (row_rel, seq) > (prev[0], prev[1]):
                             best_for_key[full_key] = (
                                 row_rel,
                                 seq,
@@ -1231,6 +1272,25 @@ def _resolve_cursor_values(
                                     "status": "ok",
                                 },
                             )
+                if pos + 1 < len(candidates):
+                    next_max_rel = _rel_time_rounded(
+                        max(min(c[0], target_abs) for c in candidates[pos + 1 :]), start_time
+                    )
+                else:
+                    next_max_rel = -math.inf
+                if (
+                    len(best_for_key) == len(remaining)
+                    and all(best_for_key[k][0] > next_max_rel for k in remaining)
+                ):
+                    break
+
+            if hit_limit:
+                unproven_max_rel = _rel_time_rounded(
+                    max(min(c[0], target_abs) for c in candidates[pos:]) if pos < len(candidates) else -math.inf,
+                    start_time,
+                )
+            else:
+                unproven_max_rel = -math.inf
         else:
             for row in already_seen_rows:
                 scanned += 1
@@ -1241,10 +1301,14 @@ def _resolve_cursor_values(
                 targets = targets_by_fkey[(row[2], row[4], row[6])]
                 for full_key, sig_name in targets:
                     entry = decoded.get(sig_name)
-                    if entry is None or entry.value is None or (isinstance(entry.value, float) and not math.isfinite(entry.value)):
+                    if (
+                        entry is None
+                        or entry.value is None
+                        or (isinstance(entry.value, float) and not math.isfinite(entry.value))
+                    ):
                         continue
                     prev = best_for_key.get(full_key)
-                    if prev is None or (row_rel, seq) >= (prev[0], prev[1]):
+                    if prev is None or (row_rel, seq) > (prev[0], prev[1]):
                         best_for_key[full_key] = (
                             row_rel,
                             seq,
@@ -1257,10 +1321,11 @@ def _resolve_cursor_values(
                                 "status": "ok",
                             },
                         )
+            unproven_max_rel = -math.inf
 
         for key in remaining:
             found = best_for_key.get(key)
-            if found is not None:
+            if found is not None and (not hit_limit or found[0] > unproven_max_rel):
                 result[key] = found[2]
             else:
                 result[key] = {

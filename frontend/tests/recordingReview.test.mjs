@@ -111,7 +111,9 @@ test('createSingleFlightFrameScheduler enforces single in-flight request, coales
 
   // Cancel clears a queued debounced timer so opening a new file never fires the old file's timer.
   scheduler.schedule({ filename: 'old.csv', timeS: 9, signalKeys: [] }, 25);
+  assert.equal(scheduler.hasPending(), true, 'queued debounce timer must report hasPending()');
   scheduler.cancel();
+  assert.equal(scheduler.hasPending(), false);
   await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(started, ['a.csv@1', 'a.csv@5']);
 });

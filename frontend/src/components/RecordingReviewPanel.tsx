@@ -83,6 +83,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   const summaryRef = useRef<RecordingReviewSummary | null>(null);
   const cursorTimeRef = useRef<number>(0);
   const needsRefetchOnActiveRef = useRef<boolean>(false);
+  const pendingDbcRefreshRef = useRef<boolean>(false);
   const lastDbcSigRef = useRef<string>(dbcSignature);
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
@@ -143,29 +144,6 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    if (isActive) {
-      void refreshFiles();
-      const openSummary = summaryRef.current;
-      if (needsRefetchOnActiveRef.current && openSummary && !openSummary.empty) {
-        needsRefetchOnActiveRef.current = false;
-        frameSchedulerRef.current.requestImmediate({
-          filename: openSummary.filename,
-          timeS: cursorTimeRef.current,
-          signalKeys: selectedKeysRef.current,
-        });
-      }
-    } else {
-      // If a frame request is in flight or queued when leaving the tab, cancel it cleanly
-      // and mark it for refetch when returning so the UI never gets stuck on "Loading window…".
-      if (frameSchedulerRef.current.isInFlight()) {
-        needsRefetchOnActiveRef.current = true;
-      }
-      frameSchedulerRef.current.cancel();
-      setLoadingFrames(false);
-    }
-  }, [isActive, refreshFiles]);
-
-  useEffect(() => {
     const scheduler = frameSchedulerRef.current;
     return () => scheduler.cancel();
   }, []);
@@ -220,9 +198,13 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
         const keepCursor = Boolean(options?.preserveCursor);
         const nextCursor = keepCursor ? clampCursorTime(cursorTimeRef.current, res.duration_s) : 0;
         const availableKeys = new Set(res.signals.map((s) => s.key));
-        const nextKeys = keepCursor
+        const keptKeys = keepCursor
           ? selectedKeysRef.current.filter((k) => availableKeys.has(k))
-          : res.signals.slice(0, Math.min(3, res.signals.length)).map((s) => s.key);
+          : [];
+        const nextKeys =
+          keptKeys.length > 0
+            ? keptKeys
+            : res.signals.slice(0, Math.min(3, res.signals.length)).map((s) => s.key);
         setSummary(res);
         setCursorTimeS(nextCursor);
         setFrames([]);
@@ -261,13 +243,44 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
     [loadSignals]
   );
 
-  // Refresh the signal catalog when DBCs are added/removed while a recording is open.
+  useEffect(() => {
+    if (isActive) {
+      void refreshFiles();
+      const openSummary = summaryRef.current;
+      if (pendingDbcRefreshRef.current && openSummary) {
+        pendingDbcRefreshRef.current = false;
+        needsRefetchOnActiveRef.current = false;
+        void handleOpenRecording(openSummary.filename, { preserveCursor: true });
+      } else if (needsRefetchOnActiveRef.current && openSummary && !openSummary.empty) {
+        needsRefetchOnActiveRef.current = false;
+        frameSchedulerRef.current.requestImmediate({
+          filename: openSummary.filename,
+          timeS: cursorTimeRef.current,
+          signalKeys: selectedKeysRef.current,
+        });
+      }
+    } else {
+      // Capture both in-flight AND queued (debounced 35 ms) frame requests before cancelling.
+      if (frameSchedulerRef.current.hasPending()) {
+        needsRefetchOnActiveRef.current = true;
+      }
+      frameSchedulerRef.current.cancel();
+      setLoadingFrames(false);
+    }
+  }, [isActive, refreshFiles, handleOpenRecording]);
+
+  // Refresh the signal catalog when DBCs are added/removed/edited/rebound while a recording is open.
+  // If the tab is hidden (the normal flow when uploading/editing DBCs), defer the refresh until active.
   useEffect(() => {
     if (dbcSignature === lastDbcSigRef.current) return;
     lastDbcSigRef.current = dbcSignature;
     const openSummary = summaryRef.current;
-    if (openSummary && isActiveRef.current) {
+    if (!openSummary) return;
+    if (isActiveRef.current) {
+      pendingDbcRefreshRef.current = false;
       void handleOpenRecording(openSummary.filename, { preserveCursor: true });
+    } else {
+      pendingDbcRefreshRef.current = true;
     }
   }, [dbcSignature, handleOpenRecording]);
 

@@ -2446,7 +2446,26 @@ export const App: React.FC = () => {
           >
             <RecordingReviewPanel
               isActive={activeTab === 'recording_review'}
-              dbcSignature={dbcs.map((d) => d.dbc_id).sort().join(',')}
+              dbcSignature={[
+                dbcs
+                  .map((d) => `${d.dbc_id}:${d.message_count}:${d.signal_count}`)
+                  .sort()
+                  .join(','),
+                Object.keys(dbcDetails)
+                  .sort()
+                  .map((id) => {
+                    const msgs = dbcDetails[id]?.messages ?? [];
+                    const sigHash = msgs
+                      .map((m) => `${m.frame_id}:${m.is_extended ? 1 : 0}:${m.name}:${m.signals.map((s) => `${s.name}@${s.start_bit}.${s.length}`).join('.')}`)
+                      .join(';');
+                    return `${id}[${sigHash}]`;
+                  })
+                  .join('|'),
+                Object.keys(channels)
+                  .sort()
+                  .map((ch) => `${ch}=${(channels[ch]?.dbc_ids ?? []).join(',')}`)
+                  .join(';'),
+              ].join('#')}
             />
           </div>
         )}
