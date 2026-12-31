@@ -1,4 +1,5 @@
 import type { Suggestion } from '../components/VssSuggestions';
+import { formatLogUploadHttpError } from '../utils/logImport';
 import type {
   AutomationScriptDetail,
   AutomationScriptListResponse,
@@ -182,6 +183,23 @@ export const api = {
       method: 'POST',
     }),
   listLogFiles: () => apiJson<LogFileMetadata[]>('/api/logging/files'),
+  uploadLogFile: async (file: File): Promise<{ filename: string; size_bytes: number }> => {
+    const formData = new FormData();
+    formData.append('file', file, file.name);
+    const res = await fetch(`${getApiBase()}/api/logging/upload`, {
+      method: 'POST',
+      body: formData,
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({ detail: res.statusText }));
+      throw formatLogUploadHttpError(
+        res.status,
+        typeof errBody.detail === 'string' ? errBody.detail : undefined,
+        file.name
+      );
+    }
+    return res.json() as Promise<{ filename: string; size_bytes: number }>;
+  },
   getLoggingTrigger: () => apiJson<RecordingTriggerState>('/api/logging/trigger'),
   saveLoggingTrigger: (payload: RecordingTriggerConfig) =>
     apiJson<RecordingTriggerState>('/api/logging/trigger', {

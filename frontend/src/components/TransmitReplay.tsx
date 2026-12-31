@@ -32,6 +32,11 @@ import {
   summarizeSignalValuesPreview,
 } from '../utils/txMessageList';
 import type { ActiveCatalogSignal } from '../utils/activeSignalCatalog';
+import {
+  formatLogByteSize,
+  LOG_IMPORT_ACCEPT,
+  validateLogImportFile,
+} from '../utils/logImport';
 import { RecordingTriggerControl } from './RecordingTriggerControl';
 import { UdsLogViewerPanel } from './UdsLogViewerPanel';
 
@@ -202,6 +207,12 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     { filename: string; format: string; size_bytes: number; modified_at: number }[]
   >([]);
   const [replaySpeed, setReplaySpeed] = useState<number>(1.0);
+  const [importingLog, setImportingLog] = useState<boolean>(false);
+  const [logImportNotice, setLogImportNotice] = useState<{
+    text: string;
+    kind: 'ok' | 'error';
+  } | null>(null);
+  const logImportInputRef = useRef<HTMLInputElement | null>(null);
 
   // Keep txChannel pointing at an existing channel if channel map changes
   useEffect(() => {
@@ -1094,6 +1105,36 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
         text: `Replay error: ${err instanceof Error ? err.message : String(err)}`,
         kind: 'error',
       });
+    }
+  };
+
+  const handleImportLogFile = async (file: File) => {
+    if (importingLog) return;
+    const precheck = validateLogImportFile(file);
+    if (!precheck.valid) {
+      setLogImportNotice({
+        text: precheck.error || 'Unsupported log file.',
+        kind: 'error',
+      });
+      return;
+    }
+
+    setImportingLog(true);
+    setLogImportNotice(null);
+    try {
+      const uploaded = await api.uploadLogFile(file);
+      await refreshJobsAndLogs();
+      setLogImportNotice({
+        text: `Imported "${uploaded.filename}" (${formatLogByteSize(uploaded.size_bytes)}) — ready for Offline Replay, UDS Viewer, Scripts, and PDF reports.`,
+        kind: 'ok',
+      });
+    } catch (err) {
+      setLogImportNotice({
+        text: err instanceof Error ? err.message : 'Failed to import log file.',
+        kind: 'error',
+      });
+    } finally {
+      setImportingLog(false);
     }
   };
 
@@ -2481,9 +2522,32 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             dbcDetails={dbcDetails}
           />
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <h3 className="section-heading">Recorded Log Files &amp; Offline Replay</h3>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <input
+                ref={logImportInputRef}
+                id="input-import-log-file"
+                type="file"
+                accept={LOG_IMPORT_ACCEPT}
+                hidden
+                aria-label="Import external CAN log file (.asc, .blf, .csv)"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) void handleImportLogFile(file);
+                }}
+              />
+              <button
+                id="btn-import-log-file"
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={importingLog}
+                onClick={() => logImportInputRef.current?.click()}
+                title="Import an external .asc, .blf, or .csv CAN log into the recordings folder"
+              >
+                {importingLog ? 'Importing…' : '↑ Import Log (.asc/.blf/.csv)'}
+              </button>
               <label htmlFor="sel-replay-speed" className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                 Replay Speed:
               </label>
@@ -2515,6 +2579,18 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
             </div>
           </div>
 
+          {logImportNotice && (
+            <div
+              id="log-import-status"
+              role={logImportNotice.kind === 'error' ? 'alert' : 'status'}
+              className={`notice-banner ${
+                logImportNotice.kind === 'error' ? 'notice-banner-error' : 'notice-banner-ok'
+              }`}
+            >
+              {logImportNotice.text}
+            </div>
+          )}
+
           <table className="data-table">
             <thead>
               <tr>
@@ -2528,7 +2604,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               {logFiles.length === 0 && (
                 <tr>
                   <td colSpan={4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '18px' }}>
-                    No log files recorded yet. Start a measurement and click &quot;Start Recording&quot; above.
+                    No log files yet. Start a recording above or click &quot;Import Log&quot; to load an external .asc, .blf, or .csv file.
                   </td>
                 </tr>
               )}
