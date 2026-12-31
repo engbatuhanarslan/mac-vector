@@ -8,6 +8,14 @@ import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
 import { ScriptEditorPanel } from './components/ScriptEditorPanel';
 import { createInitialScriptDraft, type ScriptDraftState } from './utils/scriptEditor';
+import {
+  captureClearBuffersSnapshot,
+  formatClearSnapshotSummary,
+  hasClearableBufferData,
+  isEditableEventTarget,
+  shouldTriggerClearBuffersShortcut,
+  type ClearBuffersSnapshot,
+} from './utils/clearBuffersGuard';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
 import { Ets2TelemetryPanel } from './components/Ets2TelemetryPanel';
 import { PdfReportDialog } from './components/PdfReportDialog';
@@ -121,6 +129,9 @@ export const App: React.FC = () => {
   const [scriptDraft, setScriptDraft] = useState<ScriptDraftState>(() =>
     createInitialScriptDraft()
   );
+  const [clearConfirmPending, setClearConfirmPending] = useState<boolean>(false);
+  const [clearUndoSnapshot, setClearUndoSnapshot] = useState<ClearBuffersSnapshot | null>(null);
+  const clearUndoTimerRef = useRef<number | null>(null);
   const [activity, setActivity] = useState<ActivityEvent[]>(() => [
     {
       id: 'init-ready',
@@ -958,7 +969,7 @@ export const App: React.FC = () => {
     };
   }, [ingestFrames, clearActiveSignalCatalog, pushActivity]);
 
-  const handleClearBuffers = useCallback(() => {
+  const clearBuffersImmediate = useCallback(() => {
     setScrollFrames([]);
     setOverwriteMap(new Map());
     signalBuffersRef.current.clear();
@@ -966,7 +977,114 @@ export const App: React.FC = () => {
     limitStatesRef.current = {};
     setLimitStates({});
     clearActiveSignalCatalog();
+    setClearConfirmPending(false);
+    setClearUndoSnapshot(null);
+    if (clearUndoTimerRef.current !== null) {
+      window.clearTimeout(clearUndoTimerRef.current);
+      clearUndoTimerRef.current = null;
+    }
   }, [clearActiveSignalCatalog]);
+
+  const scrollFramesRef = useRef<CanFrameRecord[]>(scrollFrames);
+  const overwriteMapRef = useRef<Map<string, OverwriteEntry>>(overwriteMap);
+  useEffect(() => {
+    scrollFramesRef.current = scrollFrames;
+  }, [scrollFrames]);
+  useEffect(() => {
+    overwriteMapRef.current = overwriteMap;
+  }, [overwriteMap]);
+
+  const handleRequestClearBuffers = useCallback(() => {
+    if (
+      !hasClearableBufferData(
+        scrollFramesRef.current,
+        overwriteMapRef.current,
+        signalBuffersRef.current
+      )
+    ) {
+      pushActivity('info', 'Trace and signal buffers are already empty');
+      return;
+    }
+    setClearConfirmPending(true);
+  }, [pushActivity]);
+
+  const handleConfirmClearBuffers = useCallback(() => {
+    const snapshot = captureClearBuffersSnapshot(
+      scrollFramesRef.current,
+      overwriteMapRef.current,
+      signalBuffersRef.current
+    );
+    setScrollFrames([]);
+    setOverwriteMap(new Map());
+    signalBuffersRef.current.clear();
+    setBufferSessionEpoch((n) => n + 1);
+    limitStatesRef.current = {};
+    setLimitStates({});
+    clearActiveSignalCatalog();
+    setClearConfirmPending(false);
+    setClearUndoSnapshot(snapshot);
+    pushActivity('info', `Cleared ${formatClearSnapshotSummary(snapshot)}`);
+    if (clearUndoTimerRef.current !== null) {
+      window.clearTimeout(clearUndoTimerRef.current);
+    }
+    clearUndoTimerRef.current = window.setTimeout(() => {
+      setClearUndoSnapshot(null);
+      clearUndoTimerRef.current = null;
+    }, 15000);
+  }, [clearActiveSignalCatalog, pushActivity]);
+
+  const handleUndoClearBuffers = useCallback(() => {
+    setClearUndoSnapshot((snapshot) => {
+      if (!snapshot) return null;
+      setScrollFrames((current) =>
+        appendScrollFramesBuffer(snapshot.scrollFrames, current, MAX_SCROLL_BUFFER)
+      );
+      setOverwriteMap((current) => {
+        const merged = new Map(snapshot.overwriteMap);
+        for (const [k, v] of current.entries()) {
+          merged.set(k, v);
+        }
+        return merged;
+      });
+      for (const [key, savedPts] of snapshot.signalBuffers.entries()) {
+        const currentPts = signalBuffersRef.current.get(key) || [];
+        const combined = [...savedPts, ...currentPts];
+        signalBuffersRef.current.set(
+          key,
+          combined.length > MAX_SIGNAL_SAMPLES
+            ? combined.slice(combined.length - MAX_SIGNAL_SAMPLES)
+            : combined
+        );
+      }
+      setBufferSessionEpoch((n) => n + 1);
+      pushActivity('ok', `Restored ${formatClearSnapshotSummary(snapshot)}`);
+      return null;
+    });
+    if (clearUndoTimerRef.current !== null) {
+      window.clearTimeout(clearUndoTimerRef.current);
+      clearUndoTimerRef.current = null;
+    }
+  }, [pushActivity]);
+
+  useEffect(() => {
+    return () => {
+      if (clearUndoTimerRef.current !== null) {
+        window.clearTimeout(clearUndoTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!clearConfirmPending) return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setClearConfirmPending(false);
+      }
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [clearConfirmPending]);
 
   const handleToggleMeasurement = useCallback(async () => {
     if (status.running) {
@@ -984,6 +1102,12 @@ export const App: React.FC = () => {
       setBufferSessionEpoch((n) => n + 1);
       limitStatesRef.current = {};
       setLimitStates({});
+      setClearConfirmPending(false);
+      setClearUndoSnapshot(null);
+      if (clearUndoTimerRef.current !== null) {
+        window.clearTimeout(clearUndoTimerRef.current);
+        clearUndoTimerRef.current = null;
+      }
       if (!status.replaying) {
         clearActiveSignalCatalog();
       }
@@ -1223,13 +1347,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const meta = e.metaKey || e.ctrlKey;
-      const target = e.target as HTMLElement | null;
-      const isTyping =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
+      const isTyping = isEditableEventTarget(e.target);
       if (e.key === '/' && !meta && !e.altKey && !isTyping) {
         e.preventDefault();
         if (sidebarCollapsed) {
@@ -1239,12 +1357,15 @@ export const App: React.FC = () => {
         } else {
           sidebarSearchRef.current?.focus();
         }
+      } else if (shouldTriggerClearBuffersShortcut(e)) {
+        e.preventDefault();
+        handleRequestClearBuffers();
+      } else if (e.key.toLowerCase() === 'k' && meta) {
+        // Never hijack Ctrl+K / Cmd+K while typing or on macOS Ctrl+K
+        return;
       } else if ((meta && e.key.toLowerCase() === 'r') || e.key === 'F9') {
         e.preventDefault();
         handleToggleMeasurement();
-      } else if (meta && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        handleClearBuffers();
       } else if (meta && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         void handleOpenDbcShortcut();
@@ -1278,7 +1399,7 @@ export const App: React.FC = () => {
 
     const unsubscribeMenu = window.macvectorDesktop?.onMenuCommand?.((cmd) => {
       if (cmd === 'toggle-measurement') handleToggleMeasurement();
-      else if (cmd === 'clear-trace') handleClearBuffers();
+      else if (cmd === 'clear-trace') handleRequestClearBuffers();
       else if (cmd === 'open-dbc') void handleOpenDbcShortcut();
       else if (cmd.startsWith('tab:')) setActiveTab(cmd.slice(4) as WorkspaceTab);
     });
@@ -1287,7 +1408,7 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       unsubscribeMenu?.();
     };
-  }, [handleToggleMeasurement, handleClearBuffers, handleOpenDbcShortcut, sidebarCollapsed]);
+  }, [handleToggleMeasurement, handleRequestClearBuffers, handleOpenDbcShortcut, sidebarCollapsed]);
 
   const visibleWorkspaceAlerts = useMemo(
     () =>
@@ -1407,7 +1528,7 @@ export const App: React.FC = () => {
         onSelectTab={setActiveTab}
         onToggleMeasurement={handleToggleMeasurement}
         onOpenDbc={() => void handleOpenDbcShortcut()}
-        onClearBuffers={handleClearBuffers}
+        onClearBuffers={handleRequestClearBuffers}
         searchInputRef={sidebarSearchRef}
         searchValue={activeTraceView.filterText}
         onSearchChange={handleChangeTraceFilterText}
@@ -1427,7 +1548,7 @@ export const App: React.FC = () => {
             }}
             status={status}
             restore={(session, view) => {
-              handleClearBuffers();
+              clearBuffersImmediate();
               channelsRef.current = session.configs;
               statusRef.current = session.status;
               setChannels(session.configs);
@@ -1476,7 +1597,7 @@ export const App: React.FC = () => {
           activeViewBadge={headerActiveViewBadge}
           status={status}
           onToggleMeasurement={handleToggleMeasurement}
-          onClearBuffers={handleClearBuffers}
+          onClearBuffers={handleRequestClearBuffers}
           onRefreshHardware={async () => {
             setInterfaces(await api.getHardwareInterfaces());
             pushActivity('info', 'Refreshed hardware interfaces');
@@ -1494,6 +1615,96 @@ export const App: React.FC = () => {
         />
 
         <main key={projectEpoch} className="workspace-main">
+        {clearConfirmPending && (
+          <div
+            id="clear-buffers-confirm"
+            role="alertdialog"
+            aria-label="Confirm clearing Trace and Graphics buffers"
+            className="notice-banner notice-banner-warn"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              flexWrap: 'wrap',
+              flexShrink: 0,
+            }}
+          >
+            <span className="text-xs">
+              <strong>Clear Trace and Graphics signal buffers?</strong>{' '}
+              ({formatClearSnapshotSummary({
+                frameCount: scrollFrames.length,
+                uniqueIdCount: overwriteMap.size,
+                signalSeriesCount: Array.from(signalBuffersRef.current.values()).filter(
+                  (pts) => pts.length > 0
+                ).length,
+              })})
+            </span>
+            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+              <button
+                id="btn-cancel-clear-buffers"
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setClearConfirmPending(false)}
+              >
+                Cancel
+              </button>
+              <button
+                id="btn-confirm-clear-buffers"
+                type="button"
+                className="btn btn-xs btn-stop"
+                onClick={handleConfirmClearBuffers}
+              >
+                Clear Buffers
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!clearConfirmPending && clearUndoSnapshot && (
+          <div
+            id="clear-buffers-undo"
+            role="status"
+            aria-live="polite"
+            className="notice-banner"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              flexWrap: 'wrap',
+              flexShrink: 0,
+            }}
+          >
+            <span className="text-xs">
+              Cleared {formatClearSnapshotSummary(clearUndoSnapshot)}.
+            </span>
+            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+              <button
+                id="btn-undo-clear-buffers"
+                type="button"
+                className="btn btn-xs btn-primary"
+                onClick={handleUndoClearBuffers}
+              >
+                Undo Clear
+              </button>
+              <button
+                id="btn-dismiss-clear-undo"
+                type="button"
+                className="btn btn-xs"
+                onClick={() => {
+                  setClearUndoSnapshot(null);
+                  if (clearUndoTimerRef.current !== null) {
+                    window.clearTimeout(clearUndoTimerRef.current);
+                    clearUndoTimerRef.current = null;
+                  }
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
         {(() => {
           const graphicsVisible =
             activeTab === 'graphics' || activeTab === 'split_trace_graphics';

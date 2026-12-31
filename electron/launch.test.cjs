@@ -219,3 +219,16 @@ test('preload readiness selector matches the mounted React root in App.tsx', () 
   const [, attrName, attrValue] = match;
   assert.match(appSource, new RegExp(`${attrName}="${attrValue}"`));
 });
+
+test('Electron Clear menu accelerator routes through renderer confirmation guard instead of clearing directly', () => {
+  const mainSource = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'src', 'App.tsx'), 'utf8');
+
+  // Verify the native menu item uses CmdOrCtrl+K and dispatches clear-trace to renderer
+  assert.match(
+    mainSource,
+    /label:\s*'Clear Trace & Signal Buffers'[\s\S]*?accelerator:\s*'CmdOrCtrl\+K'[\s\S]*?sendCmd\('clear-trace'\)/
+  );
+  // Verify renderer menu handler invokes the confirmation guard, not an unguarded immediate clear
+  assert.match(appSource, /else if \(cmd === 'clear-trace'\) handleRequestClearBuffers\(\);/);
+});
