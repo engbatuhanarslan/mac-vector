@@ -7,6 +7,7 @@ import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
 import { ScriptEditorPanel } from './components/ScriptEditorPanel';
+import { createInitialScriptDraft, type ScriptDraftState } from './utils/scriptEditor';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
 import { Ets2TelemetryPanel } from './components/Ets2TelemetryPanel';
 import { PdfReportDialog } from './components/PdfReportDialog';
@@ -117,6 +118,9 @@ export const App: React.FC = () => {
     loadCollapsedFlag(RAIL_COLLAPSED_KEY)
   );
   const [pdfReportOpen, setPdfReportOpen] = useState<boolean>(false);
+  const [scriptDraft, setScriptDraft] = useState<ScriptDraftState>(() =>
+    createInitialScriptDraft()
+  );
   const [activity, setActivity] = useState<ActivityEvent[]>(() => [
     {
       id: 'init-ready',
@@ -1802,7 +1806,9 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'scripts' && <ScriptEditorPanel />}
+        {activeTab === 'scripts' && (
+          <ScriptEditorPanel draft={scriptDraft} onChangeDraft={setScriptDraft} />
+        )}
 
         {activeTab === 'statistics' && (
           <BusStatistics

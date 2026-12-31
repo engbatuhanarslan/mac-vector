@@ -149,3 +149,75 @@ test('PulseSidebar SSR: exposes Scripts view with #tab-scripts and Cmd+7 shortcu
   assert.match(html, /Scripts/);
   assert.match(html, /⌘7/);
 });
+
+test('scriptEditor draft preservation: tracks dirty state across edits, saves, templates, and remounts', async () => {
+  const {
+    applyLoadedScriptToDraft,
+    applyNewScriptToDraft,
+    applySavedScriptToDraft,
+    applyTemplateToDraft,
+    createInitialScriptDraft,
+    describePendingScriptAction,
+    isScriptDraftDirty,
+  } = await loadTsModule('src/utils/scriptEditor.ts');
+  const { ScriptEditorPanel } = await loadTsModule('src/components/ScriptEditorPanel.tsx');
+
+  const initial = createInitialScriptDraft({
+    code: 'mv.log("base")\n',
+    filename: 'audit.py',
+    activeScriptName: 'audit.py',
+    initializedFromServer: true,
+  });
+  assert.equal(isScriptDraftDirty(initial), false);
+
+  const edited = { ...initial, code: 'mv.log("unsaved edit")\n' };
+  assert.equal(isScriptDraftDirty(edited), true);
+
+  // Controlled draft survives unmount/remount with unsaved indicator and confirmation prompt
+  const html = renderToStaticMarkup(
+    React.createElement(ScriptEditorPanel, {
+      draft: edited,
+      onChangeDraft: () => {},
+      initialScripts: [{ name: 'other.py', size_bytes: 32, updated_at: 1700000000 }],
+      initialTemplates: [],
+      initialLogFiles: [],
+      initialPendingAction: { kind: 'load_script', name: 'other.py' },
+    })
+  );
+  assert.match(html, /id="script-dirty-badge"/);
+  assert.match(html, /Unsaved/);
+  assert.match(html, /unsaved edit/);
+  assert.match(html, /id="script-unsaved-confirm"/);
+  assert.match(html, /Discard &amp; Load Script/);
+
+  // Filename change alone marks draft dirty until saved
+  const renamed = { ...initial, filenameDraft: 'audit_v2.py' };
+  assert.equal(isScriptDraftDirty(renamed), true);
+
+  const saved = applySavedScriptToDraft(edited, 'audit.py', edited.code);
+  assert.equal(isScriptDraftDirty(saved), false);
+
+  const loaded = applyLoadedScriptToDraft(edited, { name: 'other.py', code: 'mv.log("other")\n' });
+  assert.equal(isScriptDraftDirty(loaded), false);
+  assert.equal(loaded.activeScriptName, 'other.py');
+
+  const templated = applyTemplateToDraft(edited, { name: 'tpl.py', code: 'mv.log("tpl")\n' });
+  assert.equal(isScriptDraftDirty(templated), false);
+  assert.equal(templated.activeScriptName, '');
+
+  const fresh = applyNewScriptToDraft(edited);
+  assert.equal(isScriptDraftDirty(fresh), false);
+  assert.equal(fresh.filenameDraft, 'custom_check.py');
+
+  assert.equal(
+    describePendingScriptAction({ kind: 'new_script' }).confirmLabel,
+    'Discard & Start New'
+  );
+  assert.equal(
+    describePendingScriptAction({
+      kind: 'load_template',
+      template: { name: 't.py', title: 'Health Audit', description: '', code: '' },
+    }).summary,
+    'load template "Health Audit"'
+  );
+});

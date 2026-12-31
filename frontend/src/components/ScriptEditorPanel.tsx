@@ -9,18 +9,29 @@ import type {
   ScriptValidateResponse,
 } from '../types';
 import {
+  applyLoadedScriptToDraft,
+  applyNewScriptToDraft,
+  applySavedScriptToDraft,
+  applyTemplateToDraft,
   collectErrorLines,
   computeLineNumbers,
+  createInitialScriptDraft,
   DEFAULT_NEW_SCRIPT_CODE,
+  describePendingScriptAction,
   formatRunStatusBadge,
   insertTabIndentation,
+  isScriptDraftDirty,
   SCRIPT_TIMEOUT_OPTIONS,
   validateScriptFilename,
+  type PendingScriptDraftAction,
+  type ScriptDraftState,
 } from '../utils/scriptEditor';
 import { IconPlay, IconPlus, IconTrash } from './Icons';
 import './ScriptEditorPanel.css';
 
 export interface ScriptEditorPanelProps {
+  draft?: ScriptDraftState;
+  onChangeDraft?: React.Dispatch<React.SetStateAction<ScriptDraftState>>;
   initialScripts?: AutomationScriptSummary[];
   initialTemplates?: AutomationScriptTemplate[];
   initialLogFiles?: LogFileMetadata[];
@@ -28,9 +39,12 @@ export interface ScriptEditorPanelProps {
   initialFilename?: string;
   initialValidation?: ScriptValidateResponse | null;
   initialRunResult?: ScriptRunResponse | null;
+  initialPendingAction?: PendingScriptDraftAction | null;
 }
 
 export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
+  draft: controlledDraft,
+  onChangeDraft,
   initialScripts,
   initialTemplates,
   initialLogFiles,
@@ -38,21 +52,38 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
   initialFilename,
   initialValidation = null,
   initialRunResult = null,
+  initialPendingAction = null,
 }) => {
   const [scripts, setScripts] = useState<AutomationScriptSummary[]>(initialScripts ?? []);
   const [templates, setTemplates] = useState<AutomationScriptTemplate[]>(initialTemplates ?? []);
   const [logFiles, setLogFiles] = useState<LogFileMetadata[]>(initialLogFiles ?? []);
-  const [activeScriptName, setActiveScriptName] = useState<string>(initialFilename ?? '');
-  const [filenameDraft, setFilenameDraft] = useState<string>(
-    initialFilename ?? 'bus_audit.py'
+  const [internalDraft, setInternalDraft] = useState<ScriptDraftState>(() =>
+    createInitialScriptDraft({
+      code: initialCode ?? initialTemplates?.[0]?.code ?? DEFAULT_NEW_SCRIPT_CODE,
+      filename: initialFilename ?? 'bus_audit.py',
+      activeScriptName: initialFilename ?? '',
+      validation: initialValidation,
+      runResult: initialRunResult,
+      initializedFromServer: Boolean(initialCode || initialTemplates),
+    })
   );
-  const [code, setCode] = useState<string>(
-    initialCode ?? initialTemplates?.[0]?.code ?? DEFAULT_NEW_SCRIPT_CODE
+  const draft = controlledDraft ?? internalDraft;
+  const setDraft = onChangeDraft ?? setInternalDraft;
+
+  const {
+    activeScriptName,
+    filenameDraft,
+    code,
+    selectedLog,
+    timeoutSec,
+    validation,
+    runResult,
+  } = draft;
+
+  const isDirty = useMemo(() => isScriptDraftDirty(draft), [draft]);
+  const [pendingAction, setPendingAction] = useState<PendingScriptDraftAction | null>(
+    initialPendingAction
   );
-  const [selectedLog, setSelectedLog] = useState<string>('');
-  const [timeoutSec, setTimeoutSec] = useState<number>(5);
-  const [validation, setValidation] = useState<ScriptValidateResponse | null>(initialValidation);
-  const [runResult, setRunResult] = useState<ScriptRunResponse | null>(initialRunResult);
   const [busyAction, setBusyAction] = useState<'validate' | 'run' | 'save' | null>(null);
   const [filenameError, setFilenameError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -66,9 +97,20 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
       setScripts(scriptList.scripts);
       setTemplates(scriptList.templates);
       setLogFiles(logs);
-      if (!initialCode && !activeScriptName && scriptList.templates.length > 0 && code === DEFAULT_NEW_SCRIPT_CODE) {
-        setCode(scriptList.templates[0].code);
-        setFilenameDraft(scriptList.templates[0].name);
+      if (scriptList.templates.length > 0) {
+        setDraft((prev) => {
+          if (
+            prev.initializedFromServer ||
+            prev.activeScriptName ||
+            isScriptDraftDirty(prev) ||
+            prev.code !== DEFAULT_NEW_SCRIPT_CODE
+          ) {
+            return prev.initializedFromServer ? prev : { ...prev, initializedFromServer: true };
+          }
+          return applyTemplateToDraft(prev, scriptList.templates[0]);
+        });
+      } else {
+        setDraft((prev) => (prev.initializedFromServer ? prev : { ...prev, initializedFromServer: true }));
       }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Failed to load scripts');
@@ -81,6 +123,24 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     }
     void refreshLists();
   }, []);
+
+  useEffect(() => {
+    if (!isDirty && pendingAction) {
+      setPendingAction(null);
+    }
+  }, [isDirty, pendingAction]);
+
+  useEffect(() => {
+    if (!pendingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setPendingAction(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingAction]);
 
   const lineNumbers = useMemo(() => computeLineNumbers(code), [code]);
   const activeDiagnostics: ScriptDiagnostic[] = useMemo(() => {
@@ -96,38 +156,66 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     [activeDiagnostics, runResult]
   );
 
-  const handleLoadScript = async (name: string) => {
+  const executeLoadScript = async (name: string) => {
     setFilenameError(null);
     setNotice(null);
+    setPendingAction(null);
     try {
       const detail = await api.getScript(name);
-      setActiveScriptName(detail.name);
-      setFilenameDraft(detail.name);
-      setCode(detail.code);
-      setValidation(null);
+      setDraft((prev) => applyLoadedScriptToDraft(prev, detail));
     } catch (err) {
       setFilenameError(err instanceof Error ? err.message : 'Failed to load script');
     }
   };
 
-  const handleLoadTemplate = (tpl: AutomationScriptTemplate) => {
-    setActiveScriptName('');
-    setFilenameDraft(tpl.name);
-    setCode(tpl.code);
-    setValidation(null);
-    setRunResult(null);
+  const executeLoadTemplate = (tpl: AutomationScriptTemplate) => {
+    setPendingAction(null);
+    setDraft((prev) => applyTemplateToDraft(prev, tpl));
     setFilenameError(null);
     setNotice(`Loaded template "${tpl.title}"`);
   };
 
-  const handleNewScript = () => {
-    setActiveScriptName('');
-    setFilenameDraft('custom_check.py');
-    setCode(DEFAULT_NEW_SCRIPT_CODE);
-    setValidation(null);
-    setRunResult(null);
+  const executeNewScript = () => {
+    setPendingAction(null);
+    setDraft((prev) => applyNewScriptToDraft(prev));
     setFilenameError(null);
     setNotice(null);
+  };
+
+  const handleLoadScript = async (name: string) => {
+    if (isDirty) {
+      setPendingAction({ kind: 'load_script', name });
+      return;
+    }
+    await executeLoadScript(name);
+  };
+
+  const handleLoadTemplate = (tpl: AutomationScriptTemplate) => {
+    if (isDirty) {
+      setPendingAction({ kind: 'load_template', template: tpl });
+      return;
+    }
+    executeLoadTemplate(tpl);
+  };
+
+  const handleNewScript = () => {
+    if (isDirty) {
+      setPendingAction({ kind: 'new_script' });
+      return;
+    }
+    executeNewScript();
+  };
+
+  const handleConfirmPendingAction = async () => {
+    const action = pendingAction;
+    if (!action) return;
+    if (action.kind === 'load_script') {
+      await executeLoadScript(action.name);
+    } else if (action.kind === 'load_template') {
+      executeLoadTemplate(action.template);
+    } else {
+      executeNewScript();
+    }
   };
 
   const handleSaveScript = async () => {
@@ -141,8 +229,8 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setBusyAction('save');
     try {
       const saved = await api.saveScript(check.normalized, code);
-      setActiveScriptName(saved.name);
-      setFilenameDraft(saved.name);
+      setDraft((prev) => applySavedScriptToDraft(prev, saved.name, code));
+      setPendingAction(null);
       setNotice(`Saved ${saved.name} (${saved.size_bytes} B)`);
       const list = await api.listScripts();
       setScripts(list.scripts);
@@ -159,7 +247,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     try {
       await api.deleteScript(name);
       if (activeScriptName === name) {
-        setActiveScriptName('');
+        setDraft((prev) => ({ ...prev, activeScriptName: '' }));
       }
       setNotice(`Deleted ${name}`);
       const list = await api.listScripts();
@@ -174,7 +262,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setNotice(null);
     try {
       const res = await api.validateScript(code);
-      setValidation(res);
+      setDraft((prev) => ({ ...prev, validation: res }));
       if (res.valid) {
         setNotice('Validation passed: syntax and read-only sandbox policy OK.');
       }
@@ -190,24 +278,29 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     setNotice(null);
     try {
       const res = await api.runScript(code, timeoutSec, selectedLog || null);
-      setRunResult(res);
-      if (res.diagnostics && res.diagnostics.length > 0) {
-        setValidation({ valid: false, errors: res.diagnostics });
-      } else {
-        setValidation(null);
-      }
+      setDraft((prev) => ({
+        ...prev,
+        runResult: res,
+        validation:
+          res.diagnostics && res.diagnostics.length > 0
+            ? { valid: false, errors: res.diagnostics }
+            : null,
+      }));
     } catch (err) {
-      setRunResult({
-        status: 'runtime_error',
-        duration_ms: 0,
-        stdout: '',
-        truncated: false,
-        metrics: [],
-        alerts: [],
-        error: err instanceof Error ? err.message : 'Script execution request failed',
-        error_line: null,
-        diagnostics: [],
-      });
+      setDraft((prev) => ({
+        ...prev,
+        runResult: {
+          status: 'runtime_error',
+          duration_ms: 0,
+          stdout: '',
+          truncated: false,
+          metrics: [],
+          alerts: [],
+          error: err instanceof Error ? err.message : 'Script execution request failed',
+          error_line: null,
+          diagnostics: [],
+        },
+      }));
     } finally {
       setBusyAction(null);
     }
@@ -222,7 +315,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
         target.selectionStart,
         target.selectionEnd
       );
-      setCode(nextValue);
+      setDraft((prev) => ({ ...prev, code: nextValue }));
       window.requestAnimationFrame(() => {
         if (textareaRef.current) {
           textareaRef.current.selectionStart = nextCursor;
@@ -239,13 +332,21 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
   };
 
   const statusBadge = runResult ? formatRunStatusBadge(runResult.status) : null;
+  const pendingSummary = pendingAction ? describePendingScriptAction(pendingAction) : null;
 
   return (
     <div className="script-editor-workspace" id="script-editor-panel">
       <aside className="script-sidebar" aria-label="Scripts and Templates">
         <div className="script-save-box">
           <div className="script-sidebar-heading">
-            <span>Script File</span>
+            <span className="script-heading-with-badge">
+              <span>Script File</span>
+              {isDirty && (
+                <span id="script-dirty-badge" className="badge badge-amber">
+                  Unsaved
+                </span>
+              )}
+            </span>
             <button
               id="btn-script-new"
               type="button"
@@ -264,7 +365,8 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
               className="script-name-input"
               value={filenameDraft}
               onChange={(e) => {
-                setFilenameDraft(e.target.value);
+                const nextFilename = e.target.value;
+                setDraft((prev) => ({ ...prev, filenameDraft: nextFilename }));
                 if (filenameError) setFilenameError(null);
               }}
               placeholder="my_audit.py"
@@ -354,6 +456,39 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
       </aside>
 
       <div className="script-main-column">
+        {pendingAction && pendingSummary && (
+          <div
+            id="script-unsaved-confirm"
+            role="alertdialog"
+            aria-label="Unsaved script draft confirmation"
+            className="script-unsaved-banner"
+          >
+            <span className="script-unsaved-text">
+              <strong>Unsaved edits</strong> in{' '}
+              <code className="mono">{filenameDraft.trim() || 'current script'}</code>. Discard
+              draft and {pendingSummary.summary}?
+            </span>
+            <div className="script-unsaved-actions">
+              <button
+                id="btn-script-discard-cancel"
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setPendingAction(null)}
+              >
+                Keep Draft
+              </button>
+              <button
+                id="btn-script-discard-confirm"
+                type="button"
+                className="btn btn-xs btn-stop"
+                onClick={() => void handleConfirmPendingAction()}
+              >
+                {pendingSummary.confirmLabel}
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="script-toolbar">
           <div className="script-toolbar-group">
             <span className="script-safety-badge" id="script-readonly-badge">
@@ -366,7 +501,10 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
                 id="sel-script-log-file"
                 className="script-select"
                 value={selectedLog}
-                onChange={(e) => setSelectedLog(e.target.value)}
+                onChange={(e) => {
+                  const nextLog = e.target.value;
+                  setDraft((prev) => ({ ...prev, selectedLog: nextLog }));
+                }}
                 aria-label="Selected log file for mv.selected_log"
               >
                 <option value="">None (use mv.list_logs())</option>
@@ -384,7 +522,10 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
                 id="sel-script-timeout"
                 className="script-select"
                 value={timeoutSec}
-                onChange={(e) => setTimeoutSec(Number(e.target.value))}
+                onChange={(e) => {
+                  const nextTimeout = Number(e.target.value);
+                  setDraft((prev) => ({ ...prev, timeoutSec: nextTimeout }));
+                }}
                 aria-label="Script timeout in seconds"
               >
                 {SCRIPT_TIMEOUT_OPTIONS.map((sec) => (
@@ -435,7 +576,10 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
             id="textarea-script-code"
             className="script-textarea"
             value={code}
-            onChange={(e) => setCode(e.target.value)}
+            onChange={(e) => {
+              const nextCode = e.target.value;
+              setDraft((prev) => ({ ...prev, code: nextCode }));
+            }}
             onKeyDown={handleEditorKeyDown}
             onScroll={handleEditorScroll}
             spellCheck={false}
@@ -469,8 +613,7 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
               type="button"
               className="btn btn-xs"
               onClick={() => {
-                setRunResult(null);
-                setValidation(null);
+                setDraft((prev) => ({ ...prev, runResult: null, validation: null }));
               }}
             >
               Clear
