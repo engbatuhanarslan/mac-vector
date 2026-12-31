@@ -1,14 +1,192 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
 const path = require('path');
+const {
+  RELEASES_PAGE_URL,
+  assertAllowedUpdateUrl,
+  createUpdater,
+} = require('./updater.cjs');
 
 let mainWindow = null;
 let quitting = false;
 let backendProcess = null;
 let backendPort = Number(process.env.MACVECTOR_PORT || 8765);
+
+function getAppVersionSafe() {
+  if (app && typeof app.getVersion === 'function') {
+    const ver = app.getVersion();
+    if (ver) return ver;
+  }
+  try {
+    return require('../package.json').version || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function assertValidIpcSender(event, label = 'IPC') {
+  if (!mainWindow || mainWindow.isDestroyed() || !event || event.sender !== mainWindow.webContents) {
+    throw new Error(`Invalid ${label} sender`);
+  }
+}
+
+const updater = createUpdater({
+  currentVersion: getAppVersionSafe(),
+  isPackaged: Boolean(app && app.isPackaged),
+  execPath: process.execPath,
+  onStateChange: (nextState) => {
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.webContents &&
+      typeof mainWindow.webContents.send === 'function'
+    ) {
+      mainWindow.webContents.send('updater:state', nextState);
+    }
+  },
+  applyUpdate: async ({ stagedPath }) => {
+    if (shell && typeof shell.showItemInFolder === 'function') {
+      shell.showItemInFolder(stagedPath);
+    }
+    if (app && typeof app.quit === 'function') {
+      app.quit();
+    }
+  },
+});
+
+async function openSafeExternalReleaseUrl(url) {
+  const safeUrl = assertAllowedUpdateUrl(url || RELEASES_PAGE_URL);
+  if (shell && typeof shell.openExternal === 'function') {
+    await shell.openExternal(safeUrl);
+  }
+}
+
+async function checkForUpdatesInteractive() {
+  const state = await updater.checkForUpdates();
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  const signingLabel = state.signing.signed
+    ? `Developer ID Signed (${state.signing.authority || 'Verified'})`
+    : state.signing.status === 'dev_build'
+      ? 'Development Build (Unsigned)'
+      : 'Unsigned Build (Auto-Install Disabled)';
+
+  const baseDetail = [
+    `Current version: v${state.currentVersion} (${state.arch})`,
+    `Signing status: ${signingLabel}`,
+  ];
+
+  if (state.status === 'error') {
+    const res = await dialog.showMessageBox(parent, {
+      type: 'warning',
+      title: 'Check for Updates',
+      message: 'Could not check for MacVector updates.',
+      detail: [...baseDetail, '', `Details: ${state.error || 'Unknown error'}`].join('\n'),
+      buttons: ['Open GitHub Releases', 'Close'],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (res.response === 0) {
+      await openSafeExternalReleaseUrl(RELEASES_PAGE_URL);
+    }
+    return state;
+  }
+
+  if (!state.autoInstallAllowed) {
+    const notesBlock = state.releaseNotes ? `\n\nRelease summary:\n${state.releaseNotes}` : '';
+    const message = state.updateAvailable
+      ? `MacVector v${state.availableVersion} is available (manual download required).`
+      : 'MacVector is running an unsigned build.';
+    const res = await dialog.showMessageBox(parent, {
+      type: 'info',
+      title: 'Check for Updates',
+      message,
+      detail: [
+        ...baseDetail,
+        state.updateAvailable ? `Latest release: v${state.availableVersion}` : 'Latest release: Up to date',
+        '',
+        'Automatic in-place updates are disabled on unsigned or development builds for security.',
+        'Download signed releases manually from GitHub Releases.',
+      ].join('\n') + notesBlock,
+      buttons: ['Open GitHub Releases', 'Close'],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (res.response === 0) {
+      await openSafeExternalReleaseUrl(state.releaseUrl);
+    }
+    return state;
+  }
+
+  if (!state.updateAvailable) {
+    await dialog.showMessageBox(parent, {
+      type: 'info',
+      title: 'Check for Updates',
+      message: 'MacVector is up to date.',
+      detail: baseDetail.join('\n'),
+      buttons: ['OK'],
+      defaultId: 0,
+    });
+    return state;
+  }
+
+  const notesBlock = state.releaseNotes ? `\n\nRelease summary:\n${state.releaseNotes}` : '';
+  const downloadPrompt = await dialog.showMessageBox(parent, {
+    type: 'info',
+    title: 'Update Available',
+    message: `MacVector v${state.availableVersion} is available.`,
+    detail: [
+      ...baseDetail,
+      `Available version: v${state.availableVersion}`,
+      '',
+      'The archive will be downloaded over HTTPS from GitHub Releases and verified with SHA-512 before staging.',
+    ].join('\n') + notesBlock,
+    buttons: ['Download Update', 'Open GitHub Releases', 'Later'],
+    defaultId: 0,
+    cancelId: 2,
+  });
+
+  if (downloadPrompt.response === 1) {
+    await openSafeExternalReleaseUrl(state.releaseUrl);
+    return state;
+  }
+  if (downloadPrompt.response !== 0) {
+    return state;
+  }
+
+  try {
+    const stagedState = await updater.downloadUpdate({ confirmed: true });
+    const installPrompt = await dialog.showMessageBox(parent, {
+      type: 'question',
+      title: 'Update Verified & Ready',
+      message: `MacVector v${stagedState.availableVersion} passed SHA-512 verification.`,
+      detail: [
+        'Restarting will stop any active CAN measurement, cyclic TX, or logging session.',
+        '',
+        'Do you want to quit MacVector now and open the verified update archive?',
+      ].join('\n'),
+      buttons: ['Restart & Install', 'Install Later'],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (installPrompt.response === 0) {
+      await updater.installUpdate({ confirmed: true });
+    }
+    return updater.getState();
+  } catch (error) {
+    await dialog.showMessageBox(parent, {
+      type: 'error',
+      title: 'Update Failed Verification',
+      message: 'MacVector rejected the update package.',
+      detail: error.message || 'Update verification failed',
+      buttons: ['OK'],
+      defaultId: 0,
+    });
+    return updater.getState();
+  }
+}
 
 function findFreePort(preferred) {
   return new Promise((resolve, reject) => {
@@ -145,6 +323,13 @@ function buildNativeMacMenu() {
             submenu: [
               { role: 'about' },
               { type: 'separator' },
+              {
+                label: 'Check for Updates…',
+                click: () => {
+                  void checkForUpdatesInteractive();
+                },
+              },
+              { type: 'separator' },
               { role: 'services' },
               { type: 'separator' },
               { role: 'hide' },
@@ -233,6 +418,16 @@ async function openNativeDbcDialog() {
     content: fs.readFileSync(fullPath, 'utf-8'),
   };
 }
+
+ipcMain.handle('updater:get-state', (event) => {
+  assertValidIpcSender(event, 'updater state');
+  return updater.getState();
+});
+
+ipcMain.handle('updater:check', async (event) => {
+  assertValidIpcSender(event, 'updater check');
+  return updater.checkForUpdates();
+});
 
 ipcMain.handle('dialog:open-dbc', openNativeDbcDialog);
 
