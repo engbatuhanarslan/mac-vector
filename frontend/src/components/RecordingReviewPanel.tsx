@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import type {
   CanFrameRecord,
   LogFileMetadata,
+  RecordingReviewCursorValue,
   RecordingReviewSeries,
   RecordingReviewSummary,
 } from '../types';
@@ -15,9 +16,10 @@ import {
   computeSeriesYBounds,
   computeTimelineKeyboardTime,
   createRequestGate,
+  createSingleFlightFrameScheduler,
   cursorTimeToRatio,
-  findNearestFrameIndex,
-  findNearestPointValue,
+  findCursorFrameIndex,
+  formatCursorReadout,
   formatReviewFileSize,
   formatReviewTime,
   formatReviewValue,
@@ -29,12 +31,18 @@ interface RecordingReviewPanelProps {
   isActive?: boolean;
 }
 
+const PLOT_PAD_LEFT = 48;
+const PLOT_PAD_RIGHT = 28;
+const PLOT_PAD_TOP = 10;
+const PLOT_PAD_BOTTOM = 20;
+
 export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isActive = true }) => {
   const [files, setFiles] = useState<LogFileMetadata[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>('');
   const [summary, setSummary] = useState<RecordingReviewSummary | null>(null);
   const [cursorTimeS, setCursorTimeS] = useState<number>(0);
   const [frames, setFrames] = useState<CanFrameRecord[]>([]);
+  const [cursorValues, setCursorValues] = useState<Record<string, RecordingReviewCursorValue>>({});
   const [windowInfo, setWindowInfo] = useState<{
     startIndex: number;
     endIndex: number;
@@ -59,11 +67,44 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
   const activeRowRef = useRef<HTMLTableRowElement | null>(null);
 
   const openGateRef = useRef(createRequestGate());
-  const framesGateRef = useRef(createRequestGate());
   const signalsGateRef = useRef(createRequestGate());
   const draggingTimelineRef = useRef(false);
   const draggingPlotRef = useRef(false);
-  const fetchFramesTimerRef = useRef<number | null>(null);
+  const selectedKeysRef = useRef<string[]>([]);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  selectedKeysRef.current = selectedSignalKeys;
+
+  const frameSchedulerRef = useRef(
+    createSingleFlightFrameScheduler(async (target, reqToken) => {
+      setLoadingFrames(true);
+      try {
+        const res = await api.getRecordingReviewFrames({
+          filename: target.filename,
+          time_s: target.timeS,
+          limit: REVIEW_TRACE_WINDOW_LIMIT,
+          signal_keys: target.signalKeys,
+        });
+        if (res.cancelled || !frameSchedulerRef.current.isLatest(reqToken)) return;
+        setFrames(res.frames);
+        setCursorValues(res.cursor_values || {});
+        setWindowInfo({
+          startIndex: res.window_start_index,
+          endIndex: res.window_end_index,
+          totalFrames: res.total_frames,
+          truncated: res.truncated,
+        });
+        setError(null);
+      } catch (err) {
+        if (!frameSchedulerRef.current.isLatest(reqToken)) return;
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (frameSchedulerRef.current.isLatest(reqToken)) {
+          setLoadingFrames(false);
+        }
+      }
+    })
+  );
 
   const refreshFiles = useCallback(async (preferFilename?: string) => {
     setLoadingFiles(true);
@@ -87,54 +128,15 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
   useEffect(() => {
     if (isActive) {
       void refreshFiles();
+    } else {
+      // Cancel any pending debounced frame fetch while hidden so we do no work in background.
+      frameSchedulerRef.current.cancel();
     }
   }, [isActive, refreshFiles]);
 
-  const loadFramesWindow = useCallback(async (filename: string, timeS: number) => {
-    const token = framesGateRef.current.next();
-    setLoadingFrames(true);
-    try {
-      const res = await api.getRecordingReviewFrames({
-        filename,
-        time_s: timeS,
-        limit: REVIEW_TRACE_WINDOW_LIMIT,
-      });
-      if (!framesGateRef.current.isLatest(token)) return;
-      setFrames(res.frames);
-      setWindowInfo({
-        startIndex: res.window_start_index,
-        endIndex: res.window_end_index,
-        totalFrames: res.total_frames,
-        truncated: res.truncated,
-      });
-    } catch (err) {
-      if (!framesGateRef.current.isLatest(token)) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (framesGateRef.current.isLatest(token)) {
-        setLoadingFrames(false);
-      }
-    }
-  }, []);
-
-  const scheduleFramesWindow = useCallback(
-    (filename: string, timeS: number) => {
-      if (fetchFramesTimerRef.current !== null) {
-        window.clearTimeout(fetchFramesTimerRef.current);
-      }
-      fetchFramesTimerRef.current = window.setTimeout(() => {
-        void loadFramesWindow(filename, timeS);
-      }, 45);
-    },
-    [loadFramesWindow]
-  );
-
   useEffect(() => {
-    return () => {
-      if (fetchFramesTimerRef.current !== null) {
-        window.clearTimeout(fetchFramesTimerRef.current);
-      }
-    };
+    const scheduler = frameSchedulerRef.current;
+    return () => scheduler.cancel();
   }, []);
 
   const loadSignals = useCallback(async (filename: string, keys: string[], durationS: number) => {
@@ -154,9 +156,10 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         end_s: durationS,
         buckets: REVIEW_SIGNAL_BUCKETS,
       });
-      if (!signalsGateRef.current.isLatest(token)) return;
+      if (res.cancelled || !signalsGateRef.current.isLatest(token)) return;
       setSeries(res.series);
       setSignalsTruncated(res.truncated);
+      setError(null);
     } catch (err) {
       if (!signalsGateRef.current.isLatest(token)) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -171,7 +174,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
     async (filename: string) => {
       if (!filename) return;
       const token = openGateRef.current.next();
-      framesGateRef.current.invalidate();
+      frameSchedulerRef.current.cancel();
       signalsGateRef.current.invalidate();
       setOpening(true);
       setError(null);
@@ -182,13 +185,19 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         setSummary(res);
         setCursorTimeS(0);
         setFrames([]);
+        setCursorValues({});
         setWindowInfo(null);
         setSeries([]);
         setSignalsTruncated(false);
         const initialKeys = res.signals.slice(0, Math.min(3, res.signals.length)).map((s) => s.key);
         setSelectedSignalKeys(initialKeys);
+        selectedKeysRef.current = initialKeys;
         if (!res.empty) {
-          void loadFramesWindow(res.filename, 0);
+          frameSchedulerRef.current.requestImmediate({
+            filename: res.filename,
+            timeS: 0,
+            signalKeys: initialKeys,
+          });
           if (initialKeys.length > 0) {
             void loadSignals(res.filename, initialKeys, res.duration_s);
           }
@@ -197,9 +206,11 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         if (!openGateRef.current.isLatest(token)) return;
         setSummary(null);
         setFrames([]);
+        setCursorValues({});
         setWindowInfo(null);
         setSeries([]);
         setSelectedSignalKeys([]);
+        selectedKeysRef.current = [];
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         if (openGateRef.current.isLatest(token)) {
@@ -207,7 +218,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         }
       }
     },
-    [loadFramesWindow, loadSignals]
+    [loadSignals]
   );
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -228,34 +239,44 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
   };
 
   const setSharedCursor = useCallback(
-    (nextTimeS: number, options?: { fetchWindow?: boolean; immediate?: boolean }) => {
+    (nextTimeS: number, options?: { immediate?: boolean }) => {
       if (!summary || summary.empty) return;
       const clamped = clampCursorTime(nextTimeS, summary.duration_s);
       setCursorTimeS(clamped);
-      if (options?.fetchWindow !== false) {
-        if (options?.immediate) {
-          void loadFramesWindow(summary.filename, clamped);
-        } else {
-          scheduleFramesWindow(summary.filename, clamped);
-        }
+      const target = {
+        filename: summary.filename,
+        timeS: clamped,
+        signalKeys: selectedKeysRef.current,
+      };
+      if (options?.immediate) {
+        frameSchedulerRef.current.requestImmediate(target);
+      } else {
+        frameSchedulerRef.current.schedule(target, 35);
       }
     },
-    [summary, loadFramesWindow, scheduleFramesWindow]
+    [summary]
   );
 
   const handleToggleSignal = (key: string) => {
     if (!summary) return;
-    setSelectedSignalKeys((prev) => {
-      let next: string[];
-      if (prev.includes(key)) {
-        next = prev.filter((k) => k !== key);
-      } else {
-        if (prev.length >= REVIEW_MAX_SELECTED_SIGNALS) return prev;
-        next = [...prev, key];
-      }
-      void loadSignals(summary.filename, next, summary.duration_s);
-      return next;
-    });
+    const prev = selectedSignalKeys;
+    let next: string[];
+    if (prev.includes(key)) {
+      next = prev.filter((k) => k !== key);
+    } else {
+      if (prev.length >= REVIEW_MAX_SELECTED_SIGNALS) return;
+      next = [...prev, key];
+    }
+    setSelectedSignalKeys(next);
+    selectedKeysRef.current = next;
+    void loadSignals(summary.filename, next, summary.duration_s);
+    if (!summary.empty) {
+      frameSchedulerRef.current.requestImmediate({
+        filename: summary.filename,
+        timeS: cursorTimeS,
+        signalKeys: next,
+      });
+    }
   };
 
   const handleTimelinePointer = useCallback(
@@ -264,8 +285,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
       const rect = timelineRef.current.getBoundingClientRect();
       if (rect.width <= 0) return;
       const ratio = (clientX - rect.left) / rect.width;
-      const next = ratioToCursorTime(ratio, 0, summary.duration_s, summary.duration_s);
-      setSharedCursor(next);
+      setSharedCursor(ratioToCursorTime(ratio, 0, summary.duration_s, summary.duration_s));
     },
     [summary, setSharedCursor]
   );
@@ -275,12 +295,9 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
       if (!summary || summary.empty || !canvasWrapRef.current) return;
       const rect = canvasWrapRef.current.getBoundingClientRect();
       if (rect.width <= 0) return;
-      const padLeft = 48;
-      const padRight = 14;
-      const plotWidth = Math.max(1, rect.width - padLeft - padRight);
-      const ratio = (clientX - rect.left - padLeft) / plotWidth;
-      const next = ratioToCursorTime(ratio, 0, summary.duration_s, summary.duration_s);
-      setSharedCursor(next);
+      const plotWidth = Math.max(1, rect.width - PLOT_PAD_LEFT - PLOT_PAD_RIGHT);
+      const ratio = (clientX - rect.left - PLOT_PAD_LEFT) / plotWidth;
+      setSharedCursor(ratioToCursorTime(ratio, 0, summary.duration_s, summary.duration_s));
     },
     [summary, setSharedCursor]
   );
@@ -294,14 +311,16 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
     }
   };
 
-  const nearestFrameIndex = useMemo(
-    () => findNearestFrameIndex(frames, cursorTimeS),
+  const cursorFrameIndex = useMemo(
+    () => findCursorFrameIndex(frames, cursorTimeS),
     [frames, cursorTimeS]
   );
 
   useEffect(() => {
-    activeRowRef.current?.scrollIntoView({ block: 'nearest' });
-  }, [nearestFrameIndex]);
+    if (isActive) {
+      activeRowRef.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [cursorFrameIndex, isActive]);
 
   const filteredSignals = useMemo(() => {
     const all = summary?.signals ?? [];
@@ -312,9 +331,16 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         s.signal_name.toLowerCase().includes(q) ||
         s.message_name.toLowerCase().includes(q) ||
         s.channel.toLowerCase().includes(q) ||
-        s.id_hex.toLowerCase().includes(q)
+        s.id_hex.toLowerCase().includes(q) ||
+        s.source_label.toLowerCase().includes(q)
     );
   }, [summary, signalSearch]);
+
+  const signalMetaByKey = useMemo(() => {
+    const map = new Map<string, RecordingReviewSummary['signals'][number]>();
+    for (const s of summary?.signals ?? []) map.set(s.key, s);
+    return map;
+  }, [summary]);
 
   const colorMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -326,6 +352,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
 
   // Draw synchronized signal plot onto canvas (theme-aware via computed CSS variables).
   useEffect(() => {
+    if (!isActive) return;
     const canvas = canvasRef.current;
     const wrap = canvasWrapRef.current;
     if (!canvas || !wrap) return;
@@ -352,28 +379,23 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, width, height);
 
-      const padLeft = 48;
-      const padRight = 14;
-      const padTop = 10;
-      const padBottom = 20;
-      const plotW = Math.max(1, width - padLeft - padRight);
-      const plotH = Math.max(1, height - padTop - padBottom);
+      const plotW = Math.max(1, width - PLOT_PAD_LEFT - PLOT_PAD_RIGHT);
+      const plotH = Math.max(1, height - PLOT_PAD_TOP - PLOT_PAD_BOTTOM);
 
-      // Grid lines
       ctx.strokeStyle = gridColor;
       ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i += 1) {
-        const y = padTop + (plotH * i) / 4;
+        const y = PLOT_PAD_TOP + (plotH * i) / 4;
         ctx.beginPath();
-        ctx.moveTo(padLeft, y);
-        ctx.lineTo(padLeft + plotW, y);
+        ctx.moveTo(PLOT_PAD_LEFT, y);
+        ctx.lineTo(PLOT_PAD_LEFT + plotW, y);
         ctx.stroke();
       }
       for (let i = 0; i <= 5; i += 1) {
-        const x = padLeft + (plotW * i) / 5;
+        const x = PLOT_PAD_LEFT + (plotW * i) / 5;
         ctx.beginPath();
-        ctx.moveTo(x, padTop);
-        ctx.lineTo(x, padTop + plotH);
+        ctx.moveTo(x, PLOT_PAD_TOP);
+        ctx.lineTo(x, PLOT_PAD_TOP + plotH);
         ctx.stroke();
       }
 
@@ -381,26 +403,24 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
       const bounds = computeSeriesYBounds(series);
 
       if (bounds && durationS > 0) {
-        // Axis labels
         ctx.fillStyle = textMuted;
         ctx.font = '10px JetBrains Mono, SF Mono, Menlo, monospace';
         ctx.textAlign = 'right';
         ctx.textBaseline = 'middle';
         for (let i = 0; i <= 2; i += 1) {
           const val = bounds.max - ((bounds.max - bounds.min) * i) / 2;
-          const y = padTop + (plotH * i) / 2;
-          ctx.fillText(formatReviewValue(val), padLeft - 6, y);
+          const y = PLOT_PAD_TOP + (plotH * i) / 2;
+          ctx.fillText(formatReviewValue(val), PLOT_PAD_LEFT - 6, y);
         }
 
-        ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         for (let i = 0; i <= 5; i += 1) {
           const t = (durationS * i) / 5;
-          const x = padLeft + (plotW * i) / 5;
-          ctx.fillText(formatReviewTime(t, durationS < 10 ? 2 : 1), x, padTop + plotH + 4);
+          const x = PLOT_PAD_LEFT + (plotW * i) / 5;
+          ctx.textAlign = i === 0 ? 'left' : i === 5 ? 'right' : 'center';
+          ctx.fillText(formatReviewTime(t, durationS < 10 ? 2 : 1), x, PLOT_PAD_TOP + plotH + 4);
         }
 
-        // Series lines
         for (const s of series) {
           if (s.points.length === 0) continue;
           ctx.strokeStyle = colorMap.get(s.key) || '#38bdf8';
@@ -408,9 +428,9 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
           ctx.beginPath();
           for (let i = 0; i < s.points.length; i += 1) {
             const p = s.points[i];
-            const x = padLeft + cursorTimeToRatio(p.t, 0, durationS) * plotW;
+            const x = PLOT_PAD_LEFT + cursorTimeToRatio(p.t, 0, durationS) * plotW;
             const yNorm = (p.v - bounds.min) / (bounds.max - bounds.min);
-            const y = padTop + plotH - yNorm * plotH;
+            const y = PLOT_PAD_TOP + plotH - yNorm * plotH;
             if (i === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
           }
@@ -418,15 +438,14 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         }
       }
 
-      // Shared vertical time cursor
       if (summary && !summary.empty && durationS >= 0) {
-        const cx = padLeft + cursorTimeToRatio(cursorTimeS, 0, durationS) * plotW;
+        const cx = PLOT_PAD_LEFT + cursorTimeToRatio(cursorTimeS, 0, durationS) * plotW;
         ctx.strokeStyle = cursorColor;
         ctx.lineWidth = 1.5;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
-        ctx.moveTo(cx, padTop);
-        ctx.lineTo(cx, padTop + plotH);
+        ctx.moveTo(cx, PLOT_PAD_TOP);
+        ctx.lineTo(cx, PLOT_PAD_TOP + plotH);
         ctx.stroke();
         ctx.setLineDash([]);
       }
@@ -436,11 +455,12 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
     const ro = new ResizeObserver(draw);
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [series, cursorTimeS, summary, colorMap]);
+  }, [series, cursorTimeS, summary, colorMap, isActive]);
 
-  const timelinePct = summary && summary.duration_s > 0
-    ? cursorTimeToRatio(cursorTimeS, 0, summary.duration_s) * 100
-    : 0;
+  const timelinePct =
+    summary && summary.duration_s > 0
+      ? cursorTimeToRatio(cursorTimeS, 0, summary.duration_s) * 100
+      : 0;
 
   const anyTruncation =
     Boolean(summary?.truncated) ||
@@ -517,8 +537,10 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         </div>
       </div>
 
-      {/* Notices */}
-      {(error || anyTruncation || (summary && !summary.empty && !summary.has_dbc_match) || summary?.has_out_of_order) && (
+      {(error ||
+        anyTruncation ||
+        (summary && !summary.empty && !summary.has_dbc_match) ||
+        summary?.has_out_of_order) && (
         <div className="rr-notice-stack">
           {error && (
             <div id="rr-error-banner" className="rr-notice rr-notice-error" role="alert">
@@ -538,10 +560,18 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
           {anyTruncation && (
             <div id="rr-truncation-banner" className="rr-notice rr-notice-warn">
               Display limited for responsiveness:
-              {summary?.truncated ? ` file scan capped at ${summary.limits.max_scan_frames.toLocaleString()} frames;` : ''}
-              {windowInfo?.truncated ? ` Trace shows a window of ${frames.length.toLocaleString()} / ${windowInfo.totalFrames.toLocaleString()} frames;` : ''}
-              {signalsTruncated ? ' plotted series are peak-preserving downsampled or capped.' : ''}
-              {summary?.signals_truncated ? ` signal catalog capped at ${summary.limits.max_signal_catalog}.` : ''}
+              {summary?.truncated
+                ? ` file scan capped at ${summary.limits.max_scan_frames.toLocaleString()} frames;`
+                : ''}
+              {windowInfo?.truncated
+                ? ` Trace shows a window of ${frames.length.toLocaleString()} / ${windowInfo.totalFrames.toLocaleString()} frames;`
+                : ''}
+              {signalsTruncated
+                ? ' plotted lines are peak-preserving downsampled (cursor readout uses exact decoded samples).'
+                : ''}
+              {summary?.signals_truncated
+                ? ` signal catalog capped at ${summary.limits.max_signal_catalog}.`
+                : ''}
             </div>
           )}
         </div>
@@ -561,7 +591,6 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
 
       {summary && !summary.empty && (
         <>
-          {/* Shared Timeline */}
           <div className="rr-timeline-card">
             <div className="rr-timeline-meta">
               <span>
@@ -605,6 +634,12 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
                   e.currentTarget.releasePointerCapture(e.pointerId);
                 }
               }}
+              onPointerCancel={(e) => {
+                draggingTimelineRef.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              }}
             >
               <div className="rr-timeline-track">
                 <div className="rr-timeline-fill" style={{ width: `${timelinePct}%` }} />
@@ -614,10 +649,11 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
           </div>
 
           <div className="rr-workspace">
-            {/* Synchronized Graphics */}
             <div className="rr-graphics-card">
               <div className="rr-card-header">
-                <span className="rr-card-title">Graphics · Peak-Preserving Downsampled View</span>
+                <span className="rr-card-title">
+                  Graphics · Downsampled Lines, Exact Sample Readout (last ≤ cursor)
+                </span>
                 <span className="text-muted">
                   {loadingSignals
                     ? 'Loading signals…'
@@ -644,13 +680,14 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
                         type="button"
                         className={`rr-signal-chip ${selected ? 'is-selected' : ''}`}
                         onClick={() => handleToggleSignal(sig.key)}
-                        title={`${sig.channel} · ${sig.message_name} (${sig.id_hex})`}
+                        title={`${sig.channel} · ${sig.source_label} · ${sig.message_name}.${sig.signal_name}`}
                       >
                         <span
                           className="rr-signal-dot"
                           style={{ background: color || 'var(--text-muted)' }}
                         />
                         {sig.signal_name}
+                        {sig.is_extended ? ` [${sig.source_label.split(' ')[1]}]` : ''}
                         {sig.unit ? ` (${sig.unit})` : ''}
                       </button>
                     );
@@ -679,6 +716,12 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
                       e.currentTarget.releasePointerCapture(e.pointerId);
                     }
                   }}
+                  onPointerCancel={(e) => {
+                    draggingPlotRef.current = false;
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                  }}
                 >
                   <canvas ref={canvasRef} className="rr-canvas" />
                   {selectedSignalKeys.length === 0 && (
@@ -690,24 +733,34 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
                   )}
                 </div>
 
-                <div className="rr-readout" aria-label="Signal values at cursor">
-                  {series.length === 0 ? (
+                <div className="rr-readout" aria-label="Exact signal values at cursor">
+                  {selectedSignalKeys.length === 0 ? (
                     <div className="text-xs text-muted" style={{ padding: '4px' }}>
-                      Cursor readout shows values when signals are plotted.
+                      Cursor readout shows the last decoded sample at or before the cursor.
                     </div>
                   ) : (
-                    series.map((s) => {
-                      const pt = findNearestPointValue(s.points, cursorTimeS);
-                      const color = colorMap.get(s.key) || '#38bdf8';
+                    selectedSignalKeys.map((key) => {
+                      const meta = signalMetaByKey.get(key);
+                      const color = colorMap.get(key) || '#38bdf8';
+                      const { valueText, note } = formatCursorReadout(
+                        cursorValues[key],
+                        meta?.unit ?? ''
+                      );
                       return (
-                        <div key={s.key} className="rr-readout-row">
-                          <div className="rr-readout-name" title={s.key}>
+                        <div key={key} className="rr-readout-row" data-signal-key={key}>
+                          <div className="rr-readout-name" title={key}>
                             <span className="rr-signal-dot" style={{ background: color }} />
-                            <span>{s.signal_name}</span>
+                            <span>
+                              {meta ? meta.signal_name : key}
+                              {meta?.is_extended ? ` · ${meta.source_label}` : ''}
+                            </span>
                           </div>
-                          <div className="rr-readout-value">
-                            {pt ? `${formatReviewValue(pt.v)} ${s.unit}` : '—'}
-                          </div>
+                          <div className="rr-readout-value">{valueText}</div>
+                          {note && (
+                            <div className="text-muted mono" style={{ fontSize: '9px' }}>
+                              {note}
+                            </div>
+                          )}
                         </div>
                       );
                     })
@@ -716,7 +769,6 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
               </div>
             </div>
 
-            {/* Synchronized Trace */}
             <div className="rr-trace-card">
               <div className="rr-card-header">
                 <span className="rr-card-title">Trace Window</span>
@@ -746,10 +798,13 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
                   </thead>
                   <tbody>
                     {frames.map((frame, idx) => {
-                      const active = idx === nearestFrameIndex;
+                      const active = idx === cursorFrameIndex;
                       const sigPreview = Object.entries(frame.signals || {})
                         .slice(0, 3)
-                        .map(([name, val]) => `${name}: ${val.value ?? '—'}${val.unit ? ` ${val.unit}` : ''}`)
+                        .map(
+                          ([name, val]) =>
+                            `${name}: ${val.value ?? '—'}${val.unit ? ` ${val.unit}` : ''}`
+                        )
                         .join(' · ');
                       return (
                         <tr
@@ -757,11 +812,11 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
                           ref={active ? activeRowRef : undefined}
                           className={active ? 'is-active' : undefined}
                           tabIndex={0}
-                          onClick={() => setSharedCursor(frame.rel_time, { fetchWindow: false })}
+                          onClick={() => setSharedCursor(frame.rel_time, { immediate: true })}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
-                              setSharedCursor(frame.rel_time, { fetchWindow: false });
+                              setSharedCursor(frame.rel_time, { immediate: true });
                             }
                           }}
                         >

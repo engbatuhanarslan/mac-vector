@@ -263,6 +263,7 @@ class RecordingReviewFramesRequest(BaseModel):
     time_s: float = 0.0
     limit: int = Field(default=250, ge=1, le=1_000)
     before: int | None = Field(default=None, ge=0, le=999)
+    signal_keys: list[str] = Field(default_factory=list)
 
 
 class RecordingReviewSignalsRequest(BaseModel):

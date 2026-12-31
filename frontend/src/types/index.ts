@@ -681,6 +681,7 @@ export interface RecordingReviewSignalInfo {
   unit: string;
   arbitration_id: number;
   id_hex: string;
+  source_label: string;
   is_extended: boolean;
   spn: number | null;
 }
@@ -691,6 +692,16 @@ export interface RecordingReviewLimits {
   max_signals_selected: number;
   max_signal_catalog: number;
   max_scan_frames: number;
+  max_cursor_backscan?: number;
+}
+
+export interface RecordingReviewCursorValue {
+  value: number | string | null;
+  unit: string;
+  timestamp: number | null;
+  rel_time: number | null;
+  seq: number | null;
+  status: 'ok' | 'not_found' | 'not_in_scan_limit' | 'unknown_signal';
 }
 
 export interface RecordingReviewSummary {
@@ -722,6 +733,8 @@ export interface RecordingReviewFramesResponse {
   frames: CanFrameRecord[];
   limit: number;
   truncated: boolean;
+  cursor_values: Record<string, RecordingReviewCursorValue>;
+  cancelled?: boolean;
 }
 
 export interface RecordingReviewPoint {
@@ -734,6 +747,8 @@ export interface RecordingReviewSeries {
   channel: string;
   message_name: string;
   signal_name: string;
+  id_hex: string;
+  source_label: string;
   unit: string;
   raw_point_count: number;
   returned_point_count: number;
@@ -752,4 +767,5 @@ export interface RecordingReviewSignalsResponse {
   truncated: boolean;
   scan_truncated: boolean;
   missing_signals: string[];
+  cancelled?: boolean;
 }

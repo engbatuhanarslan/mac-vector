@@ -1,6 +1,6 @@
 import type {
   CanFrameRecord,
-  RecordingReviewPoint,
+  RecordingReviewCursorValue,
   RecordingReviewSeries,
 } from '../types';
 
@@ -57,18 +57,40 @@ export function formatReviewFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function formatReviewValue(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return '—';
-  }
+export function formatReviewValue(value: number | string | null | undefined): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'string') return value || '—';
+  if (!Number.isFinite(value)) return '—';
   if (Math.abs(value) >= 1000) return value.toFixed(1);
   if (Math.abs(value) >= 10) return value.toFixed(2);
   return value.toFixed(3);
 }
 
+export function formatCursorReadout(
+  entry: RecordingReviewCursorValue | undefined,
+  unitFallback: string
+): { valueText: string; note: string | null } {
+  if (!entry) {
+    return { valueText: '—', note: null };
+  }
+  if (entry.status === 'ok' && entry.value !== null) {
+    const unit = entry.unit || unitFallback;
+    return {
+      valueText: `${formatReviewValue(entry.value)}${unit ? ` ${unit}` : ''}`,
+      note: entry.rel_time !== null ? `@ ${formatReviewTime(entry.rel_time)}` : null,
+    };
+  }
+  if (entry.status === 'not_in_scan_limit') {
+    return { valueText: '—', note: 'outside backscan limit' };
+  }
+  if (entry.status === 'not_found') {
+    return { valueText: '—', note: 'no sample ≤ cursor' };
+  }
+  return { valueText: '—', note: 'unavailable' };
+}
+
 /**
  * Keyboard step handler for the timeline scrubber.
- * Returns the new cursor time in seconds, or null if the key is not handled.
  */
 export function computeTimelineKeyboardTime(
   key: string,
@@ -100,9 +122,6 @@ export function computeTimelineKeyboardTime(
   }
 }
 
-/**
- * Converts a pointer X fraction [0, 1] inside a timeline or plot area to relative cursor time.
- */
 export function ratioToCursorTime(
   ratio: number,
   startS: number,
@@ -114,9 +133,6 @@ export function ratioToCursorTime(
   return clampCursorTime(startS + clampedRatio * span, durationS);
 }
 
-/**
- * Converts a cursor time to a normalized [0, 1] position within [startS, endS].
- */
 export function cursorTimeToRatio(timeS: number, startS: number, endS: number): number {
   const span = endS - startS;
   if (!Number.isFinite(span) || span <= 0) return 0;
@@ -125,56 +141,26 @@ export function cursorTimeToRatio(timeS: number, startS: number, endS: number): 
 }
 
 /**
- * Returns the index of the frame closest to ``cursorTimeS``, or -1 when empty.
+ * Returns the index of the LAST frame at or before ``cursorTimeS``.
+ * Matches the backend exact cursor readout rule ("last sample ≤ cursor").
+ * Falls back to 0 only when all frames in the window occur after ``cursorTimeS``.
  */
-export function findNearestFrameIndex(
+export function findCursorFrameIndex(
   frames: ReadonlyArray<Pick<CanFrameRecord, 'rel_time'>>,
   cursorTimeS: number
 ): number {
   if (frames.length === 0) return -1;
-  let bestIdx = 0;
-  let bestDist = Math.abs(frames[0].rel_time - cursorTimeS);
-  for (let i = 1; i < frames.length; i += 1) {
-    const dist = Math.abs(frames[i].rel_time - cursorTimeS);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestIdx = i;
+  let lastAtOrBefore = -1;
+  for (let i = 0; i < frames.length; i += 1) {
+    if (frames[i].rel_time <= cursorTimeS + 1e-9) {
+      lastAtOrBefore = i;
+    } else if (lastAtOrBefore >= 0) {
+      break;
     }
   }
-  return bestIdx;
+  return lastAtOrBefore >= 0 ? lastAtOrBefore : 0;
 }
 
-/**
- * Returns the nearest numeric sample value in a sorted point array, or null when empty.
- */
-export function findNearestPointValue(
-  points: ReadonlyArray<RecordingReviewPoint>,
-  cursorTimeS: number
-): RecordingReviewPoint | null {
-  if (points.length === 0 || !Number.isFinite(cursorTimeS)) return null;
-  let lo = 0;
-  let hi = points.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (points[mid].t < cursorTimeS) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  const curr = points[lo];
-  if (lo > 0) {
-    const prev = points[lo - 1];
-    if (Math.abs(prev.t - cursorTimeS) <= Math.abs(curr.t - cursorTimeS)) {
-      return prev;
-    }
-  }
-  return curr;
-}
-
-/**
- * Computes global [min, max] Y bounds across visible series with slight padding.
- */
 export function computeSeriesYBounds(
   seriesList: ReadonlyArray<Pick<RecordingReviewSeries, 'points'>>
 ): { min: number; max: number } | null {
@@ -196,9 +182,6 @@ export function computeSeriesYBounds(
   return { min: min - pad, max: max + pad };
 }
 
-/**
- * Monotonic request gate to prevent slow earlier responses from overwriting newer state.
- */
 export interface RequestGate {
   next(): number;
   isLatest(token: number): boolean;
@@ -217,6 +200,73 @@ export function createRequestGate(): RequestGate {
     },
     invalidate() {
       current += 1;
+    },
+  };
+}
+
+export interface CoalescedRequestTarget {
+  filename: string;
+  timeS: number;
+  signalKeys: string[];
+}
+
+/**
+ * Ensures at most one frame request is in flight at a time and coalesces intermediate
+ * cursor positions so only the latest position is dispatched when the current request finishes.
+ */
+export function createSingleFlightFrameScheduler(
+  runRequest: (target: CoalescedRequestTarget, token: number) => Promise<void>
+) {
+  let inFlight = false;
+  let pending: CoalescedRequestTarget | null = null;
+  let token = 0;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = () => {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  };
+
+  const pump = () => {
+    if (inFlight || !pending) return;
+    const next = pending;
+    pending = null;
+    inFlight = true;
+    const myToken = ++token;
+    runRequest(next, myToken).finally(() => {
+      inFlight = false;
+      if (pending) {
+        pump();
+      }
+    });
+  };
+
+  return {
+    schedule(target: CoalescedRequestTarget, delayMs = 35) {
+      clearTimer();
+      pending = target;
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        pump();
+      }, delayMs);
+    },
+    requestImmediate(target: CoalescedRequestTarget) {
+      clearTimer();
+      pending = target;
+      pump();
+    },
+    cancel() {
+      clearTimer();
+      pending = null;
+      token += 1;
+    },
+    isLatest(reqToken: number) {
+      return reqToken === token;
+    },
+    isInFlight() {
+      return inFlight;
     },
   };
 }

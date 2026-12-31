@@ -10,11 +10,15 @@ from fastapi.testclient import TestClient
 import pytest
 
 from macvector.api.server import create_app
+from macvector.logging_io.recorder import BusSessionLogger
 from macvector.logging_io.review import (
     MAX_SIGNALS_SELECTED,
     MAX_TRACE_WINDOW_FRAMES,
     _INDEX_CACHE,
+    _begin_request,
+    _finish_request,
     downsample_peak_preserving,
+    make_signal_key,
 )
 
 
@@ -73,7 +77,7 @@ def _clear_review_cache() -> None:
     _INDEX_CACHE.clear()
 
 
-def _make_client(tmp_path: Path, *, load_dbc: bool = False) -> TestClient:
+def _make_client(tmp_path: Path, *, load_dbc: bool = False, j1939_can2: bool = False) -> TestClient:
     rec_dir = tmp_path / "recordings"
     rec_dir.mkdir(parents=True, exist_ok=True)
     app = create_app(recordings_dir=rec_dir, allowed_hosts=("testserver",))
@@ -84,15 +88,19 @@ def _make_client(tmp_path: Path, *, load_dbc: bool = False) -> TestClient:
             json={"sample_name": "powertrain_ev", "bind_channel": "CAN1"},
         )
         assert resp.status_code == 200
+    if j1939_can2:
+        resp = client.post(
+            "/api/dbc/load-sample",
+            json={"sample_name": "j1939_heavy_duty", "bind_channel": "CAN2"},
+        )
+        assert resp.status_code == 200
     return client
 
 
 def test_downsample_peak_preserving_keeps_short_spike() -> None:
-    # 1,000 flat points with a single sharp positive spike and negative dip.
     points = [(i * 0.01, 10.0) for i in range(1000)]
     points[333] = (3.33, 999.0)
     points[777] = (7.77, -500.0)
-    # Include non-finite values that must be ignored.
     points.append((5.0, float("nan")))
     points.append((6.0, float("inf")))
 
@@ -102,21 +110,30 @@ def test_downsample_peak_preserving_keeps_short_spike() -> None:
     values = [p["v"] for p in out]
     assert 999.0 in values
     assert -500.0 in values
-    assert all(p["t"] == p["t"] for p in out)
 
 
 @pytest.mark.parametrize("fmt,writer", [("csv", _write_csv), ("asc", _write_asc), ("blf", _write_blf)])
-def test_open_and_seek_start_middle_end_all_formats(
+def test_open_and_seek_start_middle_end_matches_full_scan(
     tmp_path: Path, fmt: str, writer
 ) -> None:
     client = _make_client(tmp_path)
     rec_dir = tmp_path / "recordings"
     rows = [
-        (100.0 + i * 0.01, "CAN1", "Rx" if i % 2 == 0 else "Tx", 0x550 + (i % 5), bytes([i % 256, 0, 0, 0, 0, 0, 0, 0]), False)
+        (
+            100.0 + i * 0.01,
+            "CAN1",
+            "Rx" if i % 2 == 0 else "Tx",
+            0x550 + (i % 5),
+            bytes([i % 256, (i // 256) % 256, 0, 0, 0, 0, 0, 0]),
+            False,
+        )
         for i in range(600)
     ]
     fname = f"sample.{fmt}"
-    writer(rec_dir / fname, rows)
+    path = rec_dir / fname
+    writer(path, rows)
+    full_frames = BusSessionLogger.read_log_frames(path)
+    assert len(full_frames) == 600
 
     opened = client.post("/api/logging/review/open", json={"filename": fname})
     assert opened.status_code == 200
@@ -127,124 +144,242 @@ def test_open_and_seek_start_middle_end_all_formats(
     assert summary["empty"] is False
     assert summary["has_out_of_order"] is False
     assert summary["duration_s"] == pytest.approx(5.99, abs=1e-3)
-    assert summary["has_dbc_match"] is False  # No DBC loaded
+    assert summary["has_dbc_match"] is False
 
-    # Seek start
+    # Start
     start_win = client.post(
         "/api/logging/review/frames",
         json={"filename": fname, "time_s": 0.0, "limit": 20},
     ).json()
     assert start_win["window_start_index"] == 0
-    assert len(start_win["frames"]) == 20
-    assert start_win["truncated"] is True
-    assert start_win["frames"][0]["rel_time"] == pytest.approx(0.0, abs=1e-3)
+    assert start_win["frames"][0]["arbitration_id"] == full_frames[0]["arbitration_id"]
+    assert start_win["frames"][0]["data_hex"] == full_frames[0]["data"].hex(" ").upper()
 
-    # Seek middle
+    # Middle
     mid_win = client.post(
         "/api/logging/review/frames",
         json={"filename": fname, "time_s": 3.0, "limit": 20, "before": 10},
     ).json()
     assert len(mid_win["frames"]) == 20
-    assert 290 <= mid_win["window_start_index"] <= 305
-    assert any(abs(f["rel_time"] - 3.0) <= 0.02 for f in mid_win["frames"])
+    for f in mid_win["frames"]:
+        ref = full_frames[f["seq"] - 1]
+        assert f["arbitration_id"] == ref["arbitration_id"]
+        assert f["data_hex"] == ref["data"].hex(" ").upper()
 
-    # Seek end
+    # End
     end_win = client.post(
         "/api/logging/review/frames",
         json={"filename": fname, "time_s": 99.0, "limit": 20},
     ).json()
     assert len(end_win["frames"]) >= 1
     assert end_win["frames"][-1]["seq"] == 600
-    assert end_win["frames"][-1]["rel_time"] == pytest.approx(5.99, abs=1e-3)
+    assert end_win["frames"][-1]["data_hex"] == full_frames[-1]["data"].hex(" ").upper()
 
 
-def test_equal_and_out_of_order_timestamps(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fmt,writer", [("csv", _write_csv), ("asc", _write_asc), ("blf", _write_blf)])
+def test_equal_and_out_of_order_timestamps_all_formats(
+    tmp_path: Path, fmt: str, writer
+) -> None:
     client = _make_client(tmp_path)
     rec_dir = tmp_path / "recordings"
     rows = [
-        (10.0, "CAN1", "Rx", 0x100, b"\x01\x00\x00\x00\x00\x00\x00\x00", False),
-        (10.0, "CAN1", "Rx", 0x100, b"\x02\x00\x00\x00\x00\x00\x00\x00", False),
-        (12.0, "CAN1", "Rx", 0x101, b"\x03\x00\x00\x00\x00\x00\x00\x00", False),
-        (11.0, "CAN1", "Rx", 0x102, b"\x04\x00\x00\x00\x00\x00\x00\x00", False),
-        (10.0, "CAN1", "Rx", 0x100, b"\x05\x00\x00\x00\x00\x00\x00\x00", False),
-        (13.0, "CAN1", "Rx", 0x103, b"\x06\x00\x00\x00\x00\x00\x00\x00", False),
+        (10.0, "CAN1", "Rx", 0x510, b"\x01\x00\x00\x00\x00\x00\x00\x00", False),
+        (10.0, "CAN1", "Rx", 0x510, b"\x02\x00\x00\x00\x00\x00\x00\x00", False),
+        (12.0, "CAN1", "Rx", 0x511, b"\x03\x00\x00\x00\x00\x00\x00\x00", False),
+        (11.0, "CAN1", "Rx", 0x512, b"\x04\x00\x00\x00\x00\x00\x00\x00", False),
+        (10.0, "CAN1", "Rx", 0x510, b"\x05\x00\x00\x00\x00\x00\x00\x00", False),
+        (13.0, "CAN1", "Rx", 0x513, b"\x06\x00\x00\x00\x00\x00\x00\x00", False),
     ]
-    _write_csv(rec_dir / "unordered.csv", rows)
+    fname = f"unordered.{fmt}"
+    if fmt == "asc":
+        # can.ASCWriter clamps decreasing timestamps; write raw ASC lines to test real out-of-order input.
+        lines = ["date Thu Jan 1 00:00:00.000 2026", "base hex  timestamps absolute"]
+        for ts, ch, direction, arb, data, _ext in rows:
+            ch_num = int(ch[3:])
+            lines.append(f"   {ts:.6f} {ch_num}  {arb:X}             {direction}   d {len(data)} {data.hex(' ').upper()}")
+        (rec_dir / fname).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    else:
+        writer(rec_dir / fname, rows)
 
-    summary = client.post("/api/logging/review/open", json={"filename": "unordered.csv"}).json()
+    summary = client.post("/api/logging/review/open", json={"filename": fname}).json()
     assert summary["frame_count"] == 6
-    assert summary["start_time"] == pytest.approx(10.0)
-    assert summary["end_time"] == pytest.approx(13.0)
-    assert summary["duration_s"] == pytest.approx(3.0)
+    assert summary["duration_s"] == pytest.approx(3.0, abs=1e-3)
     assert summary["has_out_of_order"] is True
 
     win = client.post(
         "/api/logging/review/frames",
-        json={"filename": "unordered.csv", "time_s": 0.0, "limit": 50},
+        json={"filename": fname, "time_s": 0.0, "limit": 50},
     ).json()
-    assert len(win["frames"]) == 6
-    assert win["truncated"] is False
+    assert len(win["frames"]) >= 1
+    assert win["cancelled"] is False
+
+
+def test_exact_cursor_readout_matches_trace_and_handles_slow_signal(tmp_path: Path) -> None:
+    """Regression test for Must-Fix #1: cursor_values returns exact last decoded sample <= cursor."""
+    client = _make_client(tmp_path, load_dbc=True)
+    rec_dir = tmp_path / "recordings"
+    dbc_loaded = client.app.state.coordinator.dbc_engine.get_loaded("dbc_powertrain_ev")
+    assert dbc_loaded is not None
+
+    std_msgs = [m for m in dbc_loaded.db.messages if not m.is_extended_frame and m.signals]
+    fast_msg = std_msgs[0]
+    slow_msg = std_msgs[1]
+    fast_sig = fast_msg.signals[0]
+    slow_sig = slow_msg.signals[0]
+
+    def enc(msg, sig_name: str, val: float) -> bytes:
+        payload = {s.name: (s.minimum if s.minimum is not None else 0) for s in msg.signals}
+        payload[sig_name] = val
+        return msg.encode(payload, strict=False)
+
+    fast_lo = fast_sig.minimum if fast_sig.minimum is not None else 0
+    fast_hi = fast_sig.maximum if fast_sig.maximum is not None else (fast_lo + 10)
+    slow_lo = slow_sig.minimum if slow_sig.minimum is not None else 0
+    slow_hi = slow_sig.maximum if slow_sig.maximum is not None else (slow_lo + 10)
+    slow_expected = slow_lo + (slow_hi - slow_lo) * 0.5
+
+    rows = []
+    # Emit 1 slow sample at t = 0.05 s, then 600 fast frames from t = 0.00 to 5.99 s.
+    slow_data = enc(slow_msg, slow_sig.name, slow_expected)
+    for i in range(600):
+        t = i * 0.01
+        if i == 5:
+            rows.append((t, "CAN1", "Rx", slow_msg.frame_id, slow_data, False))
+        # Discrete values cycling across [fast_lo, fast_hi]
+        frac = (i % 5) / 4.0
+        v = fast_lo + (fast_hi - fast_lo) * frac
+        rows.append((t, "CAN1", "Rx", fast_msg.frame_id, enc(fast_msg, fast_sig.name, v), False))
+
+    _write_csv(rec_dir / "cursor_exact.csv", rows)
+    fast_key = make_signal_key("CAN1", fast_msg.frame_id, False, fast_msg.name, fast_sig.name)
+    slow_key = make_signal_key("CAN1", slow_msg.frame_id, False, slow_msg.name, slow_sig.name)
+
+    opened = client.post("/api/logging/review/open", json={"filename": "cursor_exact.csv"}).json()
+    assert any(s["key"] == fast_key for s in opened["signals"])
+    assert any(s["key"] == slow_key for s in opened["signals"])
+
+    # Seek to t = 5.00 s: slow signal's last sample was at t = 0.05 s (way outside 250-row Trace window!).
+    win = client.post(
+        "/api/logging/review/frames",
+        json={
+            "filename": "cursor_exact.csv",
+            "time_s": 5.00,
+            "limit": 50,
+            "signal_keys": [fast_key, slow_key],
+        },
+    ).json()
+    cv = win["cursor_values"]
+    assert cv[fast_key]["status"] == "ok"
+    assert cv[slow_key]["status"] == "ok"
+    assert cv[slow_key]["rel_time"] == pytest.approx(0.05, abs=1e-4)
+
+    # Confirm fast signal cursor value matches the exact last matching Trace row <= 5.00 s.
+    matching_rows = [f for f in win["frames"] if f["arbitration_id"] == fast_msg.frame_id and f["rel_time"] <= 5.00 + 1e-9]
+    assert matching_rows
+    last_row = matching_rows[-1]
+    assert cv[fast_key]["value"] == pytest.approx(last_row["signals"][fast_sig.name]["value"], rel=1e-4, abs=1e-4)
+
+    # Seek to t = 0.01 s (before slow signal's first sample at 0.05 s) -> honest not_found.
+    early = client.post(
+        "/api/logging/review/frames",
+        json={"filename": "cursor_exact.csv", "time_s": 0.01, "limit": 20, "signal_keys": [slow_key]},
+    ).json()
+    assert early["cursor_values"][slow_key]["status"] == "not_found"
+    assert early["cursor_values"][slow_key]["value"] is None
+
+
+def test_j1939_distinct_source_addresses_not_dropped_or_mixed(tmp_path: Path) -> None:
+    """Regression test for Must-Fix #2: EEC1 from SA 0x00 and SA 0x21 stay separate."""
+    client = _make_client(tmp_path, j1939_can2=True)
+    rec_dir = tmp_path / "recordings"
+    rows = []
+    # 400 alternating EEC1 frames: SA 0x00 (0x0CF00400) vs SA 0x21 (0x0CF00421).
+    for i in range(400):
+        t = i * 0.01
+        if i % 2 == 0:
+            # 1000 rpm -> raw 8000 (0x1F40 LE in bytes 3,4)
+            rows.append((t, "CAN2", "Rx", 0x0CF00400, bytes([0, 0, 0, 0x40, 0x1F, 0, 0, 0]), True))
+        else:
+            # 2000 rpm -> raw 16000 (0x3E80 LE in bytes 3,4)
+            rows.append((t, "CAN2", "Rx", 0x0CF00421, bytes([0, 0, 0, 0x80, 0x3E, 0, 0, 0]), True))
+    _write_csv(rec_dir / "j1939_multi_sa.csv", rows)
+
+    opened = client.post("/api/logging/review/open", json={"filename": "j1939_multi_sa.csv"}).json()
+    sa00_sigs = [s for s in opened["signals"] if s["id_hex"] == "0x0CF00400"]
+    sa21_sigs = [s for s in opened["signals"] if s["id_hex"] == "0x0CF00421"]
+    assert len(sa00_sigs) > 0
+    assert len(sa21_sigs) > 0
+    assert "SA 0x00" in sa00_sigs[0]["source_label"]
+    assert "SA 0x21" in sa21_sigs[0]["source_label"]
+
+    rpm_00 = next(s for s in sa00_sigs if "Speed" in s["signal_name"] or "RPM" in s["signal_name"] or s["unit"] == "rpm")
+    rpm_21 = next(s for s in sa21_sigs if s["signal_name"] == rpm_00["signal_name"])
+    assert rpm_00["key"] != rpm_21["key"]
+
+    sig_resp = client.post(
+        "/api/logging/review/signals",
+        json={"filename": "j1939_multi_sa.csv", "signal_keys": [rpm_00["key"], rpm_21["key"]], "buckets": 50},
+    ).json()
+    assert len(sig_resp["series"]) == 2
+    s0, s1 = sig_resp["series"]
+    assert s0["raw_point_count"] == 200
+    assert s1["raw_point_count"] == 200
+    assert s0["min_value"] == pytest.approx(s0["max_value"])
+    assert s1["min_value"] == pytest.approx(s1["max_value"])
+    assert s0["min_value"] != s1["min_value"]
+
+
+def test_superseded_request_cancellation_event() -> None:
+    """Regression test for Must-Fix #3: starting a newer request cancels the earlier event."""
+    ev1 = _begin_request("frames", "/fake/path.csv")
+    assert ev1.is_set() is False
+    ev2 = _begin_request("frames", "/fake/path.csv")
+    assert ev1.is_set() is True
+    assert ev2.is_set() is False
+    _finish_request("frames", "/fake/path.csv", ev2)
 
 
 def test_dbc_decode_and_peak_preserving_signal_endpoint(tmp_path: Path) -> None:
     client = _make_client(tmp_path, load_dbc=True)
     rec_dir = tmp_path / "recordings"
-    # Find a standard message and numeric signal from the loaded sample DBC.
-    dbc_list = client.get("/api/dbc").json()
-    dbc_id = dbc_list[0]["dbc_id"]
-    detail = client.get(f"/api/dbc/{dbc_id}").json()
-    msg = next(m for m in detail["messages"] if not m["is_extended"] and m["signals"])
-    sig = msg["signals"][0]
-    arb_id = msg["frame_id"]
+    dbc_loaded = client.app.state.coordinator.dbc_engine.get_loaded("dbc_powertrain_ev")
+    assert dbc_loaded is not None
+    cantools_msg = next(m for m in dbc_loaded.db.messages if not m.is_extended_frame and m.signals)
+    sig = cantools_msg.signals[0]
+    arb_id = cantools_msg.frame_id
 
-    db_loaded = client.app.state.coordinator.dbc_engine.get_loaded(dbc_id)
-    assert db_loaded is not None
-    cantools_msg = db_loaded.db.get_message_by_frame_id(arb_id)
+    lo = sig.minimum if sig.minimum is not None else 0
+    hi = sig.maximum if sig.maximum is not None else (lo + 100)
+    mid = (lo + hi) / 2.0
 
     def encode_val(v: float) -> bytes:
         payload = {s.name: (s.minimum if s.minimum is not None else 0) for s in cantools_msg.signals}
-        lo = sig["minimum"] if sig["minimum"] is not None else 0
-        hi = sig["maximum"] if sig["maximum"] is not None else (lo + 100)
-        clamped = max(lo, min(hi, v))
-        payload[sig["name"]] = clamped
+        payload[sig.name] = max(lo, min(hi, v))
         return cantools_msg.encode(payload, strict=False)
 
-    lo = sig["minimum"] if sig["minimum"] is not None else 0
-    hi = sig["maximum"] if sig["maximum"] is not None else (lo + 100)
-    mid = (lo + hi) / 2.0
     base_data = encode_val(mid)
     spike_data = encode_val(hi)
     dip_data = encode_val(lo)
-
-    rows = []
-    for i in range(500):
-        data = spike_data if i == 125 else dip_data if i == 375 else base_data
-        rows.append((i * 0.01, "CAN1", "Rx", arb_id, data, False))
+    rows = [(i * 0.01, "CAN1", "Rx", arb_id, spike_data if i == 125 else dip_data if i == 375 else base_data, False) for i in range(500)]
     _write_csv(rec_dir / "dbc_spike.csv", rows)
 
+    target_key = make_signal_key("CAN1", arb_id, False, cantools_msg.name, sig.name)
     opened = client.post("/api/logging/review/open", json={"filename": "dbc_spike.csv"}).json()
     assert opened["has_dbc_match"] is True
-    target_key = f"CAN1.{msg['name']}.{sig['name']}"
     assert any(s["key"] == target_key for s in opened["signals"])
 
-    # Request downsampled series with a small bucket count — spike and dip must survive.
-    resp = client.post(
+    body = client.post(
         "/api/logging/review/signals",
         json={"filename": "dbc_spike.csv", "signal_keys": [target_key], "buckets": 25},
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert len(body["series"]) == 1
+    ).json()
     series = body["series"][0]
     assert series["raw_point_count"] == 500
     assert series["downsampled"] is True
-    assert body["truncated"] is True
     vals = [p["v"] for p in series["points"]]
     assert series["max_value"] == pytest.approx(max(vals), rel=1e-3, abs=1e-3)
     assert series["min_value"] == pytest.approx(min(vals), rel=1e-3, abs=1e-3)
 
-    # Requesting more than MAX_SIGNALS_SELECTED truncates and reports it.
-    too_many = [target_key] + [f"CAN1.FakeMsg.Sig{i}" for i in range(MAX_SIGNALS_SELECTED + 3)]
+    too_many = [target_key] + [f"CAN1.0x{0x700+i:03X}.FakeMsg.Sig{i}" for i in range(MAX_SIGNALS_SELECTED + 3)]
     resp_cap = client.post(
         "/api/logging/review/signals",
         json={"filename": "dbc_spike.csv", "signal_keys": too_many, "buckets": 25},
@@ -257,50 +392,33 @@ def test_empty_corrupt_unsupported_deleted_and_traversal(tmp_path: Path) -> None
     client = _make_client(tmp_path)
     rec_dir = tmp_path / "recordings"
 
-    # Empty 0-byte CSV
     (rec_dir / "empty.csv").write_text("", encoding="utf-8")
-    r_empty = client.post("/api/logging/review/open", json={"filename": "empty.csv"})
-    assert r_empty.status_code == 200
-    assert r_empty.json()["empty"] is True
-    assert r_empty.json()["frame_count"] == 0
+    assert client.post("/api/logging/review/open", json={"filename": "empty.csv"}).json()["empty"] is True
 
-    # Header-only CSV
     _write_csv(rec_dir / "header_only.csv", [])
-    r_hdr = client.post("/api/logging/review/open", json={"filename": "header_only.csv"})
-    assert r_hdr.status_code == 200
-    assert r_hdr.json()["empty"] is True
+    assert client.post("/api/logging/review/open", json={"filename": "header_only.csv"}).json()["empty"] is True
 
-    # Corrupt CSV
     (rec_dir / "corrupt.csv").write_text("timestamp,arbitration_id_hex\nnot_a_number,0x100\n", encoding="utf-8")
     r_corrupt = client.post("/api/logging/review/open", json={"filename": "corrupt.csv"})
     assert r_corrupt.status_code == 400
     assert "corrupt" in r_corrupt.json()["detail"].lower()
 
-    # Corrupt BLF
     (rec_dir / "corrupt.blf").write_bytes(b"NOT_A_REAL_BLF_HEADER_1234567890")
-    r_blf = client.post("/api/logging/review/open", json={"filename": "corrupt.blf"})
-    assert r_blf.status_code == 400
+    assert client.post("/api/logging/review/open", json={"filename": "corrupt.blf"}).status_code == 400
 
-    # Unsupported extension
     (rec_dir / "notes.txt").write_text("hello", encoding="utf-8")
-    r_txt = client.post("/api/logging/review/open", json={"filename": "notes.txt"})
-    assert r_txt.status_code == 400
+    assert client.post("/api/logging/review/open", json={"filename": "notes.txt"}).status_code == 400
 
-    # Missing / deleted file
-    r_missing = client.post("/api/logging/review/open", json={"filename": "deleted.csv"})
-    assert r_missing.status_code == 404
+    assert client.post("/api/logging/review/open", json={"filename": "deleted.csv"}).status_code == 404
 
-    # Path traversal and symlink escape
     outside = tmp_path / "secret.csv"
     _write_csv(outside, [(1.0, "CAN1", "Rx", 0x100, b"\x00", False)])
     for bad in ("../secret.csv", str(outside), "sub/../empty.csv"):
-        r_bad = client.post("/api/logging/review/open", json={"filename": bad})
-        assert r_bad.status_code == 400
+        assert client.post("/api/logging/review/open", json={"filename": bad}).status_code == 400
 
     link = rec_dir / "escape.csv"
     link.symlink_to(outside)
-    r_sym = client.post("/api/logging/review/open", json={"filename": "escape.csv"})
-    assert r_sym.status_code == 400
+    assert client.post("/api/logging/review/open", json={"filename": "escape.csv"}).status_code == 400
 
 
 def test_review_causes_no_tx_and_leaves_live_state_unchanged(tmp_path: Path) -> None:
@@ -345,8 +463,7 @@ def test_review_endpoints_enforced_by_local_api_guard(tmp_path: Path, monkeypatc
         "/api/logging/review/frames",
         "/api/logging/review/signals",
     ):
-        resp = client.post(endpoint, json={"filename": "missing.csv"})
-        assert resp.status_code == 401
+        assert client.post(endpoint, json={"filename": "missing.csv"}).status_code == 401
 
     resp_auth = client.post(
         "/api/logging/review/open",

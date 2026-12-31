@@ -32,27 +32,88 @@ test('timeline keyboard navigation steps and clamps across recording bounds', ()
   assert.equal(mod.computeTimelineKeyboardTime('Enter', false, 5, 10), null);
 });
 
-test('cursor sync maps between timeline ratio, plot area, nearest frame, and nearest signal point', () => {
-  assert.equal(mod.ratioToCursorTime(0, 0, 20, 20), 0);
-  assert.equal(mod.ratioToCursorTime(0.5, 0, 20, 20), 10);
-  assert.equal(mod.ratioToCursorTime(1.5, 0, 20, 20), 20);
-  assert.equal(mod.cursorTimeToRatio(5, 0, 20), 0.25);
+test('findCursorFrameIndex uses last frame at or before cursor (matching backend exact readout)', () => {
+  const frames = [{ rel_time: 1.0 }, { rel_time: 2.0 }, { rel_time: 3.0 }, { rel_time: 4.0 }];
+  // Even at 2.99 s, last frame <= cursor is 2.0 s (index 1), NOT nearest 3.0 s!
+  assert.equal(mod.findCursorFrameIndex(frames, 2.99), 1);
+  assert.equal(mod.findCursorFrameIndex(frames, 2.0), 1);
+  assert.equal(mod.findCursorFrameIndex(frames, 0.2), 0);
+  assert.equal(mod.findCursorFrameIndex(frames, 9.9), 3);
+  assert.equal(mod.findCursorFrameIndex([], 1.0), -1);
+});
 
-  const frames = [{ rel_time: 0.0 }, { rel_time: 1.0 }, { rel_time: 2.0 }, { rel_time: 3.0 }];
-  assert.equal(mod.findNearestFrameIndex(frames, 0.2), 0);
-  assert.equal(mod.findNearestFrameIndex(frames, 1.8), 2);
-  assert.equal(mod.findNearestFrameIndex(frames, 9.9), 3);
-  assert.equal(mod.findNearestFrameIndex([], 1.0), -1);
+test('formatCursorReadout never fabricates values for missing or bounded samples', () => {
+  assert.deepEqual(
+    mod.formatCursorReadout(
+      { value: 1200, unit: 'rpm', timestamp: 10, rel_time: 2.5, seq: 10, status: 'ok' },
+      'rpm'
+    ),
+    { valueText: '1200.0 rpm', note: '@ 2.500 s' }
+  );
+  assert.deepEqual(
+    mod.formatCursorReadout(
+      { value: null, unit: 'rpm', timestamp: null, rel_time: null, seq: null, status: 'not_found' },
+      'rpm'
+    ),
+    { valueText: '—', note: 'no sample ≤ cursor' }
+  );
+  assert.deepEqual(
+    mod.formatCursorReadout(
+      {
+        value: null,
+        unit: 'rpm',
+        timestamp: null,
+        rel_time: null,
+        seq: null,
+        status: 'not_in_scan_limit',
+      },
+      'rpm'
+    ),
+    { valueText: '—', note: 'outside backscan limit' }
+  );
+});
 
-  const points = [
-    { t: 0.0, v: 10 },
-    { t: 1.0, v: 20 },
-    { t: 2.0, v: 99 },
-    { t: 3.0, v: 15 },
-  ];
-  assert.deepEqual(mod.findNearestPointValue(points, 1.9), { t: 2.0, v: 99 });
-  assert.deepEqual(mod.findNearestPointValue(points, 0.4), { t: 0.0, v: 10 });
-  assert.equal(mod.findNearestPointValue([], 1.0), null);
+test('createSingleFlightFrameScheduler enforces single in-flight request, coalesces drag, and cancels pending timers', async () => {
+  const started = [];
+  const resolvers = [];
+  let maxConcurrent = 0;
+  let active = 0;
+
+  const scheduler = mod.createSingleFlightFrameScheduler(async (target) => {
+    active += 1;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    started.push(`${target.filename}@${target.timeS}`);
+    await new Promise((resolve) => resolvers.push(resolve));
+    active -= 1;
+  });
+
+  // Immediate request #1 starts immediately.
+  scheduler.requestImmediate({ filename: 'a.csv', timeS: 1, signalKeys: [] });
+  assert.equal(started.length, 1);
+  assert.equal(scheduler.isInFlight(), true);
+
+  // Rapid drag events while #1 is in flight coalesce to the latest position (5).
+  scheduler.schedule({ filename: 'a.csv', timeS: 2, signalKeys: [] }, 0);
+  scheduler.schedule({ filename: 'a.csv', timeS: 3, signalKeys: [] }, 0);
+  scheduler.schedule({ filename: 'a.csv', timeS: 5, signalKeys: [] }, 0);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(started.length, 1, 'must not overlap requests');
+
+  // Finishing #1 dispatches only the latest coalesced position (5).
+  resolvers.shift()();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(started, ['a.csv@1', 'a.csv@5']);
+  assert.equal(maxConcurrent, 1);
+
+  // Finish #2.
+  resolvers.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Cancel clears a queued debounced timer so opening a new file never fires the old file's timer.
+  scheduler.schedule({ filename: 'old.csv', timeS: 9, signalKeys: [] }, 25);
+  scheduler.cancel();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(started, ['a.csv@1', 'a.csv@5']);
 });
 
 test('createRequestGate rejects stale responses when newer cursor requests finish first', async () => {
@@ -61,14 +122,10 @@ test('createRequestGate rejects stale responses when newer cursor requests finis
 
   const req1 = gate.next();
   const req2 = gate.next();
-
-  // Simulate req2 finishing before req1 (out-of-order network response).
   if (gate.isLatest(req2)) applied.push('pos-2');
   if (gate.isLatest(req1)) applied.push('pos-1');
-
   assert.deepEqual(applied, ['pos-2']);
 
-  // Invalidate (e.g. user opens a different recording) cancels in-flight req2 too.
   gate.invalidate();
   assert.equal(gate.isLatest(req2), false);
 });

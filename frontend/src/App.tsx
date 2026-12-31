@@ -151,6 +151,12 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(
     () => initialAutosave?.activeTab ?? 'trace'
   );
+  const [hasVisitedRecordingReview, setHasVisitedRecordingReview] = useState(false);
+  useEffect(() => {
+    if (activeTab === 'recording_review') {
+      setHasVisitedRecordingReview(true);
+    }
+  }, [activeTab]);
   const [theme, setTheme] = useState<PulseTheme>(() => loadPulseTheme());
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440
@@ -1740,19 +1746,18 @@ export const App: React.FC = () => {
       ? pendingAutosaveDashboardRef.current?.scopeKey ?? null
       : null;
 
+    const effectiveTabForAutosave =
+      activeTab === 'recording_review' ? autosaveStateRef.current.activeTab : activeTab;
     autosaveStateRef.current = {
       workspace: effectiveWorkspace,
-      activeTab: activeTab === 'recording_review' ? autosaveStateRef.current.activeTab : activeTab,
+      activeTab: effectiveTabForAutosave,
       dashboardScopeKey: effectiveScopeKey,
     };
-    if (activeTab === 'recording_review') {
-      return;
-    }
     const timer = window.setTimeout(() => {
       saveWorkspaceAutosave(
         getSafeLocalStorage(),
         effectiveWorkspace,
-        activeTab,
+        effectiveTabForAutosave,
         Date.now(),
         effectiveScopeKey
       );
@@ -2430,7 +2435,18 @@ export const App: React.FC = () => {
 
         {activeTab === 'ets2' && <Ets2TelemetryPanel isVisible />}
 
-        {activeTab === 'recording_review' && <RecordingReviewPanel isActive />}
+        {hasVisitedRecordingReview && (
+          <div
+            style={{
+              display: activeTab === 'recording_review' ? 'flex' : 'none',
+              flexDirection: 'column',
+              flex: 1,
+              minHeight: 0,
+            }}
+          >
+            <RecordingReviewPanel isActive={activeTab === 'recording_review'} />
+          </div>
+        )}
 
         {activeTab === 'bus_config' && (
           <BusConfigPanel

@@ -751,6 +751,7 @@ def create_app(
                 time_s=req.time_s,
                 limit=req.limit,
                 before=req.before,
+                signal_keys=req.signal_keys,
                 channel_dbc_ids=channel_dbc_ids,
                 dbc_engine=dbc_snapshot,
             )
