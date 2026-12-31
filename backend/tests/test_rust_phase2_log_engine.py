@@ -665,8 +665,8 @@ def test_channel_and_timestamp_edge_cases(tmp_path: Path, fmt: str) -> None:
 
 
 @pytest.mark.parametrize("fmt", ["asc", "blf"])
-def test_asc_blf_skip_empty_id0_error_frames_before_counting(tmp_path: Path, fmt: str) -> None:
-    """Empty ID-0 error frames in ASC/BLF must be skipped before max_frames counting."""
+def test_asc_blf_keep_error_frames_without_an_id(tmp_path: Path, fmt: str) -> None:
+    """Error frames without an ID are bus errors and count towards max_frames."""
     path = tmp_path / f"with_err.{fmt}"
     writer = can.ASCWriter(str(path)) if fmt == "asc" else can.BLFWriter(str(path))
     writer.on_message_received(can.Message(timestamp=10.0, arbitration_id=0x110, data=b"\x01\x02", channel=0))
@@ -675,9 +675,11 @@ def test_asc_blf_skip_empty_id0_error_frames_before_counting(tmp_path: Path, fmt
     writer.on_message_received(can.Message(timestamp=10.3, arbitration_id=0x112, data=b"\x05\x06", channel=0))
     writer.stop()
 
-    frames, truncated = BusSessionLogger.read_log_frames_bounded(path, max_frames=2)
+    frames, truncated = BusSessionLogger.read_log_frames_bounded(path, max_frames=3)
     assert truncated is True
-    assert [f["arbitration_id"] for f in frames] == [0x110, 0x111]
+    assert [(f["arbitration_id"], f["is_error"]) for f in frames] == [
+        (0x110, False), (0, True), (0x111, False),
+    ]
 
 
 def test_uncompressed_and_multi_container_blf_plus_bom_csv_and_dec_asc(tmp_path: Path) -> None:

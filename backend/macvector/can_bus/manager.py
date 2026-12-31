@@ -1196,7 +1196,8 @@ class WorkspaceSessionCoordinator:
         j1939_info: J1939FrameInfo | None,
     ) -> CanFrameRecord:
         self._seq += 1
-        key = (channel, arbitration_id, is_extended)
+        # An error frame is not a message: its ID can be a placeholder or a driver code.
+        key = (channel, -1 if is_error else arbitration_id, is_extended)
         prev_ts = self._last_ts_by_key.get(key)
         dt = round(max(0.0, timestamp - prev_ts), 6) if prev_ts is not None else 0.0
         self._last_ts_by_key[key] = timestamp
@@ -1204,7 +1205,7 @@ class WorkspaceSessionCoordinator:
 
         pgn = j1939_info.pgn if j1939_info is not None else None
         msg_name, sender, signals = self.dbc_engine.decode_frame(
-            dbc_ids=dbc_ids,
+            dbc_ids=[] if is_error else dbc_ids,
             arbitration_id=arbitration_id,
             data=payload,
             is_extended=is_extended,

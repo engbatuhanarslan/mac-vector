@@ -101,6 +101,14 @@ class _PythonWriter:
             self.writer.stop()
 
 
+def is_unidentified_error(frame: dict[str, Any]) -> bool:
+    """True for an error frame logged without a CAN ID, as ASC and most BLF files store it.
+
+    It counts as a bus error, but its zero ID is a placeholder and not message 0x0.
+    """
+    return bool(frame["is_error"]) and not frame["arbitration_id"] and not frame["data"]
+
+
 def _rows(path: Path, batch: int) -> Iterator[_Row]:
     if path.suffix.lower() not in (".asc", ".blf", ".csv"):
         raise ValueError(f"Unsupported log format: {path.suffix}")
@@ -132,8 +140,6 @@ def _rows(path: Path, batch: int) -> Iterator[_Row]:
     reader = (can.ASCReader if ext == ".asc" else can.BLFReader)(str(path))
     try:
         for m in reader:
-            if m.is_error_frame and not m.arbitration_id and not m.data:
-                continue
             ch = f"CAN{m.channel + 1}" if isinstance(m.channel, int) else "CAN1"
             yield (float(m.timestamp), ch, "Rx" if m.is_rx else "Tx", m.arbitration_id,
                    bytes(m.data), m.is_extended_id, m.is_fd, m.is_remote_frame,

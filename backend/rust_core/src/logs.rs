@@ -112,21 +112,15 @@ impl Reader {
         })
     }
     pub fn next(&mut self) -> io::Result<Option<Frame>> {
-        loop {
-            let Some(f) = (match self {
-                Self::Asc(r) => r.next(),
-                Self::Csv(r) => r.next(),
-                Self::Blf(r) => r.next(),
-            })?
-            else {
-                return Ok(None);
-            };
+        let frame = match self {
+            Self::Asc(r) => r.next(),
+            Self::Csv(r) => r.next(),
+            Self::Blf(r) => r.next(),
+        }?;
+        if let Some(f) = &frame {
             f.check()?;
-            if f.error && f.id == 0 && f.data.is_empty() && !matches!(self, Self::Csv(_)) {
-                continue;
-            }
-            return Ok(Some(f));
         }
+        Ok(frame)
     }
 }
 #[pyclass(module = "macvector_rust_core")]
