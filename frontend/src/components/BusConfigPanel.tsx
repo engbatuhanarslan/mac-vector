@@ -17,8 +17,8 @@ import {
 } from '../utils/hardwareDiagnostics';
 import {
   describeEmptyHardwareChannels,
+  getFdControlState,
   getHardwareChannelHelp,
-  getInterfaceFdSupport,
   getMacOsSupportBadge,
   normalizeFdForInterfaceSwitch,
 } from '../utils/hardwareStatusUi';
@@ -610,7 +610,10 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
             const draftValue = hwDrafts[cfg.id] ?? cfg.hardware_channel;
             const isCurrentDetected =
               Boolean(cfg.hardware_channel.trim()) && detectedChannels.includes(cfg.hardware_channel);
-            const fdSupport = getInterfaceFdSupport(selectedHw);
+            const fdControl = getFdControlState(cfg.fd, selectedHw, {
+              running: status.running,
+              isPhysical,
+            });
             const channelHelp = getHardwareChannelHelp(cfg.interface);
             const emptyHwCallout =
               selectedHw &&
@@ -859,7 +862,11 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       <span className="text-muted-xs">
                         {selectedHw && !selectedHw.driver_available
                           ? 'No channels detected (driver library missing).'
-                          : selectedHw?.notes || 'No hardware channels detected for this interface.'}
+                          : emptyHwCallout?.isScanFailure
+                          ? 'Scan failed — see error above.'
+                          : emptyHwCallout
+                          ? 'No channels detected — enter a channel manually or rescan.'
+                          : 'No hardware channels detected for this interface.'}
                       </span>
                     )}
                     {channelHelp && (
@@ -909,16 +916,16 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       <input
                         id={`chk-fd-${cfg.id}`}
                         type="checkbox"
-                        disabled={!fdSupport.supported || (status.running && isPhysical)}
-                        checked={fdSupport.supported && cfg.fd}
-                        aria-describedby={!fdSupport.supported ? `fd-help-${cfg.id}` : undefined}
+                        disabled={fdControl.checkboxDisabled}
+                        checked={fdControl.checked}
+                        aria-describedby={fdControl.helpText ? `fd-help-${cfg.id}` : undefined}
                         onChange={(e) => handleFieldChange(cfg, { fd: e.target.checked })}
                       />
                       <select
                         id={`sel-fd-bitrate-${cfg.id}`}
                         name={`${cfg.id}_fd_bitrate`}
                         className="select mono"
-                        disabled={!fdSupport.supported || !cfg.fd || (status.running && isPhysical)}
+                        disabled={fdControl.bitrateDisabled}
                         value={cfg.data_bitrate}
                         onChange={(e) => handleFieldChange(cfg, { data_bitrate: Number(e.target.value) })}
                       >
@@ -929,14 +936,13 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                         ))}
                       </select>
                     </div>
-                    {!fdSupport.supported && fdSupport.reason && (
-                      <span className="text-muted-xs" id={`fd-help-${cfg.id}`}>
-                        {fdSupport.reason}
-                      </span>
-                    )}
-                    {fdSupport.supported && cfg.fd && (
-                      <span className="text-muted-xs">
-                        CAN FD enabled for {cfg.interface}.
+                    {fdControl.helpText && (
+                      <span
+                        className="text-muted-xs"
+                        id={`fd-help-${cfg.id}`}
+                        style={fdControl.mustTurnOff ? { color: 'var(--accent-amber)' } : undefined}
+                      >
+                        {fdControl.helpText}
                       </span>
                     )}
                   </div>

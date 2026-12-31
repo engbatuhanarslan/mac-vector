@@ -59,6 +59,61 @@ export function getInterfaceFdSupport(
   };
 }
 
+export interface FdControlState {
+  checked: boolean;
+  checkboxDisabled: boolean;
+  bitrateDisabled: boolean;
+  helpText: string | null;
+  mustTurnOff: boolean;
+}
+
+/**
+ * Computes CAN FD checkbox/bitrate state without ever hiding or silently clearing
+ * a stored `fd=true` setting. When an unsupported interface (or unloaded metadata)
+ * has `fd=true`, the checkbox stays checked and editable (unless locked by a running
+ * physical measurement) so the user can turn it off, while turning it on stays blocked.
+ */
+export function getFdControlState(
+  currentFd: boolean,
+  hwInfo: HardwareInterfaceInfo | undefined,
+  options: { running: boolean; isPhysical: boolean },
+): FdControlState {
+  const lockedByMeasurement = options.running && options.isPhysical;
+  const fdSupport = getInterfaceFdSupport(hwInfo);
+  const checked = Boolean(currentFd);
+
+  if (fdSupport.supported) {
+    return {
+      checked,
+      checkboxDisabled: lockedByMeasurement,
+      bitrateDisabled: lockedByMeasurement || !checked,
+      helpText: checked ? `CAN FD enabled for ${hwInfo!.interface}.` : null,
+      mustTurnOff: false,
+    };
+  }
+
+  if (checked) {
+    const unknownMeta = !hwInfo;
+    return {
+      checked: true,
+      checkboxDisabled: lockedByMeasurement,
+      bitrateDisabled: true,
+      helpText: unknownMeta
+        ? 'CAN FD is enabled in the saved config, but interface capabilities have not loaded yet. Wait for discovery or turn it off.'
+        : `CAN FD is enabled in the saved config, but ${hwInfo.interface} does not support CAN FD. Turn it off before connecting.`,
+      mustTurnOff: !unknownMeta,
+    };
+  }
+
+  return {
+    checked: false,
+    checkboxDisabled: true,
+    bitrateDisabled: true,
+    helpText: fdSupport.reason,
+    mustTurnOff: false,
+  };
+}
+
 /**
  * Clears `fd` when switching to an interface that does not report `supports_fd=true`.
  */

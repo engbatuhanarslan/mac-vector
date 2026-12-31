@@ -203,10 +203,35 @@ test('empty hardware callout, macOS badge, placeholders, and help match driver r
   assert.match(getHardwareChannelHelp('iscan'), /not supported on macos/i);
 });
 
-test('BusConfigPanel disables FD on unsupported interface, shows scan failure note, and labels iscan accurately', async () => {
+test('BusConfigPanel shows stored fd=true on unsupported/unloaded interface, lets user turn it off, locks while running, and avoids duplicate scan notes', async () => {
   const { BusConfigPanel } = await loadTsModule('src/components/BusConfigPanel.tsx');
+  const { getFdControlState } = await loadTsModule('src/utils/hardwareStatusUi.ts');
   const noop = async () => {};
-  const html = renderToStaticMarkup(
+
+  const gsUsbHw = sampleInterfaces.find((x) => x.interface === 'gs_usb');
+
+  // Unit coverage for all FD control states
+  assert.deepEqual(
+    {
+      checked: getFdControlState(true, gsUsbHw, { running: false, isPhysical: true }).checked,
+      checkboxDisabled: getFdControlState(true, gsUsbHw, { running: false, isPhysical: true }).checkboxDisabled,
+      bitrateDisabled: getFdControlState(true, gsUsbHw, { running: false, isPhysical: true }).bitrateDisabled,
+      mustTurnOff: getFdControlState(true, gsUsbHw, { running: false, isPhysical: true }).mustTurnOff,
+    },
+    { checked: true, checkboxDisabled: false, bitrateDisabled: true, mustTurnOff: true },
+  );
+  // Locked while a measurement runs on a physical channel
+  assert.equal(getFdControlState(true, gsUsbHw, { running: true, isPhysical: true }).checkboxDisabled, true);
+  // Turning it on stays blocked when fd=false on classic-only interface
+  assert.equal(getFdControlState(false, gsUsbHw, { running: false, isPhysical: true }).checkboxDisabled, true);
+  // Unknown (unloaded) interface metadata preserves stored fd=true as checked and turn-off-able
+  const unloadedFd = getFdControlState(true, undefined, { running: false, isPhysical: true });
+  assert.equal(unloadedFd.checked, true);
+  assert.equal(unloadedFd.checkboxDisabled, false);
+  assert.match(unloadedFd.helpText, /capabilities have not loaded yet/i);
+
+  // Case A: stored fd=true on classic-only gs_usb (stopped) -> checked, NOT disabled, explains to turn it off
+  const storedFdHtml = renderToStaticMarkup(
     React.createElement(BusConfigPanel, {
       channels: {
         CAN1: {
@@ -235,17 +260,51 @@ test('BusConfigPanel disables FD on unsupported interface, shows scan failure no
     }),
   );
 
-  // FD checkbox is disabled and not checked, with explanation
-  assert.match(html, /id="chk-fd-CAN1"[^>]*disabled=""/);
-  assert.doesNotMatch(html, /id="chk-fd-CAN1"[^>]*checked=""/);
-  assert.ok(html.includes('CAN FD is not supported on gs_usb'));
-  // Failed USB scan note is surfaced rather than fixed "0 device channels were enumerated"
-  assert.ok(html.includes('gs_usb Hardware Scan Failed:'));
-  assert.ok(html.includes('PermissionError: access denied'));
-  assert.ok(!html.includes('0 device channels were enumerated'));
+  // Stored fd=true is visible (checked) and NOT locked so user can turn it off
+  assert.match(storedFdHtml, /id="chk-fd-CAN1"[^>]*checked=""/);
+  assert.doesNotMatch(storedFdHtml, /id="chk-fd-CAN1"[^>]*disabled=""/);
+  assert.ok(storedFdHtml.includes('does not support CAN FD. Turn it off before connecting.'));
+  // Scan failure note appears in the callout and is NOT duplicated verbatim under the channel input
+  assert.ok(storedFdHtml.includes('gs_usb Hardware Scan Failed:'));
+  assert.equal(storedFdHtml.split('PermissionError: access denied').length - 1, 2); // callout + matrix table only
+  assert.ok(storedFdHtml.includes('Scan failed — see error above.'));
+  assert.ok(!storedFdHtml.includes('0 device channels were enumerated'));
   // iscan badge says Not on macOS
-  assert.ok(html.includes('Not on macOS'));
-  assert.ok(html.includes('Bridge / VM'));
+  assert.ok(storedFdHtml.includes('Not on macOS'));
+  assert.ok(storedFdHtml.includes('Bridge / VM'));
+
+  // Case B: fd=false on classic-only gs_usb -> unchecked and disabled (cannot turn on)
+  const classicOffHtml = renderToStaticMarkup(
+    React.createElement(BusConfigPanel, {
+      channels: {
+        CAN1: {
+          id: 'CAN1',
+          enabled: true,
+          interface: 'gs_usb',
+          hardware_channel: '',
+          bitrate: 500000,
+          fd: false,
+          data_bitrate: 2000000,
+          protocol_hint: 'can',
+          dbc_ids: [],
+          simulator_profile: 'none',
+        },
+      },
+      status: { ...baseStatus, running: false, channels: {} },
+      interfaces: sampleInterfaces,
+      dbcs: [],
+      onSaveChannel: noop,
+      onLoadSampleDbc: noop,
+      onUploadDbc: noop,
+      onDeleteDbc: noop,
+      onInspectDbc: () => {},
+      onRefreshHardware: noop,
+      onReconnect: async () => baseStatus,
+    }),
+  );
+  assert.match(classicOffHtml, /id="chk-fd-CAN1"[^>]*disabled=""/);
+  assert.doesNotMatch(classicOffHtml, /id="chk-fd-CAN1"[^>]*checked=""/);
+  assert.ok(classicOffHtml.includes('CAN FD is not supported on gs_usb'));
 });
 
 test('describeRxTimingReason and BusStatistics explain interval-based LATE when age is small', async () => {

@@ -55,6 +55,7 @@ from ..models import (
 from ..project import CURRENT_PROJECT_VERSION, EmbeddedDbc, Project
 from ..protocol_base import BusProtocolFamily, BusTransport, RawBusEvent
 from ..sim.traffic import AutomotiveTrafficSimulator
+from .hardware import CAN_FD_SUPPORTED_INTERFACES as _CAN_FD_SUPPORTED_INTERFACES
 from .monitor import LiveBusMonitor
 from .tx_confirmation import CONFIRMATION_TTL_S, UNCONFIRMED_INTERFACES, TxConfirmations
 
@@ -93,8 +94,6 @@ _PCAN_ERROR_BUSPASSIVE = 0x40000
 _PCAN_ERROR_INITIALIZE = 0x4000000
 
 _PCAN_INVALID_HANDLES = {_PCAN_ERROR_ILLHW, _PCAN_ERROR_ILLNET, _PCAN_ERROR_ILLCLIENT}
-
-from .hardware import CAN_FD_SUPPORTED_INTERFACES as _CAN_FD_SUPPORTED_INTERFACES
 
 _LISTEN_ONLY_INTERFACES = {"pcan", "virtual"}
 
