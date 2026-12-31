@@ -513,3 +513,163 @@ test('partial autosave parsing keeps valid fields when one field or entry is inv
   assert.equal(recovered.vssMappings, undefined);
   assert.equal(recovered.activeTab, undefined);
 });
+
+test('dashboard scope transitions handle A->B, B->A->relaunch, empty new scope C, and project open without cross-scope overwrite', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const {
+    loadWorkspaceAutosave,
+    reconcileAutosavedDashboardForScope,
+    saveWorkspaceAutosave,
+    transitionDashboardLayoutForScope,
+  } = await loadTsModule('src/utils/workspacePersistence.ts');
+  const {
+    computeDashboardScope,
+    loadScopedDashboardLayout,
+    saveScopedDashboardLayout,
+  } = await loadTsModule('src/utils/liveSignalDashboard.ts');
+  const {
+    createInitialGraphicsViewCollection,
+    createInitialTraceViewCollection,
+  } = await loadTsModule('src/utils/workspaceViews.ts');
+
+  const storage = createMemoryStorage();
+  const scopeA = computeDashboardScope(
+    { CAN1: { id: 'CAN1', dbc_ids: ['dbc_def'] } },
+    { dbc_def: { dbc_id: 'dbc_def', filename: 'default.dbc' } }
+  );
+  const scopeB = computeDashboardScope(
+    { CAN1: { id: 'CAN1', dbc_ids: ['dbc_def', 'dbc_extra'] } },
+    {
+      dbc_def: { dbc_id: 'dbc_def', filename: 'default.dbc' },
+      dbc_extra: { dbc_id: 'dbc_extra', filename: 'extra.dbc' },
+    }
+  );
+  const scopeC = computeDashboardScope(
+    { CAN1: { id: 'CAN1', dbc_ids: ['dbc_def', 'dbc_new'] } },
+    {
+      dbc_def: { dbc_id: 'dbc_def', filename: 'default.dbc' },
+      dbc_new: { dbc_id: 'dbc_new', filename: 'new.dbc' },
+    }
+  );
+
+  const layoutA = {
+    version: 1,
+    density: 'standard',
+    cards: [
+      {
+        key: 'CAN1.Inverter.MotorRPM',
+        channel: 'CAN1',
+        message: 'Inverter',
+        signal: 'MotorRPM',
+        unit: 'rpm',
+      },
+    ],
+  };
+  const layoutB = {
+    version: 1,
+    density: 'standard',
+    cards: [
+      { key: 'CAN1.Extra.B_ONE', channel: 'CAN1', message: 'Extra', signal: 'B_ONE', unit: 'V' },
+      { key: 'CAN1.Extra.B_TWO', channel: 'CAN1', message: 'Extra', signal: 'B_TWO', unit: 'A' },
+    ],
+  };
+  const layoutBEdited = {
+    version: 1,
+    density: 'compact',
+    cards: [
+      ...layoutB.cards,
+      { key: 'CAN1.Extra.B_THREE', channel: 'CAN1', message: 'Extra', signal: 'B_THREE', unit: 'W' },
+    ],
+  };
+
+  saveScopedDashboardLayout(storage, scopeA, layoutA);
+  saveScopedDashboardLayout(storage, scopeB, layoutB);
+
+  // 1) A -> B (B already has a saved layout): must load B and leave B untouched
+  const stepAB = transitionDashboardLayoutForScope({
+    storage,
+    nextScope: scopeB,
+    prevScopeKey: scopeA.storageKey,
+    prevLayout: layoutA,
+  });
+  assert.equal(stepAB.loadedFromStorage, true);
+  assert.deepEqual(stepAB.layout, layoutB);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeB).layout, layoutB);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeA).layout, layoutA);
+
+  // 2) Edit cards in B, then B -> A followed by relaunch: must load A and never overwrite A with B
+  saveScopedDashboardLayout(storage, scopeB, layoutBEdited);
+  const stepBA = transitionDashboardLayoutForScope({
+    storage,
+    nextScope: scopeA,
+    prevScopeKey: scopeB.storageKey,
+    prevLayout: layoutBEdited,
+  });
+  assert.equal(stepBA.loadedFromStorage, true);
+  assert.deepEqual(stepBA.layout, layoutA);
+
+  saveWorkspaceAutosave(
+    storage,
+    {
+      traceViews: createInitialTraceViewCollection(),
+      graphicsViews: createInitialGraphicsViewCollection(),
+      derivedSignals: [],
+      limitRules: {},
+      alarmsMuted: false,
+      dashboardLayout: stepBA.layout,
+      vssMappings: [],
+    },
+    'trace',
+    1700000100,
+    scopeA.storageKey
+  );
+  const autosaveAfterBA = loadWorkspaceAutosave(storage);
+  const relaunchedA = reconcileAutosavedDashboardForScope({
+    storage,
+    scope: scopeA,
+    autosavedDashboard: autosaveAfterBA.dashboardLayout,
+    autosavedDashboardScopeKey: autosaveAfterBA.dashboardScopeKey,
+  });
+  assert.deepEqual(relaunchedA, layoutA);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeA).layout, layoutA);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeB).layout, layoutBEdited);
+
+  // 3) A -> C (C has no saved layout): carries A's active cards over into C without mutating A
+  const stepAC = transitionDashboardLayoutForScope({
+    storage,
+    nextScope: scopeC,
+    prevScopeKey: scopeA.storageKey,
+    prevLayout: layoutA,
+  });
+  assert.equal(stepAC.loadedFromStorage, false);
+  assert.deepEqual(stepAC.layout, layoutA);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeC).layout, layoutA);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeA).layout, layoutA);
+
+  // 4) Opening a project applies the project's own dashboard layout to the project scope
+  const projectLayout = {
+    version: 1,
+    density: 'compact',
+    cards: [
+      { key: 'CAN1.Proj.Speed', channel: 'CAN1', message: 'Proj', signal: 'Speed', unit: 'km/h' },
+    ],
+  };
+  saveScopedDashboardLayout(storage, scopeA, projectLayout);
+  assert.deepEqual(loadScopedDashboardLayout(storage, scopeA).layout, projectLayout);
+
+  // 5) App.tsx & LiveSignalDashboard.tsx invariants prevent stale cross-scope initialLayout & autosave
+  const appSource = fs.readFileSync(
+    fileURLToPath(new URL('../src/App.tsx', import.meta.url)),
+    'utf-8'
+  );
+  assert.match(appSource, /transitionDashboardLayoutForScope\(/);
+  assert.match(appSource, /isDashboardScopeSynced\s*=\s*\n?\s*activeDashboardScopeKey\s*!==\s*null\s*&&\s*\n?\s*dashboardState\.scopeKey\s*===\s*activeDashboardScopeKey/);
+  assert.match(appSource, /initialLayout=\{isDashboardScopeSynced\s*\?\s*dashboardLayout\s*:\s*undefined\}/);
+
+  const dashSource = fs.readFileSync(
+    fileURLToPath(new URL('../src/components/LiveSignalDashboard.tsx', import.meta.url)),
+    'utf-8'
+  );
+  assert.match(dashSource, /if \(found\)\s*\{[\s\S]*?onLayoutChange\?\.\(loaded,\s*scope\.storageKey\)/);
+});

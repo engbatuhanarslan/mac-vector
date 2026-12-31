@@ -67,7 +67,7 @@ export interface LiveSignalDashboardProps {
   onPlotSignal?: (key: string, unit?: string, label?: string) => void;
   storage?: StorageLike | null;
   initialLayout?: DashboardLayoutConfig;
-  onLayoutChange?: (layout: DashboardLayoutConfig) => void;
+  onLayoutChange?: (layout: DashboardLayoutConfig, scopeKey?: string) => void;
 }
 
 function getBrowserStorage(override?: StorageLike | null): StorageLike | null {
@@ -174,6 +174,7 @@ export const LiveSignalDashboard: React.FC<LiveSignalDashboardProps> = ({
       const { layout: loaded } = loadScopedDashboardLayout(storage, scope);
       setLayout(loaded);
       setPickerOpen(loaded.cards.length === 0);
+      onLayoutChange?.(loaded, scope.storageKey);
       return;
     }
 
@@ -183,12 +184,16 @@ export const LiveSignalDashboard: React.FC<LiveSignalDashboardProps> = ({
       if (found) {
         setLayout(loaded);
         setPickerOpen(loaded.cards.length === 0);
+        onLayoutChange?.(loaded, scope.storageKey);
       } else if (layout.cards.length > 0) {
         // User added/edited a DBC within the same project session; keep active cards and save into the new scope.
         saveScopedDashboardLayout(storage, scope, layout);
+        onLayoutChange?.(layout, scope.storageKey);
+      } else {
+        onLayoutChange?.(layout, scope.storageKey);
       }
     }
-  }, [scopeReady, scope, projectEpoch, storage, layout]);
+  }, [scopeReady, scope, projectEpoch, storage, layout, onLayoutChange]);
 
   // Clear transient live-seen memory on buffer clear, stop, disconnect, or project change
   useEffect(() => {
@@ -217,7 +222,7 @@ export const LiveSignalDashboard: React.FC<LiveSignalDashboardProps> = ({
         if (scopeReady || storageProp) {
           saveScopedDashboardLayout(storage, scope, next);
         }
-        onLayoutChange?.(next);
+        onLayoutChange?.(next, scope.storageKey);
         return next;
       });
     },

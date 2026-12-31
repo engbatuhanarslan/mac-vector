@@ -22,12 +22,14 @@ import {
   createEmptyDashboardLayout,
   saveScopedDashboardLayout,
   type DashboardLayoutConfig,
+  type DashboardScopeSignature,
   type StorageLike,
 } from './utils/liveSignalDashboard';
 import {
   loadWorkspaceAutosave,
   reconcileAutosavedDashboardForScope,
   saveWorkspaceAutosave,
+  transitionDashboardLayoutForScope,
   type FullWorkspaceState,
 } from './utils/workspacePersistence';
 import {
@@ -286,9 +288,14 @@ export const App: React.FC = () => {
   const [vssMappings, setVssMappings] = useState<DbcVssMapping[]>(
     () => initialAutosave?.vssMappings ?? []
   );
-  const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig>(
-    () => createEmptyDashboardLayout()
-  );
+  const [dashboardState, setDashboardState] = useState<{
+    scopeKey: string | null;
+    layout: DashboardLayoutConfig;
+  }>(() => ({
+    scopeKey: null,
+    layout: createEmptyDashboardLayout(),
+  }));
+  const dashboardLayout = dashboardState.layout;
   const pendingAutosaveDashboardRef = useRef<{
     layout?: DashboardLayoutConfig;
     scopeKey?: string;
@@ -931,7 +938,10 @@ export const App: React.FC = () => {
         autosavedDashboard: pendingDash?.layout,
         autosavedDashboardScopeKey: pendingDash?.scopeKey,
       });
-      setDashboardLayout(reconciledDashboard);
+      setDashboardState({
+        scopeKey: scope.storageKey,
+        layout: reconciledDashboard,
+      });
       setChannels(chRes.configs);
       setStatus(chRes.status);
       setInterfaces(hwRes);
@@ -1656,9 +1666,47 @@ export const App: React.FC = () => {
   );
 
   const hasLoadedChannels = Object.keys(channels).length > 0;
-  const activeDashboardScopeKey = useMemo<string | null>(
-    () => (hasLoadedChannels ? computeDashboardScope(channels, dbcDetails).storageKey : null),
+  const activeDashboardScope = useMemo<DashboardScopeSignature | null>(
+    () => (hasLoadedChannels ? computeDashboardScope(channels, dbcDetails) : null),
     [hasLoadedChannels, channels, dbcDetails]
+  );
+  const activeDashboardScopeKey = activeDashboardScope?.storageKey ?? null;
+  const activeDashboardScopeKeyRef = useRef<string | null>(activeDashboardScopeKey);
+  activeDashboardScopeKeyRef.current = activeDashboardScopeKey;
+
+  const isDashboardScopeSynced =
+    activeDashboardScopeKey !== null &&
+    dashboardState.scopeKey === activeDashboardScopeKey;
+
+  // Transition the single-owner dashboard layout whenever the DBC/channel scope
+  // changes during a session (whether or not LiveSignalDashboard is mounted).
+  useEffect(() => {
+    if (!activeDashboardScope) return;
+    setDashboardState((prev) => {
+      if (prev.scopeKey === activeDashboardScope.storageKey) return prev;
+      const { layout: nextLayout } = transitionDashboardLayoutForScope({
+        storage: getSafeLocalStorage(),
+        nextScope: activeDashboardScope,
+        prevScopeKey: prev.scopeKey,
+        prevLayout: prev.layout,
+      });
+      return {
+        scopeKey: activeDashboardScope.storageKey,
+        layout: nextLayout,
+      };
+    });
+  }, [activeDashboardScope]);
+
+  const handleDashboardLayoutChange = useCallback(
+    (nextLayout: DashboardLayoutConfig, scopeKey?: string) => {
+      const targetScopeKey = scopeKey ?? activeDashboardScopeKeyRef.current;
+      if (!targetScopeKey) return;
+      setDashboardState({
+        scopeKey: targetScopeKey,
+        layout: nextLayout,
+      });
+    },
+    []
   );
 
   const autosaveStateRef = useRef<{
@@ -1668,12 +1716,13 @@ export const App: React.FC = () => {
   }>({
     workspace: currentWorkspaceState,
     activeTab,
-    dashboardScopeKey: activeDashboardScopeKey,
+    dashboardScopeKey: isDashboardScopeSynced ? activeDashboardScopeKey : null,
   });
 
   useEffect(() => {
-    // When backend channels have not loaded yet, preserve any previously autosaved
-    // scoped dashboard layout instead of overwriting it with an empty default.
+    // Never pair one scope's dashboard layout with another scope's key:
+    // - Before backend metadata loads, preserve any previously autosaved scoped layout.
+    // - During a scope transition before dashboardState catches up, omit dashboard fields.
     const effectiveWorkspace =
       activeDashboardScopeKey === null && pendingAutosaveDashboardRef.current?.layout
         ? {
@@ -1681,10 +1730,11 @@ export const App: React.FC = () => {
             dashboardLayout: pendingAutosaveDashboardRef.current.layout,
           }
         : currentWorkspaceState;
-    const effectiveScopeKey =
-      activeDashboardScopeKey !== null
-        ? activeDashboardScopeKey
-        : pendingAutosaveDashboardRef.current?.scopeKey ?? null;
+    const effectiveScopeKey = isDashboardScopeSynced
+      ? activeDashboardScopeKey
+      : activeDashboardScopeKey === null
+      ? pendingAutosaveDashboardRef.current?.scopeKey ?? null
+      : null;
 
     autosaveStateRef.current = {
       workspace: effectiveWorkspace,
@@ -1701,7 +1751,12 @@ export const App: React.FC = () => {
       );
     }, WORKSPACE_AUTOSAVE_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [currentWorkspaceState, activeTab, activeDashboardScopeKey]);
+  }, [
+    currentWorkspaceState,
+    activeTab,
+    activeDashboardScopeKey,
+    isDashboardScopeSynced,
+  ]);
 
   useEffect(() => {
     const flushAutosave = () => {
@@ -1881,7 +1936,10 @@ export const App: React.FC = () => {
                 restoredWorkspace.dashboardLayout
               );
               pendingAutosaveDashboardRef.current = null;
-              setDashboardLayout(restoredWorkspace.dashboardLayout);
+              setDashboardState({
+                scopeKey: nextScope.storageKey,
+                layout: restoredWorkspace.dashboardLayout,
+              });
               setVssMappings(restoredWorkspace.vssMappings);
 
               const finalWorkspace: FullWorkspaceState = {
@@ -2300,8 +2358,8 @@ export const App: React.FC = () => {
             status={status}
             wsConnected={wsConnected}
             limitStates={limitStates}
-            initialLayout={hasLoadedChannels ? dashboardLayout : undefined}
-            onLayoutChange={setDashboardLayout}
+            initialLayout={isDashboardScopeSynced ? dashboardLayout : undefined}
+            onLayoutChange={handleDashboardLayoutChange}
             onPlotSignal={(key, unit, label) => {
               handlePlotFromTrace(key, unit, label);
               setActiveTab('graphics');

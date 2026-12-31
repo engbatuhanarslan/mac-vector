@@ -741,6 +741,35 @@ export function reconcileAutosavedDashboardForScope(input: {
   return existing.found ? existing.layout : createEmptyDashboardLayout();
 }
 
+/**
+ * Transitions the active dashboard layout when the DBC/channel scope changes
+ * during a session (DBC upload, delete, channel rebinding), whether or not
+ * LiveSignalDashboard is currently mounted.
+ * - If the new scope already has a saved layout, loads and returns it.
+ * - If the new scope has no saved layout and the previous scope had cards,
+ *   carries the active cards over and saves them into the new scope.
+ * - Otherwise returns an empty layout.
+ */
+export function transitionDashboardLayoutForScope(input: {
+  storage: StorageLike | null | undefined;
+  nextScope: DashboardScopeSignature;
+  prevScopeKey: string | null;
+  prevLayout: DashboardLayoutConfig;
+}): { layout: DashboardLayoutConfig; loadedFromStorage: boolean } {
+  if (input.prevScopeKey === input.nextScope.storageKey) {
+    return { layout: input.prevLayout, loadedFromStorage: false };
+  }
+  const existing = loadScopedDashboardLayout(input.storage, input.nextScope);
+  if (existing.found) {
+    return { layout: existing.layout, loadedFromStorage: true };
+  }
+  if (input.prevScopeKey !== null && input.prevLayout.cards.length > 0) {
+    saveScopedDashboardLayout(input.storage, input.nextScope, input.prevLayout);
+    return { layout: input.prevLayout, loadedFromStorage: false };
+  }
+  return { layout: createEmptyDashboardLayout(), loadedFromStorage: false };
+}
+
 export function loadWorkspaceAutosave(
   storage: StorageLike | null | undefined
 ): WorkspaceAutosaveSnapshot | null {
