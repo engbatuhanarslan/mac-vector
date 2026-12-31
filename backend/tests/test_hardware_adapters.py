@@ -118,7 +118,10 @@ async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
                         group_bin + loopback,
                     )
                 except OSError as exc:
-                    if exc.errno != errno.EADDRINUSE:
+                    if exc.errno not in (
+                        errno.EADDRINUSE,
+                        getattr(errno, "WSAEADDRINUSE", 10048),
+                    ) and getattr(exc, "winerror", None) != 10048:
                         raise
             except Exception:
                 sock.close()
@@ -129,13 +132,14 @@ async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
         GeneralPurposeUdpMulticastBus, "_create_socket", _create_loopback_socket
     )
 
+    group = "239.74.163.3" if fd else "239.74.163.2"
     coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
     coord.upsert_channel(
         ChannelConfig(
             id="CAN1",
             enabled=True,
             interface="udp_multicast",
-            hardware_channel="239.74.163.2",
+            hardware_channel=group,
             bitrate=500_000,
             fd=fd,
             data_bitrate=2_000_000,
@@ -147,7 +151,7 @@ async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
     q = coord.subscribe()
     sender = can.Bus(
         interface="udp_multicast",
-        channel="239.74.163.2",
+        channel=group,
         hop_limit=0,
         fd=fd,
     )
