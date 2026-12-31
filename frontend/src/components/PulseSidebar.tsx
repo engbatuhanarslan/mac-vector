@@ -238,6 +238,13 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       icon: <IconSend size={15} />,
     },
     {
+      id: 'recording_review',
+      domId: 'tab-recording-review',
+      label: 'Recording Review',
+      shortcut: '⌘9',
+      icon: <IconSearch size={15} />,
+    },
+    {
       id: 'scripts',
       domId: 'tab-scripts',
       label: 'Scripts',

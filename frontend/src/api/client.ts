@@ -15,6 +15,9 @@ import type {
   LogCompareResponse,
   LogFileMetadata,
   PdfReportRequest,
+  RecordingReviewFramesResponse,
+  RecordingReviewSignalsResponse,
+  RecordingReviewSummary,
   RecordingTriggerConfig,
   RecordingTriggerState,
   TrafficAnalysisRequest,
@@ -218,6 +221,32 @@ export const api = {
     }),
   inspectUdsLog: (payload: UdsLogInspectRequest) =>
     apiJson<UdsLogInspectResponse>('/api/logging/uds/inspect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  openRecordingReview: (filename: string) =>
+    apiJson<RecordingReviewSummary>('/api/logging/review/open', {
+      method: 'POST',
+      body: JSON.stringify({ filename }),
+    }),
+  getRecordingReviewFrames: (payload: {
+    filename: string;
+    time_s: number;
+    limit?: number;
+    before?: number;
+  }) =>
+    apiJson<RecordingReviewFramesResponse>('/api/logging/review/frames', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getRecordingReviewSignals: (payload: {
+    filename: string;
+    signal_keys: string[];
+    start_s?: number;
+    end_s?: number;
+    buckets?: number;
+  }) =>
+    apiJson<RecordingReviewSignalsResponse>('/api/logging/review/signals', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

@@ -13,6 +13,7 @@ export type WorkspaceTab =
   | 'candb'
   | 'vss'
   | 'transmit'
+  | 'recording_review'
   | 'scripts'
   | 'statistics'
   | 'ets2'

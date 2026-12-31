@@ -79,6 +79,7 @@ import {
   type ViewCollectionState,
 } from './utils/workspaceViews';
 import { type WorkspaceTab } from './components/TopToolbar';
+import { RecordingReviewPanel } from './components/RecordingReviewPanel';
 import { PulseSidebar } from './components/PulseSidebar';
 import { PulseHeader } from './components/PulseHeader';
 import { PulseStatusRail } from './components/PulseStatusRail';
@@ -1567,6 +1568,9 @@ export const App: React.FC = () => {
       } else if (meta && e.key === '8') {
         e.preventDefault();
         setActiveTab('ets2');
+      } else if (meta && e.key === '9') {
+        e.preventDefault();
+        setActiveTab('recording_review');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1738,9 +1742,12 @@ export const App: React.FC = () => {
 
     autosaveStateRef.current = {
       workspace: effectiveWorkspace,
-      activeTab,
+      activeTab: activeTab === 'recording_review' ? autosaveStateRef.current.activeTab : activeTab,
       dashboardScopeKey: effectiveScopeKey,
     };
+    if (activeTab === 'recording_review') {
+      return;
+    }
     const timer = window.setTimeout(() => {
       saveWorkspaceAutosave(
         getSafeLocalStorage(),
@@ -2422,6 +2429,8 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === 'ets2' && <Ets2TelemetryPanel isVisible />}
+
+        {activeTab === 'recording_review' && <RecordingReviewPanel isActive />}
 
         {activeTab === 'bus_config' && (
           <BusConfigPanel

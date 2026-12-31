@@ -433,6 +433,7 @@ function buildNativeMacMenu() {
         },
         { label: 'CANdb++ Studio', accelerator: 'CmdOrCtrl+4', click: () => sendCmd('tab:candb') },
         { label: 'Transmit & Logging', accelerator: 'CmdOrCtrl+5', click: () => sendCmd('tab:transmit') },
+        { label: 'Recording Review', accelerator: 'CmdOrCtrl+9', click: () => sendCmd('tab:recording_review') },
         { label: 'Bus & Hardware Config', click: () => sendCmd('tab:bus_config') },
         { type: 'separator' },
         { role: 'toggleDevTools' },

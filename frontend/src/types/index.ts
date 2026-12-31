@@ -672,3 +672,84 @@ export interface Ets2TelemetryStatus {
   history: Ets2HistorySample[];
   error: string | null;
 }
+
+export interface RecordingReviewSignalInfo {
+  key: string;
+  channel: string;
+  message_name: string;
+  signal_name: string;
+  unit: string;
+  arbitration_id: number;
+  id_hex: string;
+  is_extended: boolean;
+  spn: number | null;
+}
+
+export interface RecordingReviewLimits {
+  max_trace_window: number;
+  max_signal_buckets: number;
+  max_signals_selected: number;
+  max_signal_catalog: number;
+  max_scan_frames: number;
+}
+
+export interface RecordingReviewSummary {
+  filename: string;
+  format: 'asc' | 'blf' | 'csv';
+  size_bytes: number;
+  frame_count: number;
+  start_time: number | null;
+  end_time: number | null;
+  duration_s: number;
+  channels: string[];
+  has_out_of_order: boolean;
+  has_dbc_match: boolean;
+  signals: RecordingReviewSignalInfo[];
+  signals_truncated: boolean;
+  truncated: boolean;
+  empty: boolean;
+  limits: RecordingReviewLimits;
+}
+
+export interface RecordingReviewFramesResponse {
+  filename: string;
+  time_s: number;
+  total_frames: number;
+  window_start_index: number;
+  window_end_index: number;
+  window_start_time_s: number;
+  window_end_time_s: number;
+  frames: CanFrameRecord[];
+  limit: number;
+  truncated: boolean;
+}
+
+export interface RecordingReviewPoint {
+  t: number;
+  v: number;
+}
+
+export interface RecordingReviewSeries {
+  key: string;
+  channel: string;
+  message_name: string;
+  signal_name: string;
+  unit: string;
+  raw_point_count: number;
+  returned_point_count: number;
+  downsampled: boolean;
+  min_value: number | null;
+  max_value: number | null;
+  points: RecordingReviewPoint[];
+}
+
+export interface RecordingReviewSignalsResponse {
+  filename: string;
+  start_s: number;
+  end_s: number;
+  buckets: number;
+  series: RecordingReviewSeries[];
+  truncated: boolean;
+  scan_truncated: boolean;
+  missing_signals: string[];
+}
