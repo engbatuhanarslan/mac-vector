@@ -5,6 +5,7 @@ import {
   getChannelTxCounters,
   getInterfaceShortBadge,
 } from '../utils/hardwareDiagnostics';
+import { formatStreamDropNotice } from '../utils/hardwareStatusUi';
 import { formatRelativeTime, type ActivityEvent } from '../utils/pulseTheme';
 import {
   IconActivity,
@@ -47,6 +48,7 @@ export const PulseStatusRail: React.FC<PulseStatusRailProps> = ({
   }, []);
 
   const channelList = Object.values(channels);
+  const streamDropNotice = formatStreamDropNotice(status.stream_dropped);
   const hasChannelError = channelList.some(
     (c) => c.enabled && status.channels[c.id]?.status === 'error'
   );
@@ -257,6 +259,12 @@ export const PulseStatusRail: React.FC<PulseStatusRailProps> = ({
             <span>Unique IDs / PGNs</span>
             <strong>{uniqueIds}</strong>
           </div>
+          {streamDropNotice && (
+            <div className="pulse-rail-ipc-row" id="rail-stream-dropped-row" title={streamDropNotice.detail}>
+              <span>Live Display</span>
+              <span className="badge badge-amber">⚠ {streamDropNotice.shortLabel}</span>
+            </div>
+          )}
         </section>
 
         {/* Recent Activity Feed */}

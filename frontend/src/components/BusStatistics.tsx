@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getApiBase } from '../api/client';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
 import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
+import { describeRxTimingReason } from '../utils/hardwareStatusUi';
 import { TrafficAnalysisPanel } from './TrafficAnalysisPanel';
 import './BusStatistics.css';
 
@@ -445,6 +446,11 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
               {messages.map(m => {
                 const variationLabel = formatRxIntervalMs(m.direction, m.interval_variation_ms);
                 const maxGapLabel = formatRxIntervalMs(m.direction, m.max_gap_ms);
+                const timingActive =
+                  Boolean(m.state) &&
+                  status.running &&
+                  status.channels[m.channel]?.status === 'connected';
+                const timingReason = timingActive ? describeRxTimingReason(m) : null;
                 return (
                   <tr key={timingKey(m)}>
                     <th scope="row" className="stats-identity">
@@ -484,11 +490,22 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
                         </span>
                       )}
                     </td>
-                    <td>{m.state && status.running && status.channels[m.channel]?.status === 'connected' ?
-                      <span className={'badge ' + (m.state === 'missing' ? 'badge-coral' :
-                        m.state === 'late' ? 'badge-amber' : m.state === 'ok' ? 'badge-emerald' : 'badge-sky')}>
-                        {m.state.toUpperCase()}
-                      </span> : <span className="stats-unavailable">—</span>}</td>
+                    <td>{timingActive && m.state ? (
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span
+                          className={'badge ' + (m.state === 'missing' ? 'badge-coral' :
+                            m.state === 'late' ? 'badge-amber' : m.state === 'ok' ? 'badge-emerald' : 'badge-sky')}
+                          title={timingReason?.tooltip}
+                        >
+                          {m.state.toUpperCase()}
+                        </span>
+                        {timingReason && timingReason.isIntervalLate && (
+                          <span className="text-muted-xs" title={timingReason.tooltip}>
+                            {timingReason.shortReason}
+                          </span>
+                        )}
+                      </div>
+                    ) : <span className="stats-unavailable">—</span>}</td>
                   </tr>
                 );
               })}
@@ -497,7 +514,7 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
           {!messages.length && <p>{onlyAlerts ? 'No late or missing messages in this selection.' : query ? 'No matching CAN ID.' : status.running ? 'Waiting for live traffic.' : 'Start measurement to collect live traffic.'}</p>}
         </div>
         <p className="stats-footnote">
-          Live frames only · Up to 4,096 recent ID, channel, format and direction combinations · TX counts driver acceptance · RX timing flags late after 1.5 cycles (≥50 ms) and missing after 3 cycles (≥150 ms) · RX variation (σ) is the population standard deviation (ms) of valid observed RX inter-frame intervals since measurement start (≥2 intervals) · Max RX gap is the longest valid observed RX inter-frame interval (ms) since measurement start (— = unavailable).
+          Live frames only · Up to 4,096 recent ID, channel, format and direction combinations · TX counts driver acceptance · RX timing flags late when last seen exceeds 1.5 cycles (≥50 ms) or when the measured interval exceeds 1.5 cycles (≥5 ms), and missing after 3 cycles (≥150 ms) · RX variation (σ) is the population standard deviation (ms) of valid observed RX inter-frame intervals since measurement start (≥2 intervals) · Max RX gap is the longest valid observed RX inter-frame interval (ms) since measurement start (— = unavailable).
         </p>
       </section>
 

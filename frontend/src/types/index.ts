@@ -3,6 +3,7 @@ export interface HardwareInterfaceInfo {
   title: string;
   macos_supported: boolean;
   driver_available: boolean;
+  supports_fd?: boolean;
   detected_channels: string[];
   notes: string;
 }

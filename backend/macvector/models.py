@@ -11,6 +11,7 @@ class HardwareInterfaceInfo(BaseModel):
     title: str
     macos_supported: bool = True
     driver_available: bool = True
+    supports_fd: bool = False
     detected_channels: list[str] = Field(default_factory=list)
     notes: str = ""
 

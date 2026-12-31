@@ -81,9 +81,11 @@ export function getHardwareChannelPlaceholder(interfaceName: string): string {
     case 'slcan':
       return 'e.g. /dev/cu.usbmodemCAN0';
     case 'gs_usb':
+      return 'e.g. 0 (USB device index)';
     case 'canalystii':
+      return 'e.g. 0 or 1 (CAN channel on device 0)';
     case 'iscan':
-      return 'e.g. 0';
+      return 'Not supported on macOS (Windows/Linux only)';
     case 'udp_multicast':
       return 'e.g. 239.74.163.2';
     case 'socketcan':

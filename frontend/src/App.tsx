@@ -135,6 +135,7 @@ import {
   parseStreamWsPacket,
   updateOverwriteMapBatch,
 } from './utils/streamIngestion';
+import { formatStreamDropNotice } from './utils/hardwareStatusUi';
 
 const CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS = 500;
 const WORKSPACE_AUTOSAVE_DEBOUNCE_MS = 250;
@@ -2112,6 +2113,27 @@ export const App: React.FC = () => {
             </div>
           </div>
         )}
+        {(() => {
+          const dropNotice = formatStreamDropNotice(status.stream_dropped);
+          if (!dropNotice) return null;
+          return (
+            <div
+              id="workspace-stream-dropped-banner"
+              role="status"
+              aria-live="polite"
+              className="notice-banner notice-banner-warn"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '2px',
+                flexShrink: 0,
+              }}
+            >
+              <strong>⚠ {dropNotice.headline}</strong>
+              <span className="text-xs">{dropNotice.detail}</span>
+            </div>
+          );
+        })()}
         {(() => {
           const graphicsVisible =
             activeTab === 'graphics' || activeTab === 'split_trace_graphics';

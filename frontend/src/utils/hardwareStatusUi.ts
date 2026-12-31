@@ -1,0 +1,213 @@
+import type { HardwareInterfaceInfo } from '../types';
+
+export interface StreamDropNotice {
+  count: number;
+  shortLabel: string;
+  headline: string;
+  detail: string;
+}
+
+/**
+ * Formats a UI live-display drop warning from `EngineStatusSnapshot.stream_dropped`.
+ * Explicitly distinguishes display queue drops from recording/bus loss and notes that
+ * the count is summed across connected UI clients (not unique bus frames when multiple
+ * windows are open).
+ */
+export function formatStreamDropNotice(
+  streamDropped: number | null | undefined,
+): StreamDropNotice | null {
+  if (typeof streamDropped !== 'number' || !Number.isFinite(streamDropped) || streamDropped <= 0) {
+    return null;
+  }
+  const count = Math.floor(streamDropped);
+  if (count <= 0) return null;
+  return {
+    count,
+    shortLabel: `${count.toLocaleString()} UI drops`,
+    headline: `Live display missed frames (${count.toLocaleString()} dropped across connected UI windows)`,
+    detail:
+      'Frames were discarded from the live UI queue under heavy traffic. ' +
+      'This counter sums drops across open UI clients and is not an exact count of unique bus frames. ' +
+      'Recording and bus delivery are tracked separately.',
+  };
+}
+
+export interface InterfaceFdSupport {
+  supported: boolean;
+  reason: string | null;
+}
+
+/**
+ * Derives CAN FD support directly from the backend `HardwareInterfaceInfo.supports_fd`
+ * flag instead of maintaining a duplicate frontend interface list.
+ */
+export function getInterfaceFdSupport(
+  hwInfo: HardwareInterfaceInfo | undefined,
+): InterfaceFdSupport {
+  if (!hwInfo) {
+    return {
+      supported: false,
+      reason: 'CAN FD availability is unknown until interface capabilities are loaded from the engine.',
+    };
+  }
+  if (hwInfo.supports_fd === true) {
+    return { supported: true, reason: null };
+  }
+  return {
+    supported: false,
+    reason: `CAN FD is not supported on ${hwInfo.interface}. MacVector rejects fd=true for this classic-only interface.`,
+  };
+}
+
+/**
+ * Clears `fd` when switching to an interface that does not report `supports_fd=true`.
+ */
+export function normalizeFdForInterfaceSwitch(
+  currentFd: boolean,
+  hwInfo: HardwareInterfaceInfo | undefined,
+): boolean {
+  return hwInfo?.supports_fd === true ? Boolean(currentFd) : false;
+}
+
+export interface EmptyHardwareCallout {
+  title: string;
+  detail: string;
+  calloutClass: 'diag-callout-warn' | 'diag-callout-error';
+  isScanFailure: boolean;
+}
+
+const SCAN_FAILURE_PATTERN = /scan failed|discovery failed|permission|access denied/i;
+
+/**
+ * Builds the callout shown when a driver is available but `detected_channels` is empty.
+ * Surfaces backend `notes` directly so a failed USB scan is never disguised as a missing adapter.
+ */
+export function describeEmptyHardwareChannels(
+  hwInfo: HardwareInterfaceInfo,
+): EmptyHardwareCallout {
+  const note = (hwInfo.notes ?? '').trim();
+  const isScanFailure = SCAN_FAILURE_PATTERN.test(note);
+  if (isScanFailure) {
+    return {
+      title: `${hwInfo.interface} Hardware Scan Failed:`,
+      detail: note,
+      calloutClass: 'diag-callout-error',
+      isScanFailure: true,
+    };
+  }
+  return {
+    title: `No ${hwInfo.interface} Adapter Channels Detected:`,
+    detail:
+      note ||
+      'Driver library is available, but 0 device channels were enumerated. Plug in the adapter and rescan.',
+    calloutClass: 'diag-callout-warn',
+    isScanFailure: false,
+  };
+}
+
+export interface MacOsSupportBadge {
+  label: string;
+  badgeClass: string;
+}
+
+/**
+ * Labels macOS compatibility accurately: `socketcan` can be reached via a Linux VM/bridge,
+ * whereas unsupported drivers such as `iscan` are simply not available on macOS.
+ */
+export function getMacOsSupportBadge(
+  hwInfo: Pick<HardwareInterfaceInfo, 'interface' | 'macos_supported'>,
+): MacOsSupportBadge {
+  if (hwInfo.macos_supported) {
+    return { label: 'macOS Native', badgeClass: 'badge-emerald' };
+  }
+  if (hwInfo.interface === 'socketcan') {
+    return { label: 'Bridge / VM', badgeClass: '' };
+  }
+  return { label: 'Not on macOS', badgeClass: 'badge-coral' };
+}
+
+/**
+ * Short help hint describing the exact identifier format accepted by each driver.
+ */
+export function getHardwareChannelHelp(interfaceName: string): string | null {
+  switch (interfaceName) {
+    case 'gs_usb':
+      return 'Enter a USB device index (for example 0 for the first adapter).';
+    case 'canalystii':
+      return 'Enter CAN channel 0 or 1 (multi-device selection is not supported; device 0 only).';
+    case 'slcan':
+      return 'Enter the USB-serial device path (for example /dev/cu.usbmodemCAN0).';
+    case 'iscan':
+      return 'Thorsis isCAN (iscandrv) is Windows/Linux only and is not supported on macOS.';
+    default:
+      return null;
+  }
+}
+
+export interface RxTimingReasonInput {
+  direction: 'Rx' | 'Tx';
+  state: 'ok' | 'late' | 'missing' | 'learning' | null;
+  age_ms: number;
+  period_ms: number | null;
+  hz: number;
+}
+
+export interface RxTimingReason {
+  shortReason: string;
+  tooltip: string;
+  isIntervalLate: boolean;
+}
+
+const AGE_LATE_MULTIPLIER = 1.5;
+const AGE_LATE_MIN_MARGIN_MS = 50;
+const INTERVAL_LATE_MULTIPLIER = 1.5;
+const INTERVAL_LATE_MIN_MARGIN_MS = 5;
+
+/**
+ * Explains why an RX message is flagged `late`, using only fields already present in
+ * `/api/statistics` (`age_ms`, `period_ms`, `hz`, `state`). Distinguishes age-based lateness
+ * from interval-based lateness when `age_ms` is small.
+ */
+export function describeRxTimingReason(msg: RxTimingReasonInput): RxTimingReason | null {
+  if (msg.direction !== 'Rx' || msg.state !== 'late') return null;
+  if (typeof msg.period_ms !== 'number' || !Number.isFinite(msg.period_ms) || msg.period_ms <= 0) {
+    return null;
+  }
+  const lateAgeThresholdMs = Math.max(
+    msg.period_ms * AGE_LATE_MULTIPLIER,
+    msg.period_ms + AGE_LATE_MIN_MARGIN_MS,
+  );
+  const ageMs = Number.isFinite(msg.age_ms) ? Math.max(0, msg.age_ms) : 0;
+  if (ageMs >= lateAgeThresholdMs) {
+    return {
+      shortReason: `age ${Math.round(ageMs)} ms`,
+      tooltip: `Last frame arrived ${Math.round(ageMs)} ms ago (late threshold ${Math.round(lateAgeThresholdMs)} ms for expected ${msg.period_ms} ms cycle).`,
+      isIntervalLate: false,
+    };
+  }
+
+  const intervalLateThresholdMs = Math.max(
+    msg.period_ms * INTERVAL_LATE_MULTIPLIER,
+    msg.period_ms + INTERVAL_LATE_MIN_MARGIN_MS,
+  );
+  const impliedIntervalMs =
+    typeof msg.hz === 'number' && Number.isFinite(msg.hz) && msg.hz > 0
+      ? 1000 / msg.hz
+      : null;
+  const shortReason =
+    impliedIntervalMs !== null
+      ? `~${impliedIntervalMs.toFixed(1)} ms/frame vs ${msg.period_ms} ms`
+      : `slow interval vs ${msg.period_ms} ms`;
+  const rateDetail =
+    impliedIntervalMs !== null
+      ? ` Current rate ${msg.hz.toFixed(1)} Hz (~${impliedIntervalMs.toFixed(1)} ms/frame).`
+      : '';
+  return {
+    shortReason,
+    tooltip:
+      `Last frame is recent (${Math.round(ageMs)} ms ago, below the ${Math.round(lateAgeThresholdMs)} ms age threshold), ` +
+      `but the measured inter-frame interval exceeded the expected ${msg.period_ms} ms cycle ` +
+      `(interval late threshold: ${intervalLateThresholdMs.toFixed(1)} ms).${rateDetail}`,
+    isIntervalLate: true,
+  };
+}

@@ -15,6 +15,13 @@ import {
   isStaleVirtualChannelName,
   summarizeChannelConnection,
 } from '../utils/hardwareDiagnostics';
+import {
+  describeEmptyHardwareChannels,
+  getHardwareChannelHelp,
+  getInterfaceFdSupport,
+  getMacOsSupportBadge,
+  normalizeFdForInterfaceSwitch,
+} from '../utils/hardwareStatusUi';
 
 interface BusConfigPanelProps {
   channels: Record<string, ChannelConfig>;
@@ -161,6 +168,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
     setHwDrafts((prev) => ({ ...prev, [cfg.id]: nextHwChannel }));
     await handleFieldChange(cfg, {
       interface: nextIface,
+      fd: normalizeFdForInterfaceSwitch(cfg.fd, hwInfo),
       listen_only: (nextIface === 'pcan' || nextIface === 'virtual') && Boolean(cfg.listen_only),
       hardware_channel: nextHwChannel,
       simulator_profile: nextSimProfile,
@@ -602,6 +610,16 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
             const draftValue = hwDrafts[cfg.id] ?? cfg.hardware_channel;
             const isCurrentDetected =
               Boolean(cfg.hardware_channel.trim()) && detectedChannels.includes(cfg.hardware_channel);
+            const fdSupport = getInterfaceFdSupport(selectedHw);
+            const channelHelp = getHardwareChannelHelp(cfg.interface);
+            const emptyHwCallout =
+              selectedHw &&
+              selectedHw.driver_available &&
+              st?.status !== 'connected' &&
+              isPhysical &&
+              detectedChannels.length === 0
+                ? describeEmptyHardwareChannels(selectedHw)
+                : null;
 
             return (
               <div
@@ -717,19 +735,20 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                   </div>
                 )}
 
-                {selectedHw &&
-                  selectedHw.driver_available &&
-                  st?.status !== 'connected' &&
-                  isPhysical &&
-                  detectedChannels.length === 0 && (
-                    <div className="diag-callout diag-callout-warn" role="status">
-                      <strong>No {selectedHw.interface} Adapter Channels Detected:</strong>
-                      <span>
-                        Driver library is available, but 0 device channels were enumerated. Plug in the adapter and click{' '}
-                        <strong>Rescan USB / Serial Hardware</strong>, or enter a manual channel identifier below.
-                      </span>
-                    </div>
-                  )}
+                {emptyHwCallout && (
+                  <div className={`diag-callout ${emptyHwCallout.calloutClass}`} role="status">
+                    <strong>{emptyHwCallout.title}</strong>
+                    <span>
+                      {emptyHwCallout.detail}{' '}
+                      {!emptyHwCallout.isScanFailure && (
+                        <>
+                          Plug in the adapter and click <strong>Rescan USB / Serial Hardware</strong>, or enter a manual
+                          channel identifier below.
+                        </>
+                      )}
+                    </span>
+                  </div>
+                )}
 
                 {hasStaleVirtualName && (
                   <div className="diag-callout diag-callout-error" role="alert">
@@ -840,7 +859,12 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       <span className="text-muted-xs">
                         {selectedHw && !selectedHw.driver_available
                           ? 'No channels detected (driver library missing).'
-                          : 'No hardware channels detected for this interface.'}
+                          : selectedHw?.notes || 'No hardware channels detected for this interface.'}
+                      </span>
+                    )}
+                    {channelHelp && (
+                      <span className="text-muted-xs" id={`channel-help-${cfg.id}`}>
+                        {channelHelp}
                       </span>
                     )}
                   </div>
@@ -885,15 +909,16 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       <input
                         id={`chk-fd-${cfg.id}`}
                         type="checkbox"
-                        disabled={status.running && isPhysical}
-                        checked={cfg.fd}
+                        disabled={!fdSupport.supported || (status.running && isPhysical)}
+                        checked={fdSupport.supported && cfg.fd}
+                        aria-describedby={!fdSupport.supported ? `fd-help-${cfg.id}` : undefined}
                         onChange={(e) => handleFieldChange(cfg, { fd: e.target.checked })}
                       />
                       <select
                         id={`sel-fd-bitrate-${cfg.id}`}
                         name={`${cfg.id}_fd_bitrate`}
                         className="select mono"
-                        disabled={!cfg.fd || (status.running && isPhysical)}
+                        disabled={!fdSupport.supported || !cfg.fd || (status.running && isPhysical)}
                         value={cfg.data_bitrate}
                         onChange={(e) => handleFieldChange(cfg, { data_bitrate: Number(e.target.value) })}
                       >
@@ -904,6 +929,16 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                         ))}
                       </select>
                     </div>
+                    {!fdSupport.supported && fdSupport.reason && (
+                      <span className="text-muted-xs" id={`fd-help-${cfg.id}`}>
+                        {fdSupport.reason}
+                      </span>
+                    )}
+                    {fdSupport.supported && cfg.fd && (
+                      <span className="text-muted-xs">
+                        CAN FD enabled for {cfg.interface}.
+                      </span>
+                    )}
                   </div>
 
                   {cfg.interface === 'virtual' ? (
@@ -1099,6 +1134,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                 const isVirtual = hw.interface === 'virtual';
                 const isBridge = hw.interface === 'udp_multicast';
                 const hasDetected = hw.detected_channels.length > 0;
+                const macosBadge = getMacOsSupportBadge(hw);
 
                 return (
                   <tr key={hw.interface}>
@@ -1116,8 +1152,8 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                     </td>
                     <td>{hw.title}</td>
                     <td>
-                      <span className={`badge ${hw.macos_supported ? 'badge-emerald' : ''}`}>
-                        {hw.macos_supported ? 'macOS Native' : 'Bridge / VM'}
+                      <span className={`badge ${macosBadge.badgeClass}`}>
+                        {macosBadge.label}
                       </span>
                     </td>
                     <td>

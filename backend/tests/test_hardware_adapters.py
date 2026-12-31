@@ -770,3 +770,22 @@ def test_rx_timing_judges_measured_interval_without_jitter_flapping() -> None:
         now_mono=t + 0.250,
     )
     assert snap_missing["messages"][0]["state"] == "missing"
+
+
+# ---------------------------------------------------------------------------
+# 9. HardwareInterfaceInfo.supports_fd matches manager CAN FD allowlist
+# ---------------------------------------------------------------------------
+
+
+def test_hardware_interface_info_exposes_supports_fd_from_single_source() -> None:
+    import macvector.can_bus.manager as mgr_mod
+
+    assert mgr_mod._CAN_FD_SUPPORTED_INTERFACES is hw_mod.CAN_FD_SUPPORTED_INTERFACES
+
+    infos = hw_mod.discover_hardware_interfaces()
+    by_name = {item.interface: item for item in infos}
+
+    for iface in ("virtual", "pcan", "udp_multicast", "socketcan"):
+        assert by_name[iface].supports_fd is True, f"Expected supports_fd=True for {iface}"
+    for iface in ("gs_usb", "canalystii", "slcan", "iscan"):
+        assert by_name[iface].supports_fd is False, f"Expected supports_fd=False for {iface}"

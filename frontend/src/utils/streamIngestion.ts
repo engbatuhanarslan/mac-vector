@@ -173,6 +173,7 @@ export function areEngineStatusesEqual(
     (a.recording_written ?? 0) !== (b.recording_written ?? 0) ||
     (a.recording_dropped ?? 0) !== (b.recording_dropped ?? 0) ||
     (a.recording_error ?? null) !== (b.recording_error ?? null) ||
+    (a.stream_dropped ?? 0) !== (b.stream_dropped ?? 0) ||
     a.replaying !== b.replaying ||
     (a.replay_file ?? null) !== (b.replay_file ?? null) ||
     (a.replay_progress ?? '') !== (b.replay_progress ?? '') ||

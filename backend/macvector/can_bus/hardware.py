@@ -25,6 +25,8 @@ from serial.tools import list_ports
 
 from ..models import HardwareInterfaceInfo
 
+CAN_FD_SUPPORTED_INTERFACES = frozenset({"virtual", "pcan", "udp_multicast", "socketcan"})
+
 _EXCLUDED_SERIAL_TOKENS = (
     "bluetooth",
     "bthenum",
@@ -299,6 +301,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="Virtual CAN Bus + Built-in Traffic Simulator",
             macos_supported=True,
             driver_available=True,
+            supports_fd="virtual" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=["vcan_bus_1", "vcan_bus_2", "vcan_j1939"],
             notes="Zero-hardware loopback bus with EV Powertrain & SAE J1939 + TP traffic generator",
         ),
@@ -307,6 +310,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="SLCAN / LAWICEL USB-Serial (CANable, Cantact, USBtin)",
             macos_supported=True,
             driver_available=serial_ok,
+            supports_fd="slcan" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=serial_ports,
             notes=slcan_note,
         ),
@@ -315,6 +319,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="PEAK-System PCAN-USB / PCAN-USB FD (MacCAN PCBUSB)",
             macos_supported=True,
             driver_available=pcan_ok,
+            supports_fd="pcan" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=pcan_channels,
             notes=pcan_note,
         ),
@@ -323,6 +328,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="Geschwister Schneider / Candlelight USB CAN (gs_usb)",
             macos_supported=True,
             driver_available=gs_usb_ok,
+            supports_fd="gs_usb" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=gs_usb_channels,
             notes=gs_usb_note,
         ),
@@ -331,6 +337,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="CANalyst-II Dual-Channel USB CAN",
             macos_supported=True,
             driver_available=canalystii_ok,
+            supports_fd="canalystii" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=canalystii_channels,
             notes=canalystii_note,
         ),
@@ -339,6 +346,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="UDP Multicast CAN Bridge (Local / Network Bus)",
             macos_supported=True,
             driver_available=udp_ok,
+            supports_fd="udp_multicast" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=udp_channels,
             notes=udp_note,
         ),
@@ -347,6 +355,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="SocketCAN (Linux / VM Bridge / Container)",
             macos_supported=False,
             driver_available=socketcan_ok,
+            supports_fd="socketcan" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=socketcan_channels,
             notes=(
                 "Linux SocketCAN interface available."
@@ -359,6 +368,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             title="Thorsis isCAN (iscan)",
             macos_supported=False,
             driver_available=iscan_ok,
+            supports_fd="iscan" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=[],
             notes=iscan_note,
         ),

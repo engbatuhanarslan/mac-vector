@@ -94,8 +94,9 @@ _PCAN_ERROR_INITIALIZE = 0x4000000
 
 _PCAN_INVALID_HANDLES = {_PCAN_ERROR_ILLHW, _PCAN_ERROR_ILLNET, _PCAN_ERROR_ILLCLIENT}
 
+from .hardware import CAN_FD_SUPPORTED_INTERFACES as _CAN_FD_SUPPORTED_INTERFACES
+
 _LISTEN_ONLY_INTERFACES = {"pcan", "virtual"}
-_CAN_FD_SUPPORTED_INTERFACES = {"virtual", "pcan", "udp_multicast", "socketcan"}
 
 
 def _validate_can_fd(cfg: ChannelConfig) -> None:
