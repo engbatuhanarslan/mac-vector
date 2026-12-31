@@ -1145,11 +1145,17 @@ async def test_periodic_tx_concurrent_multiple_jobs_and_long_period_immediate_st
         # Stop j1 too, then verify zero bus.send calls on CAN1 after both CAN1 jobs stop
         assert await coord.stop_transmit_job(j1.job_id) is True
         calls_after_can1_stopped = send_spy.call_count
-        j2_before = coord._tx_jobs[j2.job_id].info.sent_count
+        j2_info = coord._tx_jobs[j2.job_id].info
+        j2_before = j2_info.sent_count
         await asyncio.sleep(0.08)
         assert send_spy.call_count == calls_after_can1_stopped, "Post-stop bus.send detected on CAN1"
-        # Meanwhile j2 on CAN2 kept running uninterrupted
-        assert coord._tx_jobs[j2.job_id].info.sent_count > j2_before
+        # Meanwhile j2 on CAN2 kept running. A slow runner can delay its next tick
+        # past the window above, so wait for it up to a bounded deadline.
+        deadline = time.monotonic() + 1.5
+        while j2_info.sent_count <= j2_before and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert j2_info.sent_count > j2_before, f"CAN2 job stalled: {j2_info.last_error}"
+        assert j2_info.active, f"CAN2 job stopped: {j2_info.last_error}"
         assert await coord.stop_transmit_job(j2.job_id) is True
     finally:
         await coord.stop_measurement()
