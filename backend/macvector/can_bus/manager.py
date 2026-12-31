@@ -96,6 +96,72 @@ _PCAN_INVALID_HANDLES = {_PCAN_ERROR_ILLHW, _PCAN_ERROR_ILLNET, _PCAN_ERROR_ILLC
 
 _LISTEN_ONLY_INTERFACES = {"pcan", "virtual"}
 
+_PCAN_FD_CLOCK_HZ = 80_000_000
+_PCAN_FD_MAX_NOM_BITRATE = 1_000_000
+_PCAN_FD_MAX_DATA_BITRATE = 12_000_000
+_PCAN_FD_DEFAULT_SAMPLE_POINT = 80.0
+_PCAN_FD_MAX_REL_BITRATE_ERROR = 0.005
+
+
+def build_pcan_fd_timing(bitrate: int, data_bitrate: int) -> can.BitTimingFd:
+    """Build and validate a python-can BitTimingFd for PEAK PCAN-USB FD (80 MHz clock)."""
+    if bitrate <= 0 or data_bitrate <= 0:
+        raise ValueError(
+            f"Unsupported PCAN CAN FD bitrates ({bitrate}/{data_bitrate}): bitrates must be positive."
+        )
+    if bitrate > _PCAN_FD_MAX_NOM_BITRATE:
+        raise ValueError(
+            f"Unsupported PCAN CAN FD nominal bitrate {bitrate}: must be <= {_PCAN_FD_MAX_NOM_BITRATE} bit/s."
+        )
+    if data_bitrate < bitrate:
+        raise ValueError(
+            f"Unsupported PCAN CAN FD bitrates: data_bitrate ({data_bitrate}) "
+            f"must be >= nominal bitrate ({bitrate})."
+        )
+    if data_bitrate > _PCAN_FD_MAX_DATA_BITRATE:
+        raise ValueError(
+            f"Unsupported PCAN CAN FD data_bitrate {data_bitrate}: must be <= {_PCAN_FD_MAX_DATA_BITRATE} bit/s."
+        )
+
+    try:
+        timing = can.BitTimingFd.from_sample_point(
+            f_clock=_PCAN_FD_CLOCK_HZ,
+            nom_bitrate=bitrate,
+            nom_sample_point=_PCAN_FD_DEFAULT_SAMPLE_POINT,
+            data_bitrate=data_bitrate,
+            data_sample_point=_PCAN_FD_DEFAULT_SAMPLE_POINT,
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported PCAN CAN FD bitrate combination ({bitrate}/{data_bitrate} bit/s at 80 MHz): {exc}"
+        ) from exc
+
+    nom_err = abs(timing.nom_bitrate - bitrate) / bitrate
+    data_err = abs(timing.data_bitrate - data_bitrate) / data_bitrate
+    if nom_err > _PCAN_FD_MAX_REL_BITRATE_ERROR or data_err > _PCAN_FD_MAX_REL_BITRATE_ERROR:
+        raise ValueError(
+            f"Unsupported PCAN CAN FD bitrate combination ({bitrate}/{data_bitrate} bit/s): "
+            f"closest achievable at 80 MHz is {timing.nom_bitrate}/{timing.data_bitrate} bit/s."
+        )
+
+    # Validate PCAN-FD controller register limits
+    if not (
+        1 <= timing.nom_brp <= 1024
+        and 1 <= timing.nom_tseg1 <= 256
+        and 1 <= timing.nom_tseg2 <= 128
+        and 1 <= timing.nom_sjw <= 128
+        and 1 <= timing.data_brp <= 1024
+        and 1 <= timing.data_tseg1 <= 32
+        and 1 <= timing.data_tseg2 <= 16
+        and 1 <= timing.data_sjw <= 16
+    ):
+        raise ValueError(
+            f"Unsupported PCAN CAN FD bitrate combination ({bitrate}/{data_bitrate} bit/s): "
+            "computed bit timing exceeds PCAN-FD register limits."
+        )
+
+    return timing
+
 
 def _validate_listen_only(cfg: ChannelConfig) -> None:
     if cfg.listen_only and cfg.interface not in _LISTEN_ONLY_INTERFACES:
@@ -261,6 +327,14 @@ class PythonCanChannelTransport(BusTransport):
         }
         if self.config.interface == "virtual":
             kwargs["receive_own_messages"] = False
+        elif self.config.interface == "pcan" and self.config.fd:
+            kwargs["fd"] = True
+            kwargs["timing"] = build_pcan_fd_timing(
+                self.config.bitrate, self.config.data_bitrate
+            )
+            if self.config.listen_only:
+                _ensure_pcan_listen_only_supported()
+                kwargs["listen_only"] = True
         else:
             kwargs["bitrate"] = self.config.bitrate
             if self.config.fd:
@@ -519,10 +593,11 @@ class WorkspaceSessionCoordinator:
         self.running = False
         self._measurement_t0 = time.time()
         self._seq = 0
-        self._last_ts_by_key: dict[tuple[str, int], float] = {}
+        self._last_ts_by_key: dict[tuple[str, int, bool], float] = {}
         self._recent_frames: deque[CanFrameRecord] = deque(maxlen=4000)
         self._ws_queues: set[asyncio.Queue[CanFrameRecord]] = set()
         self._ws_raw_queues: set[asyncio.Queue[str | CanFrameRecord]] = set()
+        self._stream_dropped: int = 0
         self._trigger_state = LoggingTriggerState()
         self._trigger_prev_value: float | None = None
 
@@ -630,6 +705,7 @@ class WorkspaceSessionCoordinator:
         self._seq = 0
         self._last_ts_by_key.clear()
         self._recent_frames.clear()
+        self._stream_dropped = 0
         self._last_status_poll_ts.clear()
         self._last_bus_warning.clear()
         self._bus_off_channels.clear()
@@ -922,6 +998,7 @@ class WorkspaceSessionCoordinator:
             "recording_written": self.logger.status.written_frames,
             "recording_dropped": self.logger.status.dropped_frames,
             "recording_error": self.logger.status.error,
+            "stream_dropped": self._stream_dropped,
             "replay_error": self.replayer.status.error,
             "replaying": self.replayer.status.active,
             "replay_file": self.replayer.status.filename,
@@ -1105,7 +1182,7 @@ class WorkspaceSessionCoordinator:
         j1939_info: J1939FrameInfo | None,
     ) -> CanFrameRecord:
         self._seq += 1
-        key = (channel, arbitration_id)
+        key = (channel, arbitration_id, is_extended)
         prev_ts = self._last_ts_by_key.get(key)
         dt = round(max(0.0, timestamp - prev_ts), 6) if prev_ts is not None else 0.0
         self._last_ts_by_key[key] = timestamp
@@ -1161,12 +1238,13 @@ class WorkspaceSessionCoordinator:
             if q.full():
                 try:
                     q.get_nowait()
+                    self._stream_dropped += 1
                 except asyncio.QueueEmpty:
                     pass
             try:
                 q.put_nowait(record)
             except asyncio.QueueFull:
-                pass
+                self._stream_dropped += 1
 
         if self._ws_raw_queues:
             native_ser = getattr(j1939._rust_core, "serialize_ws_frame", None)
@@ -1201,12 +1279,13 @@ class WorkspaceSessionCoordinator:
                 if q.full():
                     try:
                         q.get_nowait()
+                        self._stream_dropped += 1
                     except asyncio.QueueEmpty:
                         pass
                 try:
                     q.put_nowait(ws_item)
                 except asyncio.QueueFull:
-                    pass
+                    self._stream_dropped += 1
         return record
 
     def get_logging_trigger(self) -> LoggingTriggerState:
@@ -1629,6 +1708,7 @@ class WorkspaceSessionCoordinator:
         self._recent_frames.clear()
         self._last_ts_by_key.clear()
         self._seq = 0
+        self._stream_dropped = 0
         for queue in self._ws_queues:
             while not queue.empty():
                 queue.get_nowait()

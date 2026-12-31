@@ -6,10 +6,10 @@ and cross-platform python-can backends:
 - slcan (Serial / USB-CDC LAWICEL, CANable, Cantact via /dev/cu.* on macOS)
 - pcan (PEAK-System PCAN-USB via MacCAN PCBUSB dylib on macOS)
 - gs_usb (Geschwister Schneider / Candlelight USB CAN via libusb)
-- canalystii (Chuangle / ZLG CANalyst-II USB)
+- canalystii (Chuangle / ZLG CANalyst-II USB via libusb)
 - udp_multicast (Zero-driver local/LAN virtual CAN bus over UDP multicast)
 - socketcan (Network / Linux bridge / remote socketcand)
-- iscan (IXXAT / ESD USB-CAN adapters)
+- iscan (Thorsis Technologies isCAN, Windows/Linux only)
 """
 
 from __future__ import annotations
@@ -25,16 +25,65 @@ from serial.tools import list_ports
 
 from ..models import HardwareInterfaceInfo
 
+_EXCLUDED_SERIAL_TOKENS = (
+    "bluetooth",
+    "bthenum",
+    "rfcomm",
+    "debug-console",
+    "wlan-debug",
+)
+
+_DARWIN_USB_SERIAL_TOKENS = (
+    "usbmodem",
+    "usbserial",
+    "slab_usbtouart",
+    "wchusbserial",
+)
+
+
+def _is_usable_serial_port(port: Any, sys_name: str | None = None) -> bool:
+    """Return True if a serial port info object represents a real (non-Bluetooth) serial adapter."""
+    device = str(getattr(port, "device", "") or "")
+    if not device:
+        return False
+    desc = str(getattr(port, "description", "") or "")
+    hwid = str(getattr(port, "hwid", "") or "")
+    combined = f"{device} {desc} {hwid}".lower()
+    if any(tok in combined for tok in _EXCLUDED_SERIAL_TOKENS):
+        return False
+
+    os_name = platform.system() if sys_name is None else sys_name
+    if os_name == "Darwin":
+        # macOS exposes paired Bluetooth SPP devices as /dev/cu.<DeviceName> with
+        # vid=None and hwid='n/a' (often without 'bluetooth' in the name). Keep
+        # real USB-serial adapters via USB VID, USB HWID, or standard USB device names.
+        vid = getattr(port, "vid", None)
+        dev_lower = device.lower()
+        has_usb_id = vid is not None or "usb" in hwid.lower()
+        has_usb_name = any(tok in dev_lower for tok in _DARWIN_USB_SERIAL_TOKENS)
+        return has_usb_id or has_usb_name
+
+    return True
+
 
 def _detect_serial_ports() -> list[str]:
+    sys_name = platform.system()
     ports: list[str] = []
     try:
         for p in list_ports.comports():
-            ports.append(p.device)
+            if _is_usable_serial_port(p, sys_name=sys_name):
+                dev = str(p.device)
+                if dev not in ports:
+                    ports.append(dev)
     except Exception:
         pass
-    if platform.system() == "Darwin":
-        for pat in ("/dev/cu.usbmodem*", "/dev/cu.usbserial*", "/dev/tty.usbmodem*"):
+    if sys_name == "Darwin":
+        for pat in (
+            "/dev/cu.usbmodem*",
+            "/dev/cu.usbserial*",
+            "/dev/cu.SLAB_USBtoUART*",
+            "/dev/cu.wchusbserial*",
+        ):
             for dev in sorted(glob.glob(pat)):
                 if dev not in ports:
                     ports.append(dev)
@@ -82,11 +131,127 @@ def _check_module(mod_name: str) -> bool:
     return importlib.util.find_spec(mod_name) is not None
 
 
+def _check_libusb_backend() -> bool:
+    """Return True if pyusb can load a native libusb/openusb backend."""
+    if not _check_module("usb"):
+        return False
+    try:
+        from usb.backend import libusb0, libusb1, openusb
+    except Exception:
+        return False
+
+    for backend_mod in (libusb1, libusb0, openusb):
+        try:
+            if backend_mod.get_backend() is not None:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _detect_channels_safe(interface: str) -> list[str]:
+    channels: list[str] = []
+    try:
+        detected: list[dict[str, Any]] = can.detect_available_configs(interfaces=[interface])
+        for cfg in detected:
+            ch = str(cfg.get("channel", "")).strip()
+            if ch and ch not in channels:
+                channels.append(ch)
+    except Exception:
+        pass
+    return channels
+
+
+def _check_gs_usb() -> tuple[bool, list[str], str]:
+    pyusb_ok = _check_module("usb")
+    gs_usb_ok = _check_module("gs_usb")
+    libusb_ok = _check_libusb_backend() if pyusb_ok else False
+
+    missing: list[str] = []
+    if not pyusb_ok:
+        missing.append("Python package 'pyusb'")
+    if not gs_usb_ok:
+        missing.append("Python package 'gs-usb'")
+    if not libusb_ok:
+        missing.append("native libusb library (`brew install libusb` on macOS)")
+
+    if missing:
+        return False, [], f"gs_usb unavailable: missing {', '.join(missing)}."
+
+    channels = _detect_channels_safe("gs_usb")
+    if channels:
+        note = f"gs_usb driver ready; detected {len(channels)} device(s)."
+    else:
+        note = "gs_usb driver ready (pyusb + gs-usb + libusb); no gs_usb adapter detected."
+    return True, channels, note
+
+
+def _check_canalystii() -> tuple[bool, list[str], str]:
+    canalystii_ok = _check_module("canalystii")
+    pyusb_ok = _check_module("usb")
+    libusb_ok = _check_libusb_backend() if pyusb_ok else False
+
+    missing: list[str] = []
+    if not canalystii_ok:
+        missing.append("Python package 'canalystii'")
+    if not pyusb_ok:
+        missing.append("Python package 'pyusb'")
+    if not libusb_ok:
+        missing.append("native libusb library (`brew install libusb` on macOS)")
+
+    if missing:
+        return False, [], f"CANalyst-II unavailable: missing {', '.join(missing)}."
+
+    channels = _detect_channels_safe("canalystii")
+    if channels:
+        note = f"CANalyst-II driver ready; detected {len(channels)} device(s)."
+    else:
+        note = "CANalyst-II driver ready (canalystii + pyusb + libusb); no CANalyst-II adapter detected."
+    return True, channels, note
+
+
+def _check_udp_multicast() -> tuple[bool, list[str], str]:
+    if not _check_module("msgpack"):
+        return False, [], "UDP Multicast unavailable: missing Python package 'msgpack'."
+    channels = ["239.74.163.2", "239.74.163.3"]
+    return (
+        True,
+        channels,
+        "IPv4/IPv6 multicast bus for inter-process & remote ECU simulation (msgpack ready).",
+    )
+
+
+def _check_iscan() -> tuple[bool, str]:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return (
+            False,
+            "Thorsis isCAN driver (iscandrv) is not supported on macOS (Windows/Linux only).",
+        )
+    if ctypes.util.find_library("iscandrv") is not None:
+        return True, "Thorsis isCAN driver library (iscandrv) found."
+    return False, "Thorsis isCAN unavailable: missing vendor 'iscandrv' shared library."
+
+
 def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
     """Probe available macOS-compatible python-can interfaces and hardware channels."""
-    serial_ports = _detect_serial_ports()
+    sys_name = platform.system()
+    serial_ok = _check_module("serial")
+    serial_ports = _detect_serial_ports() if serial_ok else []
     pcan_ok, pcan_channels, pcan_note = _check_pcan_driver()
-    usb_ok = _check_module("usb")  # pyusb for gs_usb / canalystii
+    gs_usb_ok, gs_usb_channels, gs_usb_note = _check_gs_usb()
+    canalystii_ok, canalystii_channels, canalystii_note = _check_canalystii()
+    udp_ok, udp_channels, udp_note = _check_udp_multicast()
+    iscan_ok, iscan_note = _check_iscan()
+    socketcan_ok = sys_name == "Linux"
+    socketcan_channels = _detect_channels_safe("socketcan") if socketcan_ok else []
+
+    if not serial_ok:
+        slcan_note = "SLCAN unavailable: missing Python package 'pyserial'."
+    elif serial_ports:
+        slcan_note = f"Detected {len(serial_ports)} USB serial port(s)."
+    else:
+        slcan_note = "No USB serial CAN adapters detected. Plug in a USB-CDC adapter (/dev/cu.usbmodem*)."
 
     interfaces: list[HardwareInterfaceInfo] = [
         HardwareInterfaceInfo(
@@ -101,13 +266,9 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             interface="slcan",
             title="SLCAN / LAWICEL USB-Serial (CANable, Cantact, USBtin)",
             macos_supported=True,
-            driver_available=True,
-            detected_channels=serial_ports or ["/dev/cu.usbmodemCAN0", "/dev/cu.usbserial-0001"],
-            notes=(
-                f"Detected {len(serial_ports)} serial port(s)"
-                if serial_ports
-                else "Plug in USB-CDC CAN adapter (/dev/cu.usbmodem*)"
-            ),
+            driver_available=serial_ok,
+            detected_channels=serial_ports,
+            notes=slcan_note,
         ),
         HardwareInterfaceInfo(
             interface="pcan",
@@ -121,54 +282,51 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             interface="gs_usb",
             title="Geschwister Schneider / Candlelight USB CAN (gs_usb)",
             macos_supported=True,
-            driver_available=usb_ok,
-            detected_channels=["0", "1"],
-            notes="Native libusb user-space driver on macOS (Apple Silicon & Intel)"
-            if usb_ok
-            else "Install pyusb + libusb (`brew install libusb`) to enable gs_usb",
+            driver_available=gs_usb_ok,
+            detected_channels=gs_usb_channels,
+            notes=gs_usb_note,
         ),
         HardwareInterfaceInfo(
             interface="canalystii",
             title="CANalyst-II Dual-Channel USB CAN",
             macos_supported=True,
-            driver_available=_check_module("canalystii") or usb_ok,
-            detected_channels=["0", "1"],
-            notes="Cross-platform USB user-space driver for dual-channel CANalyst-II",
+            driver_available=canalystii_ok,
+            detected_channels=canalystii_channels,
+            notes=canalystii_note,
         ),
         HardwareInterfaceInfo(
             interface="udp_multicast",
             title="UDP Multicast CAN Bridge (Local / Network Bus)",
             macos_supported=True,
-            driver_available=True,
-            detected_channels=["239.74.163.2", "239.74.163.3"],
-            notes="macOS-native IPv4/IPv6 multicast bus for inter-process & remote ECU simulation",
+            driver_available=udp_ok,
+            detected_channels=udp_channels,
+            notes=udp_note,
         ),
         HardwareInterfaceInfo(
             interface="socketcan",
             title="SocketCAN (Linux / VM Bridge / Container)",
             macos_supported=False,
-            driver_available=(platform.system() == "Linux"),
-            detected_channels=["can0", "vcan0"],
-            notes="Available when connected to Linux SocketCAN bridge or container",
+            driver_available=socketcan_ok,
+            detected_channels=socketcan_channels,
+            notes=(
+                "Linux SocketCAN interface available."
+                if socketcan_ok
+                else "SocketCAN is Linux-only and not natively supported on macOS."
+            ),
         ),
         HardwareInterfaceInfo(
             interface="iscan",
-            title="esd / IXXAT USB-CAN (iscan)",
-            macos_supported=True,
-            driver_available=(ctypes.util.find_library("ntcan") is not None),
-            detected_channels=["0", "1"],
-            notes="Requires vendor NTCAN shared library",
+            title="Thorsis isCAN (iscan)",
+            macos_supported=False,
+            driver_available=iscan_ok,
+            detected_channels=[],
+            notes=iscan_note,
         ),
     ]
 
-    # Try python-can's detect_available_configs safely for virtual/udp_multicast enrichment
-    try:
-        detected: list[dict[str, Any]] = can.detect_available_configs(interfaces=["virtual"])
-        for cfg in detected:
-            ch = str(cfg.get("channel", ""))
-            if ch and ch not in interfaces[0].detected_channels:
-                interfaces[0].detected_channels.append(ch)
-    except Exception:
-        pass
+    # Enrich built-in virtual channels from python-can if any active virtual channels exist
+    for ch in _detect_channels_safe("virtual"):
+        if ch not in interfaces[0].detected_channels:
+            interfaces[0].detected_channels.append(ch)
 
     return interfaces

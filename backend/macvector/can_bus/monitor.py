@@ -31,6 +31,10 @@ LATE_MIN_MARGIN_MS = 50.0
 MISSING_PERIOD_MULTIPLIER = 3.0
 MISSING_MIN_MARGIN_MS = 150.0
 
+# Measured inter-frame interval threshold (uses median of recent window to ignore single-frame jitter)
+INTERVAL_LATE_MULTIPLIER = 1.5
+INTERVAL_LATE_MIN_MARGIN_MS = 5.0
+
 MAX_ERROR_HISTORY = 200
 MAX_MESSAGE_KEYS = 4096
 
@@ -160,9 +164,20 @@ class _MessageTracker:
                     period_ms * MISSING_PERIOD_MULTIPLIER,
                     period_ms + MISSING_MIN_MARGIN_MS,
                 )
+                interval_late_ms = max(
+                    period_ms * INTERVAL_LATE_MULTIPLIER,
+                    period_ms + INTERVAL_LATE_MIN_MARGIN_MS,
+                )
+                recent_interval_ms = (
+                    float(median(self.intervals_ms))
+                    if len(self.intervals_ms) >= LEARN_MIN_INTERVALS
+                    else None
+                )
                 if age_ms >= missing_ms:
                     record["state"] = "missing"
                 elif age_ms >= late_ms:
+                    record["state"] = "late"
+                elif recent_interval_ms is not None and recent_interval_ms >= interval_late_ms:
                     record["state"] = "late"
                 else:
                     record["state"] = "ok"

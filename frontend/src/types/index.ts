@@ -44,6 +44,7 @@ export interface EngineStatusSnapshot {
   recording_written?: number;
   recording_dropped?: number;
   recording_error?: string | null;
+  stream_dropped?: number;
   replaying: boolean;
   replay_file?: string | null;
   replay_progress?: string;
