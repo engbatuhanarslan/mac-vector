@@ -15,3 +15,12 @@ gs_usb and CANalyst-II adapters.
 - Source: https://github.com/libusb/libusb
 - You can replace the file with your own compatible build. Changing it breaks the
   signature of a signed app, so sign the app again afterwards.
+
+## libudev (Linux only)
+
+libusb uses it to find adapters. The packaged engine includes `libudev.so.1` as a separate,
+unmodified shared library from the Ubuntu package `libudev1`, in the same folder as libusb.
+
+- Licence: GNU Lesser General Public License 2.1 or later, the same text as in `libusb-LGPL-2.1.txt`
+- Source: https://github.com/systemd/systemd
+- You can replace the file with your own compatible build.

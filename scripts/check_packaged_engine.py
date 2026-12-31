@@ -38,6 +38,7 @@ def main() -> None:
     check(binary.is_file(), f"engine is packaged at {binary}")
     libusb = list((engine_dir / "_internal").glob("libusb-1.0.dll" if WINDOWS else "libusb-1.0.so*"))
     check(libusb, f"libusb is packaged: {[path.name for path in libusb]}")
+    check(not list((engine_dir / "_internal").rglob("*readline*")), "GNU readline (GPL-3) is not packaged")
     licence = resources / "third_party_licenses" / "libusb-LGPL-2.1.txt"
     check(licence.is_file() and licence.stat().st_size, "the libusb licence is packaged")
 

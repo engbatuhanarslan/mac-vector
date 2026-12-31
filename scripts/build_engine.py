@@ -8,6 +8,7 @@ macOS, Linux and Windows share this list of options.
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import PyInstaller.__main__
 
@@ -31,6 +32,10 @@ HIDDEN_IMPORTS = (
 )
 
 
+# The engine never reads from a terminal. On Linux this module brings in GNU readline, which is GPL-3.
+EXCLUDED_MODULES = ("readline",) if sys.platform == "linux" else ()
+
+
 def pyinstaller_args() -> list[str]:
     return [
         "--noconfirm",
@@ -42,6 +47,7 @@ def pyinstaller_args() -> list[str]:
         "--specpath", str(BACKEND),
         "--collect-data", "macvector.vss",
         *(f"--hidden-import={name}" for name in HIDDEN_IMPORTS),
+        *(f"--exclude-module={name}" for name in EXCLUDED_MODULES),
         str(BACKEND / "macvector_server.py"),
     ]
 
