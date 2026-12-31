@@ -36,6 +36,7 @@ from can.interfaces.virtual import VirtualBus
 from fastapi.testclient import TestClient
 import pytest
 
+from _tx_confirm import send_confirmed
 from macvector.api.server import create_app
 from macvector.can_bus.manager import WorkspaceSessionCoordinator
 from macvector.j1939 import decoder as j1939
@@ -1182,9 +1183,9 @@ def pcan_tx_bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_periodic_tx_long_period_cancel_zero_post_stop_bus_send(pcan_tx_bench) -> None:
     client, bus, _coord = pcan_tx_bench
-    resp = client.post(
-        "/api/transmit/send",
-        json={"channel": "CAN1", "arbitration_id": 0x123, "data_hex": "AA BB", "periodic": True, "period_ms": 10000},
+    resp = send_confirmed(
+        client,
+        {"channel": "CAN1", "arbitration_id": 0x123, "data_hex": "AA BB", "periodic": True, "period_ms": 10000},
     )
     resp.raise_for_status()
     job_id = resp.json()["job_id"]
@@ -1202,9 +1203,9 @@ def test_periodic_tx_long_period_cancel_zero_post_stop_bus_send(pcan_tx_bench) -
 
 def test_periodic_tx_bus_off_stops_job_immediately(pcan_tx_bench) -> None:
     client, bus, _coord = pcan_tx_bench
-    resp = client.post(
-        "/api/transmit/send",
-        json={"channel": "CAN1", "arbitration_id": 0x124, "data_hex": "01 02", "periodic": True, "period_ms": 10000},
+    resp = send_confirmed(
+        client,
+        {"channel": "CAN1", "arbitration_id": 0x124, "data_hex": "01 02", "periodic": True, "period_ms": 10000},
     )
     resp.raise_for_status()
     _wait_until(lambda: bus.send.call_count == 1)
@@ -1220,9 +1221,9 @@ def test_periodic_tx_bus_off_stops_job_immediately(pcan_tx_bench) -> None:
 
 def test_periodic_tx_listen_only_stops_running_job(pcan_tx_bench) -> None:
     client, bus, coord = pcan_tx_bench
-    resp = client.post(
-        "/api/transmit/send",
-        json={"channel": "CAN1", "arbitration_id": 0x125, "data_hex": "01 02", "periodic": True, "period_ms": 15},
+    resp = send_confirmed(
+        client,
+        {"channel": "CAN1", "arbitration_id": 0x125, "data_hex": "01 02", "periodic": True, "period_ms": 15},
     )
     resp.raise_for_status()
     _wait_until(lambda: bus.send.call_count >= 2)
@@ -1251,9 +1252,9 @@ def test_periodic_tx_transient_backoff_respects_max_interval_and_schedule(
             raise can.CanOperationError(_QUEUE_FULL_MSG)
 
     bus.send.side_effect = send_once_fail
-    resp = client.post(
-        "/api/transmit/send",
-        json={
+    resp = send_confirmed(
+        client,
+        {
             "channel": "CAN1",
             "arbitration_id": 0x126,
             "data_hex": "DE AD",
@@ -1273,9 +1274,9 @@ def test_periodic_tx_transient_backoff_respects_max_interval_and_schedule(
 def test_periodic_tx_stops_after_3_transient_failures(pcan_tx_bench) -> None:
     client, bus, _coord = pcan_tx_bench
     bus.send.side_effect = can.CanOperationError(_QUEUE_FULL_MSG)
-    resp = client.post(
-        "/api/transmit/send",
-        json={"channel": "CAN1", "arbitration_id": 0x127, "data_hex": "AA", "periodic": True, "period_ms": 10},
+    resp = send_confirmed(
+        client,
+        {"channel": "CAN1", "arbitration_id": 0x127, "data_hex": "AA", "periodic": True, "period_ms": 10},
     )
     resp.raise_for_status()
     _wait_until(lambda: not client.get("/api/transmit/jobs").json()[0]["active"], timeout=3.0)
@@ -1290,9 +1291,9 @@ def test_periodic_tx_stops_after_3_transient_failures(pcan_tx_bench) -> None:
 def test_periodic_tx_stops_immediately_on_hard_failure(pcan_tx_bench) -> None:
     client, bus, _coord = pcan_tx_bench
     bus.send.side_effect = can.CanOperationError("Device unplugged")
-    resp = client.post(
-        "/api/transmit/send",
-        json={"channel": "CAN1", "arbitration_id": 0x128, "data_hex": "BB", "periodic": True, "period_ms": 10},
+    resp = send_confirmed(
+        client,
+        {"channel": "CAN1", "arbitration_id": 0x128, "data_hex": "BB", "periodic": True, "period_ms": 10},
     )
     resp.raise_for_status()
     _wait_until(lambda: not client.get("/api/transmit/jobs").json()[0]["active"], timeout=2.0)

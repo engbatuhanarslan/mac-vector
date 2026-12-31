@@ -1,5 +1,6 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -14,6 +15,9 @@ let mainWindow = null;
 let quitting = false;
 let backendProcess = null;
 let backendPort = Number(process.env.MACVECTOR_PORT || 8765);
+// New for every engine start. Only this process and the engine know it: the page never sees it.
+let backendToken = '';
+const TOKEN_HEADER = 'X-MacVector-Token';
 
 function getAppVersionSafe() {
   if (app && typeof app.getVersion === 'function') {
@@ -206,6 +210,33 @@ function findFreePort(preferred) {
   });
 }
 
+function devUrl() {
+  return app.isPackaged ? '' : process.env.MACVECTOR_DEV_URL || '';
+}
+
+// Adds the token to the workspace window's engine requests, including its WebSocket and downloads.
+function authorizeWorkspaceRequests(webContents) {
+  const engine = `127.0.0.1:${backendPort}`;
+  webContents.session.webRequest.onBeforeSendHeaders(
+    { urls: [`http://${engine}/*`, `ws://${engine}/*`] },
+    (details, callback) => {
+      if (details.webContentsId !== webContents.id) return callback({});
+      return callback({ requestHeaders: { ...details.requestHeaders, [TOKEN_HEADER]: backendToken } });
+    },
+  );
+}
+
+// The window holds the preload bridge and engine access, so it must never show another site.
+function keepOnWorkspace(webContents, workspaceUrl) {
+  const { origin } = new URL(workspaceUrl);
+  webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const guard = (event) => {
+    if (!URL.canParse(event.url) || new URL(event.url).origin !== origin) event.preventDefault();
+  };
+  webContents.on('will-navigate', guard);
+  webContents.on('will-redirect', guard);
+}
+
 function waitForBackend(port, child, timeoutMs = 15000) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
@@ -220,7 +251,9 @@ function waitForBackend(port, child, timeoutMs = 15000) {
     )));
     const check = () => {
       if (finished) return;
-      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+      const req = http.get({
+        host: '127.0.0.1', port, path: '/api/health', headers: { [TOKEN_HEADER]: backendToken },
+      }, (res) => {
         res.resume();
         if (res.statusCode === 200) {
           finished = true;
@@ -249,6 +282,7 @@ function waitForBackend(port, child, timeoutMs = 15000) {
 async function startPythonBackend() {
   backendPort = await findFreePort(backendPort);
   process.env.MACVECTOR_PORT = String(backendPort);
+  backendToken = crypto.randomBytes(32).toString('hex');
 
   const isPackaged = app.isPackaged;
   let cmd;
@@ -288,7 +322,12 @@ async function startPythonBackend() {
 
   backendProcess = spawn(cmd, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, MACVECTOR_PORT: String(backendPort) },
+    env: {
+      ...process.env,
+      MACVECTOR_PORT: String(backendPort),
+      MACVECTOR_API_TOKEN: backendToken,
+      ...(devUrl() ? { MACVECTOR_ALLOWED_ORIGINS: new URL(devUrl()).origin } : {}),
+    },
   });
 
   backendProcess.stdout.on('data', (chunk) => {
@@ -352,7 +391,7 @@ function buildNativeMacMenu() {
             if (picked && mainWindow) {
               await fetch(`http://127.0.0.1:${backendPort}/api/dbc/upload-text`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', [TOKEN_HEADER]: backendToken },
                 body: JSON.stringify({
                   filename: picked.filename,
                   content: picked.content,
@@ -429,9 +468,13 @@ ipcMain.handle('updater:check', async (event) => {
   return updater.checkForUpdates();
 });
 
-ipcMain.handle('dialog:open-dbc', openNativeDbcDialog);
+ipcMain.handle('dialog:open-dbc', (event) => {
+  assertValidIpcSender(event, 'open DBC');
+  return openNativeDbcDialog();
+});
 
-ipcMain.handle('dialog:save-dbc', async (_evt, { defaultFilename, content }) => {
+ipcMain.handle('dialog:save-dbc', async (event, { defaultFilename, content }) => {
+  assertValidIpcSender(event, 'save DBC');
   const result = await dialog.showSaveDialog({
     title: 'Save Modified DBC Database',
     defaultPath: defaultFilename || 'modified.dbc',
@@ -486,7 +529,9 @@ async function createWindow() {
   });
 
   const win = mainWindow;
-  const url = process.env.MACVECTOR_DEV_URL || `http://127.0.0.1:${backendPort}/`;
+  const url = devUrl() || `http://127.0.0.1:${backendPort}/`;
+  authorizeWorkspaceRequests(win.webContents);
+  keepOnWorkspace(win.webContents, url);
   let deadline;
   try {
     await new Promise((resolve, reject) => {

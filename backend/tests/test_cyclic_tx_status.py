@@ -11,6 +11,7 @@ from can.interfaces.virtual import VirtualBus
 from fastapi.testclient import TestClient
 import pytest
 
+from _tx_confirm import send_confirmed
 from macvector.api.server import create_app
 
 
@@ -45,7 +46,7 @@ def channel(client):
 
 
 def start_job(client, period_ms=20):
-    response = client.post("/api/transmit/send", json={**FRAME, "periodic": True, "period_ms": period_ms})
+    response = send_confirmed(client, {**FRAME, "periodic": True, "period_ms": period_ms})
     response.raise_for_status()
     return response.json()["job_id"]
 
@@ -113,7 +114,7 @@ def test_repeated_failures_leave_visible_reason_and_no_false_tx(bench, error, li
 def test_single_shot_never_retries_or_returns_opaque_server_error(bench):
     client, bus = bench
     bus.send.side_effect = can.CanOperationError(QUEUE_FULL)
-    response = client.post("/api/transmit/send", json=FRAME)
+    response = send_confirmed(client, FRAME)
     assert 400 <= response.status_code < 500
     assert "queue" in response.json()["detail"].lower()
     bus.send.assert_called_once()
@@ -143,8 +144,9 @@ def test_bus_off_stops_sleeping_job_and_blocks_new_writes(bench):
     wait_for(lambda: channel(client), lambda s: "BUSOFF" in (s["bus_warning"] or ""))
     job = wait_for(lambda: client.get("/api/transmit/jobs").json()[0], lambda j: not j["active"])
     assert job["last_error"]
-    assert client.post("/api/transmit/send", json=FRAME).is_client_error
-    assert client.post("/api/transmit/send", json={**FRAME, "periodic": True}).is_client_error
+    for payload in (FRAME, {**FRAME, "periodic": True}):
+        response = client.post("/api/transmit/send", json=payload)
+        assert response.is_client_error and "BUSOFF" in response.json()["detail"]
     bus.send.assert_called_once()
 
 

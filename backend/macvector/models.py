@@ -131,6 +131,17 @@ class TransmitPayload(BaseModel):
 
 class TransmitRequest(TransmitPayload):
     job_id: str | None = None
+    # Required on physical interfaces. See can_bus/tx_confirmation.py.
+    confirmation_token: str | None = None
+
+
+class TxMessageStartRequest(BaseModel):
+    confirmation_token: str | None = None
+
+
+class TransmitConfirmation(BaseModel):
+    confirmation_token: str
+    expires_in_s: float
 
 
 class TxMessageDraft(TransmitPayload):

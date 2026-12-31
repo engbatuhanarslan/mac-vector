@@ -167,7 +167,10 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   // Default to Single-Shot (periodic = false) to prevent unintended cyclic bus flooding
   const [periodic, setPeriodic] = useState<boolean>(false);
   const [periodMs, setPeriodMs] = useState<number>(100);
-  const [physicalTxConfirmed, setPhysicalTxConfirmed] = useState<boolean>(false);
+  // The backend's confirmation for the exact frame in the editor. The reset below also drops late replies.
+  const [quickSendGrant, setQuickSendGrant] = useState<string | null>(null);
+  const quickSendGrantSeq = useRef(0);
+  const physicalTxConfirmed = quickSendGrant !== null;
   const [sending, setSending] = useState<boolean>(false);
 
   // PCAN-View TX Message List state
@@ -176,6 +179,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
   const [savingDefinition, setSavingDefinition] = useState<boolean>(false);
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
   const [rowPhysicalConfirmTokens, setRowPhysicalConfirmTokens] = useState<Record<string, string>>({});
+  const rowPhysicalGrants = useRef<Record<string, string>>({});
   const [rowRunOutcomes, setRowRunOutcomes] = useState<Record<string, RowRunOutcome>>({});
   const pendingSignalDraftRef = useRef<{
     dbcId: string | null;
@@ -317,7 +321,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
   // Editor direct-send physical confirmation applies only to this exact connection, frame, and schedule
   useEffect(() => {
-    setPhysicalTxConfirmed(false);
+    quickSendGrantSeq.current += 1;
+    setQuickSendGrant(null);
   }, [
     txChannel,
     targetCfg?.interface,
@@ -699,12 +704,26 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     }
   };
 
-  const handleToggleRowPhysicalConfirm = (def: TransmitMessageDefinition, checked: boolean) => {
+  const handleToggleRowPhysicalConfirm = async (def: TransmitMessageDefinition, checked: boolean) => {
     const chCfg = channels[def.channel];
     const token = buildRowPhysicalConfirmToken(def, chCfg, status, status.channels[def.channel]);
+    let confirmed = false;
+    if (checked && token) {
+      try {
+        const grant = await api.confirmTxMessage(def.id);
+        rowPhysicalGrants.current[def.id] = grant.confirmation_token;
+        confirmed = true;
+      } catch (err) {
+        setTxNotice({
+          text: `Could not confirm "${def.name}": ${err instanceof Error ? err.message : String(err)}`,
+          kind: 'error',
+        });
+      }
+    }
+    if (!confirmed) delete rowPhysicalGrants.current[def.id];
     setRowPhysicalConfirmTokens((prev) => {
       const next = { ...prev };
-      if (checked && token) {
+      if (confirmed && token) {
         next[def.id] = token;
       } else {
         delete next[def.id];
@@ -770,7 +789,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
     setBusyRowId(def.id);
     try {
-      const res = await api.startTxMessage(def.id);
+      const res = await api.startTxMessage(def.id, rowPhysicalGrants.current[def.id]);
       const resCounters = getJobTxCounters(res);
       setRowRunOutcomes((prev) => ({
         ...prev,
@@ -833,6 +852,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     } finally {
       // Consume physical confirmation on each explicit physical transmit/start action
       if (rowIsPhys) {
+        delete rowPhysicalGrants.current[def.id];
         setRowPhysicalConfirmTokens((prev) => {
           if (!(def.id in prev)) return prev;
           const next = { ...prev };
@@ -841,6 +861,60 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
         });
       }
       setBusyRowId(null);
+    }
+  };
+
+  // One builder for confirming and sending, so both describe the same frame.
+  const buildQuickSendPayload = (isPeriodic: boolean): TransmitMessagePayload | null => {
+    const schedule = { periodic: isPeriodic, period_ms: isPeriodic ? periodMs : 100 };
+    if (txMode === 'signals') {
+      if (!currentDbc || !selectedMsg || signalsModeError) return null;
+      return {
+        channel: txChannel,
+        arbitration_id: selectedMsg.frame_id,
+        is_extended: selectedMsg.is_extended,
+        is_fd: selectedMsg.is_fd,
+        ...schedule,
+        mode: 'signals',
+        dbc_id: currentDbc.dbc_id,
+        signal_values: signalInputs,
+      };
+    }
+    if (!rawValidation.valid || rawValidation.arbitrationId === null) return null;
+    return {
+      channel: txChannel,
+      arbitration_id: rawValidation.arbitrationId,
+      is_extended: rawExtended,
+      is_fd: rawFd,
+      ...schedule,
+      mode: 'raw',
+      data_hex: rawValidation.normalizedHexPayload,
+    };
+  };
+
+  const quickSendInputError = () =>
+    txMode === 'signals'
+      ? signalsModeError || 'Select a valid DBC database and message before sending.'
+      : rawValidation.idError || rawValidation.payloadError || 'Invalid CAN ID or payload.';
+
+  const handleToggleQuickSendConfirm = async (checked: boolean) => {
+    const seq = ++quickSendGrantSeq.current;
+    setQuickSendGrant(null);
+    if (!checked) return;
+    const payload = buildQuickSendPayload(periodic);
+    if (!payload) {
+      setTxNotice({ text: `Cannot confirm this message: ${quickSendInputError()}`, kind: 'error' });
+      return;
+    }
+    try {
+      const grant = await api.confirmTransmit(payload);
+      if (seq === quickSendGrantSeq.current) setQuickSendGrant(grant.confirmation_token);
+    } catch (err) {
+      if (seq !== quickSendGrantSeq.current) return;
+      setTxNotice({
+        text: `Could not confirm this message: ${err instanceof Error ? err.message : String(err)}`,
+        kind: 'error',
+      });
     }
   };
 
@@ -859,66 +933,39 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
 
     setSending(true);
     try {
-      if (txMode === 'signals') {
-        if (!currentDbc || !selectedMsg || signalsModeError) {
-          setTxNotice({
-            text: `Transmit blocked in DBC Signals Mode: ${
-              signalsModeError || 'Select a valid DBC database and message before sending.'
-            }`,
-            kind: 'error',
-          });
-          return;
-        }
-
-        const res = await api.sendTransmit({
-          channel: txChannel,
-          arbitration_id: selectedMsg.frame_id,
-          is_extended: selectedMsg.is_extended,
-          is_fd: selectedMsg.is_fd,
-          periodic: isPeriodic,
-          period_ms: isPeriodic ? periodMs : 100,
-          mode: 'signals',
-          dbc_id: currentDbc.dbc_id,
-          signal_values: signalInputs,
+      const payload = buildQuickSendPayload(isPeriodic);
+      if (!payload) {
+        setTxNotice({
+          text: `Transmit blocked in ${
+            txMode === 'signals' ? 'DBC Signals' : 'Raw Hex'
+          } Mode: ${quickSendInputError()}`,
+          kind: 'error',
         });
+        return;
+      }
+      const res = await api.sendTransmit({
+        ...payload,
+        confirmation_token: quickSendGrant ?? undefined,
+      });
 
+      if (txMode === 'signals') {
+        const messageName = selectedMsg?.name ?? res.message_name ?? '';
         const jobReason = formatJobDiagReason(res.last_error, res.active);
         const resCounters = getJobTxCounters(res);
         const hasWriteFailure = resCounters.failed > 0 || Boolean(res.last_error);
         setTxNotice({
           text: isPeriodic
-            ? `Cyclic TX job ${res.active ? 'started' : 'stopped'} on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) every ${periodMs} ms.${
+            ? `Cyclic TX job ${res.active ? 'started' : 'stopped'} on ${targetLabel}: ${messageName} (${res.id_hex}) every ${periodMs} ms.${
                 jobReason ? ` ${jobReason}.` : ''
               } ${wireDisclaimer}`
             : hasWriteFailure
-            ? `Single-shot TX write issue on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) — attempts ${resCounters.attempts}, driver-accepted ${resCounters.accepted}, failed ${resCounters.failed}.${
+            ? `Single-shot TX write issue on ${targetLabel}: ${messageName} (${res.id_hex}) — attempts ${resCounters.attempts}, driver-accepted ${resCounters.accepted}, failed ${resCounters.failed}.${
                 res.last_error ? ` Error: ${res.last_error}` : ''
               }`
-            : `Single-shot TX accepted by driver on ${targetLabel}: ${selectedMsg.name} (${res.id_hex}) [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
+            : `Single-shot TX accepted by driver on ${targetLabel}: ${messageName} (${res.id_hex}) [${res.data_hex || '0 bytes'}]. ${wireDisclaimer}`,
           kind: hasWriteFailure || (isPeriodic && !res.active) ? 'warn' : 'ok',
         });
       } else {
-        if (!rawValidation.valid || rawValidation.arbitrationId === null) {
-          setTxNotice({
-            text: `Transmit blocked in Raw Hex Mode: ${
-              rawValidation.idError || rawValidation.payloadError || 'Invalid CAN ID or payload.'
-            }`,
-            kind: 'error',
-          });
-          return;
-        }
-
-        const res = await api.sendTransmit({
-          channel: txChannel,
-          arbitration_id: rawValidation.arbitrationId,
-          is_extended: rawExtended,
-          is_fd: rawFd,
-          periodic: isPeriodic,
-          period_ms: isPeriodic ? periodMs : 100,
-          mode: 'raw',
-          data_hex: rawValidation.normalizedHexPayload,
-        });
-
         const jobReason = formatJobDiagReason(res.last_error, res.active);
         const resCounters = getJobTxCounters(res);
         const hasWriteFailure = resCounters.failed > 0 || Boolean(res.last_error);
@@ -949,7 +996,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
         kind: 'error',
       });
     } finally {
-      setPhysicalTxConfirmed(false);
+      quickSendGrantSeq.current += 1;
+      setQuickSendGrant(null);
       setSending(false);
     }
   };
@@ -1621,7 +1669,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 type="checkbox"
                 disabled={!targetConn.canTransmit || sending}
                 checked={physicalTxConfirmed}
-                onChange={(e) => setPhysicalTxConfirmed(e.target.checked)}
+                onChange={(e) => void handleToggleQuickSendConfirm(e.target.checked)}
               />
               <span>
                 <strong>Quick-Send Guard:</strong> I confirm immediately transmitting{' '}
@@ -2094,7 +2142,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                                   disabled={!rowConn.canTransmit || isRowBusy}
                                   checked={rowPhysConfirmed}
                                   onChange={(e) =>
-                                    handleToggleRowPhysicalConfirm(def, e.target.checked)
+                                    void handleToggleRowPhysicalConfirm(def, e.target.checked)
                                   }
                                 />
                                 <span>

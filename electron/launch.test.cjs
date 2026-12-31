@@ -5,7 +5,9 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-function startup(loadError) {
+function startup(loadError, { realStart = false, isPackaged = false, env = {} } = {}) {
+  const spawns = [];
+  const healthRequests = [];
   const windows = [];
   const errors = [];
   const child = new EventEmitter();
@@ -13,7 +15,12 @@ function startup(loadError) {
     constructor({ show = true }) {
       super();
       this.visible = show;
-      this.webContents = Object.assign(new EventEmitter(), { ipc: new EventEmitter() });
+      this.webContents = Object.assign(new EventEmitter(), {
+        id: windows.length + 1,
+        ipc: new EventEmitter(),
+        session: { webRequest: { onBeforeSendHeaders: (filter, listener) => { this.filter = filter; this.authorize = listener; } } },
+        setWindowOpenHandler: handler => { this.openWindow = handler; },
+      });
       windows.push(this);
     }
     async loadFile(file) { assert.ok(fs.existsSync(file)); }
@@ -25,28 +32,34 @@ function startup(loadError) {
   }
   const electron = {
     BrowserWindow, ipcMain: { handle() {} },
-    app: { whenReady: () => new Promise(() => {}), on() {}, quit() {} },
+    app: { isPackaged, whenReady: () => new Promise(() => {}), on() {}, quit() {}, getPath: () => '/tmp' },
     dialog: { showErrorBox: (_, message) => errors.push(message) },
   };
   const source = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
-  const done = vm.runInNewContext(source + `
+  const done = vm.runInNewContext(source + (realStart ? '\nlaunch();' : `
     startPythonBackend = () => {
       backendProcess = child;
       return waitForBackend(8765, child);
     };
     launch();
-  `, {
-    __dirname, process, child, setTimeout, clearTimeout,
+  `), {
+    __dirname, child, setTimeout, clearTimeout, URL,
+    process: Object.assign(Object.create(process), { env: { ...env }, resourcesPath: '/app' }),
     require: name => {
       if (name === 'electron') return electron;
-      if (name === 'http') return { get: (_, respond) => {
+      if (name === 'child_process') return { ...require(name), spawn: (cmd, args, options) => {
+        spawns.push({ cmd, args, env: options.env });
+        return Object.assign(child, { stdout: new EventEmitter(), stderr: new EventEmitter() });
+      }};
+      if (name === 'http') return { get: (request, respond) => {
+        healthRequests.push(request);
         child.once('healthy', () => respond({ statusCode: 200, resume() {} }));
         return Object.assign(new EventEmitter(), { setTimeout() {} });
       }};
       return require(name);
     },
   });
-  return { child, windows, errors, done };
+  return { child, windows, errors, done, spawns, healthRequests };
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -82,6 +95,73 @@ test('navigation failure never shows a blank workspace', async () => {
   await done;
   assert.deepEqual(errors, ['connection refused']);
   assert.ok(windows[0].destroyed && !windows[1].visible);
+});
+
+async function openWorkspace(options) {
+  const app = startup(null, { realStart: true, ...options });
+  while (!app.healthRequests.length) await tick();
+  app.child.emit('healthy');
+  while (app.windows.length < 2) await tick();
+  await tick();
+  app.win = app.windows[1];
+  app.win.webContents.ipc.emit('workspace:ready');
+  await app.done;
+  assert.deepEqual(app.errors, []);
+  return app;
+}
+
+test('every engine start gets its own token, shared with the engine only', async () => {
+  const env = { PATH: '/usr/bin' };
+  const [first, second] = [await openWorkspace({ env }), await openWorkspace({ env })];
+  const token = first.spawns[0].env.MACVECTOR_API_TOKEN;
+  assert.match(token, /^[0-9a-f]{64}$/);
+  assert.notEqual(token, second.spawns[0].env.MACVECTOR_API_TOKEN);
+  assert.ok(!first.spawns[0].args.join(' ').includes(token), 'arguments are visible to other users');
+  assert.equal(first.healthRequests[0].headers['X-MacVector-Token'], token);
+  assert.equal(first.healthRequests[0].host, '127.0.0.1');
+  assert.equal(first.spawns[0].env.MACVECTOR_ALLOWED_ORIGINS, undefined);
+});
+
+test('only the workspace window sends the token, and only to the engine', async () => {
+  const { spawns, win } = await openWorkspace();
+  const { MACVECTOR_API_TOKEN: token, MACVECTOR_PORT: port } = spawns[0].env;
+  assert.deepEqual([...win.filter.urls], [`http://127.0.0.1:${port}/*`, `ws://127.0.0.1:${port}/*`]);
+  const headersFor = webContentsId => {
+    let result;
+    win.authorize({ webContentsId, requestHeaders: { Accept: '*/*' } }, value => { result = value; });
+    return result.requestHeaders;
+  };
+  assert.deepEqual({ ...headersFor(win.webContents.id) }, { Accept: '*/*', 'X-MacVector-Token': token });
+  assert.equal(headersFor(win.webContents.id + 1), undefined);
+  assert.equal(headersFor(undefined), undefined);
+});
+
+test('the workspace window never opens or follows another site', async () => {
+  const { spawns, win } = await openWorkspace();
+  assert.equal(win.openWindow({ url: 'https://example.com' }).action, 'deny');
+  const engine = `http://127.0.0.1:${spawns[0].env.MACVECTOR_PORT}`;
+  for (const name of ['will-navigate', 'will-redirect']) {
+    for (const [url, blocked] of [
+      [`${engine}/`, false],
+      ['https://example.com/', true],
+      ['http://127.0.0.1:1/', true],
+      [`${engine}@example.com/`, true],
+      ['file:///etc/passwd', true],
+      ['not a url', true],
+    ]) {
+      let prevented = false;
+      win.webContents.emit(name, { url, preventDefault: () => { prevented = true; } });
+      assert.equal(prevented, blocked, `${name} ${url}`);
+    }
+  }
+});
+
+test('the dev server origin is allowed in development only', async () => {
+  const env = { MACVECTOR_DEV_URL: 'http://127.0.0.1:5173/' };
+  const dev = await openWorkspace({ env });
+  assert.equal(dev.spawns[0].env.MACVECTOR_ALLOWED_ORIGINS, 'http://127.0.0.1:5173');
+  const packaged = await openWorkspace({ env, isPackaged: true });
+  assert.equal(packaged.spawns[0].env.MACVECTOR_ALLOWED_ORIGINS, undefined);
 });
 
 function runPreload(querySelector) {

@@ -207,9 +207,11 @@ async def test_step6_pcan_loss_and_manual_reconnect_isolated(tmp_path: Path):
     with patch("macvector.can_bus.manager.can.Bus", side_effect=bus_factory):
         await coord.start_measurement()
         try:
-            job1 = await coord.transmit(
-                TransmitRequest(channel="CAN1", arbitration_id=0x111, data_hex="01", periodic=True, period_ms=50)
+            req1 = TransmitRequest(
+                channel="CAN1", arbitration_id=0x111, data_hex="01", periodic=True, period_ms=50
             )
+            req1.confirmation_token = coord.confirm_transmit(req1).confirmation_token
+            job1 = await coord.transmit(req1)
             job2 = await coord.transmit(
                 TransmitRequest(channel="CAN2", arbitration_id=0x222, data_hex="02", periodic=True, period_ms=50)
             )

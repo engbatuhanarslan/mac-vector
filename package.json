@@ -7,7 +7,7 @@
   "author": "MacVector Automotive Engineering",
   "license": "MIT",
   "scripts": {
-    "dev:backend": "backend/.venv/bin/python backend/macvector_server.py --port 8765",
+    "dev:backend": "MACVECTOR_ALLOWED_ORIGINS=http://127.0.0.1:5173 backend/.venv/bin/python backend/macvector_server.py --port 8765",
     "dev:frontend": "npm --prefix frontend run dev",
     "build:frontend": "npm --prefix frontend run build",
     "prestart": "npm run build:frontend",

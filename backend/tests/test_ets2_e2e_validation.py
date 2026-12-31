@@ -25,7 +25,7 @@ def session():
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         root = Path(directory)
         app = create_app(sample_dbc_dir=ROOT / "sample_dbc", recordings_dir=root / "logs",
-                         ets2_socket_dir=root / "receiver")
+                         ets2_socket_dir=root / "receiver", allowed_hosts=("testserver",))
         with TestClient(app) as client, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as tx:
             # macOS defaults to a send buffer smaller than the oversized test packet.
             tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)

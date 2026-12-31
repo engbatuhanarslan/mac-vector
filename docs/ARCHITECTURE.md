@@ -141,6 +141,16 @@ mac-vector/
 
 Base URL: `http://127.0.0.1:8765` (configurable via `MACVECTOR_PORT`)
 
+### API access
+
+Every HTTP and WebSocket request passes `backend/macvector/api/guard.py` first.
+
+- The `Host` header must be a loopback name (`127.0.0.1`, `localhost` or `[::1]`). `MACVECTOR_ALLOWED_HOSTS` adds names, separated by commas.
+- Requests from another website are refused. `MACVECTOR_ALLOWED_ORIGINS` adds trusted origins, such as the Vite dev server in `npm run dev:backend`.
+- If `MACVECTOR_API_TOKEN` is set, every request must send it in the `X-MacVector-Token` header. The desktop app sets a new one at every launch. The engine does not listen on a non-loopback `--host` without a token.
+
+Sending on a physical interface also needs a `confirmation_token`. Without a matching one, the engine answers `409` and sends nothing. Virtual and UDP multicast channels do not need it.
+
 ### REST Endpoints
 
 | Method | Path | Purpose |
@@ -159,6 +169,8 @@ Base URL: `http://127.0.0.1:8765` (configurable via `MACVECTOR_PORT`)
 | `POST` | `/api/dbc/{dbc_id}/messages/{frame_id}/signals` | Add a new signal to a DBC message |
 | `GET` | `/api/dbc/{dbc_id}/export` | Export modified `.dbc` file text cleanly |
 | `GET` | `/api/transmit/jobs` | List single-shot / active periodic transmit jobs |
+| `POST` | `/api/transmit/confirm` | Confirm one physical send of this exact message. Returns a single-use `confirmation_token` and sends nothing |
+| `POST` | `/api/transmit/messages/{id}/confirm` | The same for a saved message, used with `/api/transmit/messages/{id}/start` |
 | `POST` | `/api/transmit/send` | Transmit single-shot or start/update cyclic periodic frame (via raw hex or physical signal dictionary) |
 | `DELETE` | `/api/transmit/jobs/{job_id}` | Stop and remove a periodic transmit job |
 | `POST` | `/api/logging/start` | Start recording live frames to `.asc`, `.blf`, or `.csv` |

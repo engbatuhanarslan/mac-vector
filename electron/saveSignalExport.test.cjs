@@ -70,3 +70,11 @@ test('rejects invalid sender, filename, bytes, destination, and write failure', 
   saveResult = { canceled: false, filePath: path.join(os.tmpdir(), 'missing-macvector-export-dir', 'signal.csv') };
   await assert.rejects(save({ sender }, valid), /ENOENT/);
 });
+
+test('the DBC dialogs reject any other sender', async () => {
+  await assert.rejects(async () => handlers.get('dialog:open-dbc')({ sender: {} }), /sender/);
+  await assert.rejects(
+    async () => handlers.get('dialog:save-dbc')({ sender: {} }, { defaultFilename: 'a.dbc', content: '' }),
+    /sender/,
+  );
+});

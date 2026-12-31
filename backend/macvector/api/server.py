@@ -15,9 +15,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .guard import TOKEN_ENV, TOKEN_HEADER, LocalApiGuard, env_list
 from ..automation.runner import validate_script
 from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
+from ..can_bus.tx_confirmation import TxConfirmationError
 from ..ets2 import Ets2TelemetryReceiver, create_ets2_router
 from ..project import Project
 from ..vss import (
@@ -58,7 +60,9 @@ from ..models import (
     SignalUpdatePayload,
     TrafficAnalysisRequest,
     TransmitRequest,
+    TransmitPayload,
     TxMessageDraft,
+    TxMessageStartRequest,
     UdsLogInspectRequest,
 )
 
@@ -236,6 +240,7 @@ def create_app(
     auto_start_measurement: bool = False,
     scripts_dir: Path | None = None,
     ets2_socket_dir: Path | None = None,
+    allowed_hosts: tuple[str, ...] | None = None,
 ) -> FastAPI:
     def_sample, def_rec, def_scripts, def_static = _resolve_default_paths()
     resolved_rec = recordings_dir or def_rec
@@ -274,12 +279,20 @@ def create_app(
     app.state.vss_model = VssModel.empty()
     app.state.vss_mappings: list[DbcVssMapping] = []
 
+    allowed_origins = env_list("MACVECTOR_ALLOWED_ORIGINS")
+    if allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(allowed_origins),
+            allow_methods=["*"],
+            allow_headers=["Content-Type", TOKEN_HEADER.decode()],
+        )
+    # Added last, so it runs before CORS and every route.
     app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        LocalApiGuard,
+        token=os.environ.get(TOKEN_ENV),
+        allowed_hosts=env_list("MACVECTOR_ALLOWED_HOSTS") if allowed_hosts is None else allowed_hosts,
+        allowed_origins=allowed_origins,
     )
 
     @app.get("/api/health")
@@ -537,9 +550,26 @@ def create_app(
             raise _tx_message_error(exc) from exc
 
     @app.post("/api/transmit/messages/{message_id}/start")
-    async def start_tx_message(message_id: str) -> dict[str, Any]:
+    async def start_tx_message(
+        message_id: str, req: TxMessageStartRequest | None = None
+    ) -> dict[str, Any]:
         try:
-            return (await coordinator.start_tx_message(message_id)).model_dump()
+            token = req.confirmation_token if req else None
+            return (await coordinator.start_tx_message(message_id, token)).model_dump()
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise _tx_message_error(exc) from exc
+
+    @app.post("/api/transmit/messages/{message_id}/confirm")
+    async def confirm_tx_message(message_id: str) -> dict[str, Any]:
+        try:
+            return coordinator.confirm_tx_message(message_id).model_dump()
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise _tx_message_error(exc) from exc
+
+    @app.post("/api/transmit/confirm")
+    async def confirm_transmit(req: TransmitPayload) -> dict[str, Any]:
+        try:
+            return coordinator.confirm_transmit(req).model_dump()
         except (KeyError, ValueError, RuntimeError) as exc:
             raise _tx_message_error(exc) from exc
 
@@ -552,6 +582,8 @@ def create_app(
         try:
             info = await coordinator.transmit(req)
             return info.model_dump()
+        except TxConfirmationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, KeyError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

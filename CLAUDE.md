@@ -7,10 +7,11 @@ MacVector is a macOS desktop suite for CAN, CAN FD and SAE J1939 analysis. An El
 | Path | What lives there |
 |---|---|
 | `backend/macvector/api/server.py` | All REST routes and `WS /ws/stream`, built by `create_app()` |
+| `backend/macvector/api/guard.py` | Host, origin and token check in front of every route |
 | `backend/macvector/can_bus/manager.py` | `WorkspaceSessionCoordinator`: channels, RX pipeline, TX jobs, stats |
 | `backend/macvector/{dbc,j1939,vss,ets2}/` | Decoding, VSS mapping, ETS2 telemetry receiver |
 | `backend/macvector/logging_io/` | Recorder, replay, log comparison, UDS, traffic analysis, PDF |
-| `backend/macvector/automation/runner.py` | Read-only user scripts |
+| `backend/macvector/automation/` | Read-only user scripts: `runner.py` (engine side), `worker.py` (sandboxed process) |
 | `backend/rust_core/` | Optional PyO3 acceleration, see its README |
 | `frontend/src/` | `App.tsx` (state, tabs, shortcuts), `components/`, `utils/` (pure logic) |
 | `electron/` | `main.cjs` (window, menu, engine lifecycle), `preload.cjs`, `updater.cjs` |
@@ -43,16 +44,19 @@ make -C bridge/ets2 all                               # ETS2 plugin and harness
 - Never transmit on, or start measurement with, a physical interface unless the user asked for that specific action. Use the `virtual` interface in tests and demos.
 - Keep the `listen_only` check in `PythonCanChannelTransport.send_frame_wire`. Every transmit path, Python or Rust, must go through it.
 - `transmit()` may auto-start measurement only when no hardware channel is enabled.
+- A physical send needs a single-use token from `can_bus/tx_confirmation.py`, bound to the exact frame, schedule and connection. Request one only when the user confirms that message, never automatically before a send.
 - Enforce safety conditions in the backend. A UI checkbox alone is not a guard.
 - "Sent" means the driver accepted the frame. Never present it as an ACK or as proof of reception.
 
 **Passive features.** UDS, traffic analysis, PDF reports, signal discovery, VSS, ETS2 and scripts never transmit and never change bus state.
 
 **Local API**
-- The engine binds to `127.0.0.1`. Do not widen the host, CORS or WebSocket access.
+- The engine binds to `127.0.0.1`. Do not widen the host, CORS or WebSocket access, and do not add a route that bypasses `LocalApiGuard`.
+- Electron creates `MACVECTOR_API_TOKEN` for each engine start and adds it to the main window's requests. Keep it out of the page, `process.env`, arguments, URLs and logs.
+- A `TestClient` calls its server `testserver`. `backend/tests/conftest.py` allows that name; code outside pytest passes `allowed_hosts=("testserver",)`.
 - Treat every request as untrusted: bound its size, and resolve filenames with `BusSessionLogger.resolve_recording_path` or `ScriptStore._resolve_path`.
 - Do not overwrite an existing recording without explicit consent.
-- User scripts are untrusted code. Any change to `runner.py` needs tests that try to escape it.
+- User scripts are untrusted code. They run in a separate process with a deny-by-default macOS sandbox, and must not run at all when it cannot start. Any change to `runner.py` or `worker.py` needs tests that try to escape it.
 
 **Electron**
 - Keep `contextIsolation: true` and `nodeIntegration: false`. New IPC handlers call `assertValidIpcSender` first.

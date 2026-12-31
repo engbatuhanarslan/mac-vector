@@ -105,7 +105,7 @@ In **Transmit & Logging** (⌘5), choose ASC, BLF or CSV and select **Start Reco
 Stop measurement and open **Bus & Hardware Config**. Choose an available adapter and channel, match the bus bitrate, configure the data bitrate for CAN FD where supported, and bind the appropriate DBC. Interface availability depends on the adapter and its installed driver.
 
 - **Listen Only** blocks transmission on supported PCAN and virtual channels. It also pauses the virtual simulator. A PCAN channel will fail to open if its driver cannot enable passive mode.
-- **Hardware transmission** requires confirmation. **TX accepted** means the driver accepted the write. It does not confirm that another device received the frame.
+- **Hardware transmission** requires confirmation. The engine accepts one confirmation for one send of that exact message, and it expires after two minutes. Editing the message or reconnecting the channel cancels it. **TX accepted** means the driver accepted the write. It does not confirm that another device received the frame.
 - **Reconnect** a disconnected PCAN channel after the adapter returns. Its previous transmit jobs stay stopped until you explicitly restart them.
 
 ### PEAK PCAN-USB driver on macOS (MacCAN PCBUSB)
@@ -171,6 +171,10 @@ backend/.venv/bin/python -m pytest backend/tests -q
 node --test frontend/tests/*.test.mjs electron/*.test.cjs
 npm --prefix frontend run build
 ```
+
+To work on the interface with live reload, run `npm run dev:backend` and `npm run dev:frontend` in two terminals and open `http://127.0.0.1:5173`.
+
+The engine only answers requests for a loopback address, and refuses requests from other websites. The desktop app also protects its engine with a token that changes at every launch, so other programs cannot use it. See [API access](docs/ARCHITECTURE.md#api-access) for the settings.
 
 See the [architecture and API guide](docs/ARCHITECTURE.md) for the Electron shell, Python engine, HTTP endpoints and live WebSocket stream.
 

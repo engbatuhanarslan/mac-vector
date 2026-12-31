@@ -252,6 +252,12 @@ export interface TransmitMessagePayload {
   signal_values?: Record<string, number | string>;
 }
 
+/** Mirrors TransmitConfirmation in backend/macvector/models.py. */
+export interface TransmitConfirmation {
+  confirmation_token: string;
+  expires_in_s: number;
+}
+
 export interface TransmitMessageDefinition {
   id: string;
   name: string;

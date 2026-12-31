@@ -619,6 +619,7 @@ def run_simulated_pcan_rx_load_check(
                 sample_dbc_dir=sample_dbc_dir,
                 recordings_dir=rec_dir,
                 auto_start_measurement=False,
+                allowed_hosts=("testserver",),  # The TestClient host name.
             )
 
             with TestClient(app) as client:

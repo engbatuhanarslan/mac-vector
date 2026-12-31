@@ -4,23 +4,27 @@ Design guarantees:
 - Zero external dependencies (Python standard library only, PyInstaller-safe on macOS arm64 & x64).
 - Pre-execution AST validator blocks non-allowlisted imports, dunder/frame attribute escapes,
   and unsafe builtin references/calls.
-- Execution runs in a daemon worker thread with restricted safe __builtins__ and sys.settrace
-  enforcing both wall-clock deadline and MAX_TRACE_STEPS so infinite loops terminate reliably.
-- Exposed ``mv`` facade is strictly read-only: NO CAN transmit, NO bus mutation, NO arbitrary
-  OS/filesystem/network access.
+- Scripts never execute in this process. ``worker.py`` runs them in a separate child process
+  that enters a deny-by-default macOS sandbox (no files, network, processes or signals) before
+  it receives any code. The AST checks and restricted builtins are a second layer, not the
+  boundary.
+- The child enforces the deadline and MAX_TRACE_STEPS; the parent kills it if it overruns.
+- Exposed ``mv`` facade is strictly read-only. The child can only request the methods listed in
+  ``_ScriptSession``: NO CAN transmit, NO bus mutation, NO arbitrary OS/filesystem/network access.
 """
 
 from __future__ import annotations
 
 import ast
 import copy
-import importlib
+import json
+import math
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
-import traceback
 from typing import Any, Callable, Iterator
 
 SAFE_STDLIB_MODULES: frozenset[str] = frozenset(
@@ -84,6 +88,9 @@ BLOCKED_ATTRIBUTES: frozenset[str] = frozenset(
 
 ALLOWED_DUNDER_NAMES: frozenset[str] = frozenset({"__name__"})
 
+# Documented namedtuple API; every other underscore-prefixed attribute is private.
+ALLOWED_PRIVATE_ATTRIBUTES: frozenset[str] = frozenset({"_asdict", "_fields", "_make", "_replace"})
+
 MIN_TIMEOUT_S = 0.5
 MAX_TIMEOUT_S = 15.0
 MAX_TRACE_STEPS = 2_000_000
@@ -97,6 +104,13 @@ MAX_SCRIPT_BYTES = 128 * 1024
 MAX_SCRIPTS = 100
 SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.py$")
 _SCRIPT_FILENAME = "<macvector_script>"
+
+# Limits of the JSON-lines channel between this process and the sandboxed child.
+MAX_SCRIPT_MESSAGE_BYTES = 1024 * 1024
+LOG_BATCH_FRAMES = 500
+MAX_OPEN_LOG_ITERATORS = 16
+SANDBOX_START_TIMEOUT_S = 15.0
+SANDBOX_KILL_GRACE_S = 0.35
 
 
 BUILTIN_TEMPLATES: tuple[dict[str, str], ...] = (
@@ -229,10 +243,6 @@ else:
 )
 
 
-class _ScriptTimeoutError(BaseException):
-    """Internal exception raised by sys.settrace when deadline or step budget is exceeded."""
-
-
 def validate_script_name(name: str) -> str:
     """Validate script basename strictly to prevent path traversal."""
     if not isinstance(name, str) or not SCRIPT_NAME_RE.match(name):
@@ -320,7 +330,9 @@ def validate_script(code: str) -> dict[str, Any]:
                 elif alias.name.startswith("_"):
                     _add(node, f"Importing private/dunder symbol '{alias.name}' is blocked.")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") or node.attr in BLOCKED_ATTRIBUTES:
+            if (
+                node.attr.startswith("_") and node.attr not in ALLOWED_PRIVATE_ATTRIBUTES
+            ) or node.attr in BLOCKED_ATTRIBUTES:
                 _add(node, f"Access to attribute '{node.attr}' is blocked by sandbox policy.")
         elif isinstance(node, ast.Name):
             if node.id in BLOCKED_BUILTINS:
@@ -353,6 +365,7 @@ class ReadOnlyScriptContext:
         "_log_fn",
         "_metric_fn",
         "_alert_fn",
+        "_cancelled",
     )
 
     def __init__(
@@ -364,8 +377,11 @@ class ReadOnlyScriptContext:
         iter_log: Callable[[str, str | None, int], Iterator[dict[str, Any]]],
         decode_frame: Callable[[str, int, str | bytes | bytearray, bool], dict[str, Any]],
         selected_log: str | None = None,
+        cancelled: threading.Event | None = None,
     ) -> None:
         self.selected_log = selected_log
+        # Set at the deadline so a long log scan stops in this process as well.
+        self._cancelled = cancelled or threading.Event()
         self._list_channels = list_channels
         self._get_statistics = get_statistics
         self._list_logs = list_logs
@@ -432,103 +448,223 @@ class ReadOnlyScriptContext:
         self._alert_fn(severity, message)
 
 
-def _make_safe_import() -> Callable[..., Any]:
-    def _safe_import(
-        name: str,
-        globals_: dict[str, Any] | None = None,
-        locals_: dict[str, Any] | None = None,
-        fromlist: tuple[str, ...] = (),
-        level: int = 0,
-    ) -> Any:
-        if level != 0:
-            raise ImportError("Relative imports are blocked by sandbox policy")
-        if name not in SAFE_STDLIB_MODULES:
-            raise ImportError(f"Module '{name}' is blocked by sandbox policy")
-        if fromlist:
-            for item in fromlist:
-                if item == "*" or str(item).startswith("_"):
-                    raise ImportError(f"Importing '{item}' from '{name}' is blocked by sandbox policy")
-        return importlib.import_module(name)
+class _ScriptOutput:
+    """Bounded collectors for everything a script reports."""
 
-    return _safe_import
+    def __init__(self) -> None:
+        self.stdout_chunks: list[str] = []
+        self.stdout_bytes = 0
+        self.truncated = False
+        self.metrics: list[dict[str, Any]] = []
+        self.alerts: list[dict[str, str]] = []
 
+    def append_stdout(self, raw: str) -> None:
+        if self.truncated:
+            return
+        encoded = raw.encode("utf-8", errors="replace")
+        remaining = MAX_STDOUT_BYTES - self.stdout_bytes
+        if len(encoded) > remaining:
+            encoded = encoded[:remaining]
+            self.truncated = True
+        self.stdout_chunks.append(encoded.decode("utf-8", errors="ignore"))
+        self.stdout_bytes += len(encoded)
 
-def _build_safe_builtins(log_fn: Callable[[Any], None]) -> dict[str, Any]:
-    def _safe_print(*args: Any, sep: str = " ", end: str = "\n", **_kwargs: Any) -> None:
-        text = sep.join(str(a) for a in args) + end
-        log_fn(text)
+    def log(self, message: Any) -> None:
+        text = str(message)
+        self.append_stdout(text if text.endswith("\n") else text + "\n")
 
-    return {
-        "__import__": _make_safe_import(),
-        "abs": abs,
-        "all": all,
-        "any": any,
-        "ascii": ascii,
-        "bin": bin,
-        "bool": bool,
-        "bytearray": bytearray,
-        "bytes": bytes,
-        "callable": callable,
-        "chr": chr,
-        "complex": complex,
-        "dict": dict,
-        "divmod": divmod,
-        "enumerate": enumerate,
-        "filter": filter,
-        "float": float,
-        "format": format,
-        "frozenset": frozenset,
-        "hash": hash,
-        "hex": hex,
-        "int": int,
-        "isinstance": isinstance,
-        "issubclass": issubclass,
-        "iter": iter,
-        "len": len,
-        "list": list,
-        "map": map,
-        "max": max,
-        "min": min,
-        "next": next,
-        "oct": oct,
-        "ord": ord,
-        "pow": pow,
-        "print": _safe_print,
-        "range": range,
-        "repr": repr,
-        "reversed": reversed,
-        "round": round,
-        "set": set,
-        "slice": slice,
-        "sorted": sorted,
-        "str": str,
-        "sum": sum,
-        "tuple": tuple,
-        "zip": zip,
-        # Standard exception types for normal error handling
-        "Exception": Exception,
-        "ValueError": ValueError,
-        "TypeError": TypeError,
-        "KeyError": KeyError,
-        "IndexError": IndexError,
-        "ZeroDivisionError": ZeroDivisionError,
-        "RuntimeError": RuntimeError,
-        "StopIteration": StopIteration,
-        "AssertionError": AssertionError,
-        "AttributeError": AttributeError,
-        "LookupError": LookupError,
-        "ArithmeticError": ArithmeticError,
-        "OverflowError": OverflowError,
-        "FileNotFoundError": FileNotFoundError,
-    }
+    def metric(self, name: str, value: Any, unit: str = "") -> None:
+        clean_name = str(name).strip()
+        if not clean_name:
+            raise ValueError("Metric name must be a non-empty string")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float, str))
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
+            value = str(value)
+        if len(self.metrics) < MAX_METRICS:
+            self.metrics.append({"name": clean_name, "value": value, "unit": str(unit or "")})
+
+    def alert(self, severity: str, message: str) -> None:
+        sev = str(severity).strip().lower()
+        if sev == "warning":
+            sev = "warn"
+        if sev not in ("info", "warn", "error"):
+            raise ValueError("Alert severity must be 'info', 'warn', or 'error'")
+        clean_msg = str(message).strip()
+        if not clean_msg:
+            raise ValueError("Alert message must be a non-empty string")
+        if len(self.alerts) < MAX_ALERTS:
+            self.alerts.append({"severity": sev, "message": clean_msg})
 
 
-def _extract_script_error_line(tb: Any) -> int | None:
-    line: int | None = None
-    for frame_summary in traceback.extract_tb(tb):
-        if frame_summary.filename == _SCRIPT_FILENAME:
-            line = frame_summary.lineno
-    return line
+class _ScriptSession:
+    """Serve one sandboxed child. Only the methods in ``_methods`` can be requested."""
+
+    def __init__(self, context: ReadOnlyScriptContext, output: _ScriptOutput) -> None:
+        self._context = context
+        self._iterators: dict[int, Iterator[dict[str, Any]]] = {}
+        self._next_iterator = 1
+        self._methods: dict[str, Callable[..., Any]] = {
+            "list_channels": context.list_channels,
+            "get_statistics": context.get_statistics,
+            "list_logs": context.list_logs,
+            "decode_frame": context.decode_frame,
+            "iter_open": self._iter_open,
+            "iter_next": self._iter_next,
+            "iter_close": self._iter_close,
+            "log": context.log,
+            "emit_metric": context.emit_metric,
+            "emit_alert": context.emit_alert,
+            "print": output.append_stdout,
+        }
+
+    def _iter_open(self, filename: str, channel: str | None, limit: int) -> int:
+        if len(self._iterators) >= MAX_OPEN_LOG_ITERATORS:
+            raise RuntimeError(f"A script can read at most {MAX_OPEN_LOG_ITERATORS} logs at once")
+        iterator_id = self._next_iterator
+        self._next_iterator += 1
+        self._iterators[iterator_id] = self._context.iter_log(filename, channel, limit)
+        return iterator_id
+
+    def _iter_next(self, iterator_id: int) -> list[dict[str, Any]]:
+        iterator = self._iterators[iterator_id]
+        batch: list[dict[str, Any]] = []
+        for frame in iterator:
+            batch.append(frame)
+            if len(batch) >= LOG_BATCH_FRAMES:
+                break
+        return batch
+
+    def _iter_close(self, iterator_id: int) -> None:
+        iterator = self._iterators.pop(iterator_id, None)
+        if iterator is not None and hasattr(iterator, "close"):
+            iterator.close()
+
+    def close(self) -> None:
+        for iterator_id in list(self._iterators):
+            self._iter_close(iterator_id)
+
+    def handle(self, message: dict[str, Any]) -> dict[str, Any]:
+        try:
+            method = self._methods.get(message.get("call"))
+            if method is None:
+                raise PermissionError("Method is not available to scripts")
+            return {"result": method(*message.get("args", []))}
+        except Exception as exc:
+            text = str(exc.args[0]) if len(exc.args) == 1 else str(exc)
+            return {"error": type(exc).__name__, "message": text}
+
+
+def _worker_command() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--script-worker"]
+    package_root = str(Path(__file__).resolve().parents[2])
+    bootstrap = (
+        f"import sys; sys.path.insert(0, {package_root!r}); "
+        "from macvector.automation.worker import main; sys.exit(main())"
+    )
+    return [sys.executable, "-I", "-S", "-c", bootstrap]
+
+
+def _run_in_child(
+    code: str,
+    mv_context: ReadOnlyScriptContext,
+    output: _ScriptOutput,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Run validated code in a sandboxed child and return its final status."""
+    start_mono = time.monotonic()
+
+    def _result(status: str, error: str | None = None, line: int | None = None) -> dict[str, Any]:
+        return {
+            "status": status,
+            "error": error,
+            "error_line": line,
+            "duration_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
+        }
+
+    try:
+        # The environment is empty on purpose: it can hold the API token and user secrets.
+        child = subprocess.Popen(
+            _worker_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={"LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"},
+            cwd="/",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return _result("runtime_error", f"Script sandbox could not start: {exc}")
+
+    assert child.stdin is not None and child.stdout is not None
+    expired = threading.Event()
+
+    def _expire() -> None:
+        expired.set()
+        mv_context._cancelled.set()
+        child.kill()
+
+    def _send(message: dict[str, Any]) -> None:
+        child.stdin.write(json.dumps(message, default=str).encode("ascii") + b"\n")
+        child.stdin.flush()
+
+    def _receive() -> dict[str, Any] | None:
+        line = child.stdout.readline(MAX_SCRIPT_MESSAGE_BYTES + 1)
+        if not line.endswith(b"\n"):
+            return None
+        message = json.loads(line)
+        return message if isinstance(message, dict) else None
+
+    session = _ScriptSession(mv_context, output)
+    watchdog = threading.Timer(SANDBOX_START_TIMEOUT_S, _expire)
+    watchdog.daemon = True
+    watchdog.start()
+    started = False
+    try:
+        hello = _receive()
+        if hello is None or hello.get("ready") is not True:
+            detail = (hello or {}).get("error") or "the sandbox process did not start"
+            return _result("runtime_error", f"Script sandbox could not start: {detail}")
+
+        watchdog.cancel()
+        started = True
+        start_mono = time.monotonic()
+        watchdog = threading.Timer(timeout_s + SANDBOX_KILL_GRACE_S, _expire)
+        watchdog.daemon = True
+        watchdog.start()
+        _send({"code": code, "timeout_s": timeout_s, "selected_log": mv_context.selected_log})
+        while (message := _receive()) is not None:
+            if "status" in message:
+                status = message["status"]
+                line = message.get("error_line")
+                if status == "ok":
+                    return _result("ok")
+                return _result(
+                    "timeout" if status == "timeout" else "runtime_error",
+                    str(message.get("error") or "Script failed"),
+                    line if isinstance(line, int) else None,
+                )
+            _send(session.handle(message))
+    except (OSError, ValueError):
+        pass  # A killed or misbehaving child is reported below.
+    finally:
+        watchdog.cancel()
+        mv_context._cancelled.set()
+        session.close()
+        child.kill()
+        child.wait()
+        child.stdout.close()
+        try:
+            child.stdin.close()
+        except OSError:
+            pass
+
+    if expired.is_set() and started:
+        return _result("timeout", f"Script timed out after {timeout_s:.1f}s.")
+    return _result("runtime_error", "Script process stopped unexpectedly.")
 
 
 def run_script(
@@ -536,7 +672,7 @@ def run_script(
     mv_context: ReadOnlyScriptContext,
     timeout_s: float = 5.0,
 ) -> dict[str, Any]:
-    """Validate and execute a read-only Python script inside the bounded sandbox."""
+    """Validate a read-only Python script and execute it in a sandboxed child process."""
     validation = validate_script(code)
     if not validation["valid"]:
         first = validation["errors"][0]
@@ -558,136 +694,20 @@ def run_script(
     except (TypeError, ValueError):
         clamped_timeout = 5.0
 
-    compiled = compile(code, _SCRIPT_FILENAME, "exec")
-
-    stdout_chunks: list[str] = []
-    stdout_bytes = 0
-    stdout_truncated = False
-    metrics: list[dict[str, Any]] = []
-    alerts: list[dict[str, str]] = []
-    collect_lock = threading.Lock()
-
-    def _append_stdout(raw: str) -> None:
-        nonlocal stdout_bytes, stdout_truncated
-        with collect_lock:
-            if stdout_truncated:
-                return
-            encoded = raw.encode("utf-8", errors="replace")
-            remaining = MAX_STDOUT_BYTES - stdout_bytes
-            if remaining <= 0:
-                stdout_truncated = True
-                return
-            if len(encoded) > remaining:
-                stdout_chunks.append(encoded[:remaining].decode("utf-8", errors="ignore"))
-                stdout_bytes = MAX_STDOUT_BYTES
-                stdout_truncated = True
-            else:
-                stdout_chunks.append(raw)
-                stdout_bytes += len(encoded)
-
-    def _log_fn(message: Any) -> None:
-        text = str(message)
-        if not text.endswith("\n"):
-            text += "\n"
-        _append_stdout(text)
-
-    def _metric_fn(name: str, value: Any, unit: str = "") -> None:
-        clean_name = str(name).strip()
-        if not clean_name:
-            raise ValueError("Metric name must be a non-empty string")
-        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-            clean_val: int | float | str = str(value)
-        else:
-            clean_val = value
-        with collect_lock:
-            if len(metrics) < MAX_METRICS:
-                metrics.append({"name": clean_name, "value": clean_val, "unit": str(unit or "")})
-
-    def _alert_fn(severity: str, message: str) -> None:
-        sev = str(severity).strip().lower()
-        if sev == "warning":
-            sev = "warn"
-        if sev not in ("info", "warn", "error"):
-            raise ValueError("Alert severity must be 'info', 'warn', or 'error'")
-        clean_msg = str(message).strip()
-        if not clean_msg:
-            raise ValueError("Alert message must be a non-empty string")
-        with collect_lock:
-            if len(alerts) < MAX_ALERTS:
-                alerts.append({"severity": sev, "message": clean_msg})
-
-    mv_context._bind_collectors(log_fn=_log_fn, metric_fn=_metric_fn, alert_fn=_alert_fn)
-
-    result_box: dict[str, Any] = {
-        "status": "ok",
-        "error": None,
-        "error_line": None,
-    }
-
-    start_mono = time.monotonic()
-    deadline = start_mono + clamped_timeout
-
-    def _worker() -> None:
-        steps = 0
-
-        def _trace(frame: Any, event: str, _arg: Any) -> Any:
-            nonlocal steps
-            steps += 1
-            if steps > MAX_TRACE_STEPS:
-                raise _ScriptTimeoutError(
-                    f"Script exceeded maximum execution step limit ({MAX_TRACE_STEPS:,} steps)."
-                )
-            if (steps & 0x3F) == 0 or event == "line":
-                if time.monotonic() >= deadline:
-                    raise _ScriptTimeoutError(
-                        f"Script timed out after {clamped_timeout:.1f}s."
-                    )
-            return _trace
-
-        safe_globals: dict[str, Any] = {
-            "__builtins__": _build_safe_builtins(_append_stdout),
-            "__name__": "__main__",
-            "mv": mv_context,
-        }
-
-        sys.settrace(_trace)
-        try:
-            exec(compiled, safe_globals, safe_globals)
-        except _ScriptTimeoutError as exc:
-            result_box["status"] = "timeout"
-            result_box["error"] = str(exc)
-            result_box["error_line"] = _extract_script_error_line(exc.__traceback__)
-        except BaseException as exc:
-            result_box["status"] = "runtime_error"
-            result_box["error"] = f"{exc.__class__.__name__}: {exc}"
-            result_box["error_line"] = _extract_script_error_line(exc.__traceback__)
-        finally:
-            sys.settrace(None)
-
-    thread = threading.Thread(target=_worker, name="MacVector-ScriptSandbox", daemon=True)
-    thread.start()
-    thread.join(timeout=clamped_timeout + 0.35)
-    duration_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
-
-    if thread.is_alive():
-        result_box["status"] = "timeout"
-        result_box["error"] = f"Script timed out after {clamped_timeout:.1f}s."
-
-    with collect_lock:
-        stdout_text = "".join(stdout_chunks)
-        truncated_flag = stdout_truncated
-        metrics_out = list(metrics)
-        alerts_out = list(alerts)
-
+    output = _ScriptOutput()
+    mv_context._bind_collectors(
+        log_fn=output.log, metric_fn=output.metric, alert_fn=output.alert
+    )
+    result = _run_in_child(code, mv_context, output, clamped_timeout)
     return {
-        "status": result_box["status"],
-        "duration_ms": duration_ms,
-        "stdout": stdout_text,
-        "truncated": truncated_flag,
-        "metrics": metrics_out,
-        "alerts": alerts_out,
-        "error": result_box["error"],
-        "error_line": result_box["error_line"],
+        "status": result["status"],
+        "duration_ms": result["duration_ms"],
+        "stdout": "".join(output.stdout_chunks),
+        "truncated": output.truncated,
+        "metrics": output.metrics,
+        "alerts": output.alerts,
+        "error": result["error"],
+        "error_line": result["error_line"],
         "diagnostics": [],
     }
 

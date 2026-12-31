@@ -45,6 +45,7 @@ from ..models import (
     LoggingPdfReportRequest,
     LoggingTriggerConfig,
     LoggingTriggerState,
+    TransmitConfirmation,
     TransmitJobInfo,
     TransmitPayload,
     TransmitRequest,
@@ -55,6 +56,7 @@ from ..project import EmbeddedDbc, Project
 from ..protocol_base import BusProtocolFamily, BusTransport, RawBusEvent
 from ..sim.traffic import AutomotiveTrafficSimulator
 from .monitor import LiveBusMonitor
+from .tx_confirmation import CONFIRMATION_TTL_S, UNCONFIRMED_INTERFACES, TxConfirmations
 
 
 def _format_ascii(data: bytes) -> str:
@@ -504,6 +506,7 @@ class WorkspaceSessionCoordinator:
         }
         self.tx_messages: dict[str, TxMessage] = {}
         self._tx_jobs: dict[str, _PeriodicTxTask] = {}
+        self._tx_confirmations = TxConfirmations()
         self.bus_monitor = LiveBusMonitor()
         self._status_poll_task: asyncio.Task[None] | None = None
         self._last_status_poll_ts: dict[str, float] = {}
@@ -660,6 +663,7 @@ class WorkspaceSessionCoordinator:
 
     async def stop_measurement(self) -> dict[str, Any]:
         self._measurement_gen += 1
+        self._tx_confirmations.clear()
         self.running = False
         if self._status_poll_task is not None:
             self._status_poll_task.cancel()
@@ -1463,6 +1467,7 @@ class WorkspaceSessionCoordinator:
         stats_snapshot = self.get_statistics_snapshot()
         channel_dbc_ids, dbc_snapshot = self.snapshot_compare_context()
         logger_ref = self.logger
+        cancelled = threading.Event()
 
         def _list_channels() -> list[dict[str, Any]]:
             return channels_list
@@ -1480,6 +1485,8 @@ class WorkspaceSessionCoordinator:
             if cap == 0:
                 return
             for frame in BusSessionLogger.iter_log_frames(path):
+                if cancelled.is_set():
+                    break
                 frame_ch = str(frame.get("channel") or "CAN1")
                 if channel is not None and frame_ch != channel:
                     continue
@@ -1554,6 +1561,7 @@ class WorkspaceSessionCoordinator:
             iter_log=_iter_log,
             decode_frame=_decode_frame,
             selected_log=selected,
+            cancelled=cancelled,
         )
 
     def run_automation_script(
@@ -1717,12 +1725,72 @@ class WorkspaceSessionCoordinator:
         self._tx_jobs.pop(message_id, None)
         del self.tx_messages[message_id]
 
-    async def start_tx_message(self, message_id: str) -> TransmitJobInfo:
+    @staticmethod
+    def _saved_tx_request(row: TxMessage, confirmation_token: str | None = None) -> TransmitRequest:
+        return TransmitRequest(
+            job_id=row.id,
+            confirmation_token=confirmation_token,
+            **row.model_dump(exclude={"id", "name"}),
+        )
+
+    async def start_tx_message(
+        self, message_id: str, confirmation_token: str | None = None
+    ) -> TransmitJobInfo:
         row = self._editable_message(message_id)
         if not self.running:
             raise RuntimeError("Start measurement before sending a saved message.")
-        request = TransmitRequest(job_id=row.id, **row.model_dump(exclude={"id", "name"}))
-        return await self.transmit(request, saved=row)
+        return await self.transmit(self._saved_tx_request(row, confirmation_token), saved=row)
+
+    @staticmethod
+    def _tx_action(
+        cfg: ChannelConfig,
+        req: TransmitPayload,
+        payload: bytes,
+        is_extended: bool,
+        is_fd: bool,
+        saved_id: str | None,
+    ) -> tuple[Any, ...]:
+        """Everything a physical confirmation covers. A change to any part needs a new one."""
+        return (
+            saved_id,
+            cfg.id,
+            cfg.interface,
+            cfg.hardware_channel,
+            cfg.bitrate,
+            cfg.fd,
+            cfg.data_bitrate,
+            req.arbitration_id,
+            is_extended,
+            is_fd,
+            payload,
+            req.period_ms if req.periodic else None,
+        )
+
+    def confirm_tx_message(self, message_id: str) -> TransmitConfirmation:
+        row = self._editable_message(message_id)
+        return self.confirm_transmit(self._saved_tx_request(row), saved_id=row.id)
+
+    def confirm_transmit(
+        self, req: TransmitPayload, *, saved_id: str | None = None
+    ) -> TransmitConfirmation:
+        """Record the user's confirmation of one physical send. Nothing is transmitted here."""
+        payload, _msg_name, is_extended, is_fd = self.prepare_tx(req)
+        cfg = self.channels[req.channel]
+        if cfg.interface in UNCONFIRMED_INTERFACES:
+            raise ValueError(f"Channel '{req.channel}' is not a physical bus")
+        if not cfg.enabled:
+            raise ValueError(f"Channel '{req.channel}' is disabled")
+        if cfg.listen_only:
+            raise RuntimeError(
+                f"Channel '{req.channel}' is in listen-only mode; transmit is disabled"
+            )
+        transport = self._transports.get(req.channel)
+        if not self.running or transport is None:
+            raise RuntimeError(f"Channel '{req.channel}' is not connected")
+        token = self._tx_confirmations.issue(
+            transport, self._tx_action(cfg, req, payload, is_extended, is_fd, saved_id)
+        )
+        return TransmitConfirmation(confirmation_token=token, expires_in_s=CONFIRMATION_TTL_S)
 
     async def transmit(self, req: TransmitRequest, *, saved: TxMessage | None = None) -> TransmitJobInfo:
         """Start a validated send. A saved message owns its job identifier."""
@@ -1787,6 +1855,14 @@ class WorkspaceSessionCoordinator:
                 if (other.active and other.job_id != job_id and other.channel == req.channel
                         and other.arbitration_id == req.arbitration_id and other.is_extended == is_extended):
                     raise ValueError("A cyclic message with this channel, ID and format is already active.")
+        if cfg.interface not in UNCONFIRMED_INTERFACES:
+            self._tx_confirmations.consume(
+                req.confirmation_token,
+                transport,
+                self._tx_action(
+                    cfg, req, payload, is_extended, is_fd, saved.id if saved else None
+                ),
+            )
         if job_id in self._tx_jobs:
             if saved is None:
                 await self.stop_transmit_job(job_id)

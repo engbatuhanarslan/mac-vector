@@ -284,6 +284,7 @@ def run_simulated_rx_smoke(
                 sample_dbc_dir=sample_dbc_dir,
                 recordings_dir=rec_dir,
                 auto_start_measurement=False,
+                allowed_hosts=("testserver",),  # The TestClient host name.
             )
 
             with TestClient(app) as client:

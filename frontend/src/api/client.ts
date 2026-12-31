@@ -20,6 +20,7 @@ import type {
   TrafficAnalysisResponse,
   ScriptRunResponse,
   ScriptValidateResponse,
+  TransmitConfirmation,
   TransmitJobInfo,
   TransmitMessageDefinition,
   TransmitMessagePayload,
@@ -144,11 +145,24 @@ export const api = {
     apiJson<{ removed: boolean }>(`/api/transmit/messages/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  startTxMessage: (id: string) =>
-    apiJson<TransmitJobInfo>(`/api/transmit/messages/${encodeURIComponent(id)}/start`, {
+  /** Records the user's confirmation of one physical send. Sends nothing. */
+  confirmTxMessage: (id: string) =>
+    apiJson<TransmitConfirmation>(`/api/transmit/messages/${encodeURIComponent(id)}/confirm`, {
       method: 'POST',
     }),
-  sendTransmit: (payload: TransmitMessagePayload & { job_id?: string }) =>
+  startTxMessage: (id: string, confirmationToken?: string) =>
+    apiJson<TransmitJobInfo>(`/api/transmit/messages/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmation_token: confirmationToken ?? null }),
+    }),
+  confirmTransmit: (payload: TransmitMessagePayload) =>
+    apiJson<TransmitConfirmation>('/api/transmit/confirm', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendTransmit: (
+    payload: TransmitMessagePayload & { job_id?: string; confirmation_token?: string }
+  ) =>
     apiJson<TransmitJobInfo>('/api/transmit/send', {
       method: 'POST',
       body: JSON.stringify(payload),

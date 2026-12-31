@@ -8,8 +8,16 @@ import os
 from pathlib import Path
 import sys
 
+if __name__ == "__main__" and sys.argv[1:] == ["--script-worker"]:
+    # The packaged engine starts itself as the sandboxed script process.
+    # Exit before the server is imported.
+    from macvector.automation.worker import main as script_worker_main
+
+    raise SystemExit(script_worker_main())
+
 import uvicorn
 
+from macvector.api.guard import TOKEN_ENV, is_loopback_host
 from macvector.api.server import create_app
 
 
@@ -28,6 +36,8 @@ def main() -> None:
     parser.add_argument("--recordings-dir", default=None)
     parser.add_argument("--static-dir", default=None)
     args = parser.parse_args()
+    if not is_loopback_host(args.host) and not os.environ.get(TOKEN_ENV):
+        parser.error(f"--host {args.host} is reachable from the network. Set {TOKEN_ENV} first.")
 
     root = _bundle_root()
     sample_dir = Path(args.sample_dbc_dir) if args.sample_dbc_dir else (root / "sample_dbc")
@@ -41,7 +51,7 @@ def main() -> None:
         static_dir=static_dir if static_dir.exists() else None,
         auto_start_measurement=args.autostart,
     )
-    uvicorn.run(fastapi_app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(fastapi_app, host=args.host, port=args.port, log_level="info", proxy_headers=False)
 
 
 if __name__ == "__main__":
