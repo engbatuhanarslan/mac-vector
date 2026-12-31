@@ -1,0 +1,64 @@
+.dock-resizer {
+  flex: 0 0 12px;
+  margin: -6px 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  cursor: row-resize;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+  z-index: 3;
+}
+.dock-resizer::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--border-default);
+}
+.dock-resizer-grip {
+  position: relative;
+  width: 44px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+}
+.dock-resizer:hover::before,
+.dock-resizer:focus-visible::before,
+.dock-resizer.active::before {
+  background: var(--accent-blue);
+}
+.dock-resizer:hover .dock-resizer-grip,
+.dock-resizer:focus-visible .dock-resizer-grip,
+.dock-resizer.active .dock-resizer-grip {
+  border-color: var(--accent-blue);
+  background: var(--accent-sky-dim);
+}
+.resizable-dock {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.resizable-dock > * {
+  flex-shrink: 0;
+}
+/* Tabs stay reachable while the content below them scrolls. */
+.resizable-dock-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 0 2px;
+  background: var(--bg-canvas);
+}
