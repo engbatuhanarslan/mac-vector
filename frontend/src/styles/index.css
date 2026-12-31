@@ -2462,7 +2462,7 @@ body,
 .oscilloscope-canvas-wrap {
   position: relative;
   flex: 1;
-  min-height: 240px;
+  min-height: 160px;
   background: var(--bg-scope);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);

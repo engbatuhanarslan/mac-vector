@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ChannelConfig,
   DbcDetail,
@@ -55,6 +55,28 @@ import { GraphicsSettingsPopover } from './GraphicsSettingsPopover';
 import { LogComparisonPanel } from './LogComparisonPanel';
 import { UdsLogViewerPanel } from './UdsLogViewerPanel';
 import { RecordingTriggerControl } from './RecordingTriggerControl';
+import { ResizableDock } from './ResizableDock';
+import {
+  drawCursorValueTags,
+  drawDeltaTimeBadge,
+  drawHoverReadout,
+  drawRoundedRect,
+  laneAt,
+  type AnnotationTheme,
+  type DrawnLane,
+} from './plotAnnotations';
+import {
+  computeIntervalStats,
+  firstSampleAtOrAfter,
+  formatDeltaRate,
+  formatReading,
+  formatSignedReading,
+  loadMeasurePreferences,
+  nearestSampleTime,
+  saveMeasurePreferences,
+  traceValueAt,
+  type MeasurePreferences,
+} from '../utils/plotInspect';
 
 export interface PlottedSignalConfig {
   key: string; // e.g. "CAN1.VCU_DriveCommand.TorqueRequestNm"
@@ -130,30 +152,7 @@ const PAD_TOP = 26;
 const PAD_BOTTOM = 26;
 const LANE_GAP = 14;
 const MIN_LANE_HEIGHT = 124;
-
-// Time-ordered samples can share a timestamp. Keep the first match at the boundary.
-function firstSampleAtOrAfter(points: SignalSamplePoint[], t: number): number {
-  let lo = 0;
-  let hi = points.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (points[mid].t < t) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
-function interpolateAt(points: SignalSamplePoint[], t: number): number | null {
-  if (!points.length) return null;
-  if (t <= points[0].t) return points[0].v;
-  if (t >= points[points.length - 1].t) return points[points.length - 1].v;
-  const idx = Math.max(1, firstSampleAtOrAfter(points, t));
-  const p0 = points[idx - 1];
-  const p1 = points[idx];
-  const span = p1.t - p0.t;
-  if (span <= 1e-9) return p1.v;
-  return p0.v + ((t - p0.t) / span) * (p1.v - p0.v);
-}
+const SNAP_RADIUS_PX = 12;
 
 function getPlotHorizontalGeometry(width: number, layoutMode: PlotLayoutMode, hasRightAxis = false) {
   const padL = 68;
@@ -169,27 +168,6 @@ function formatAxisValue(v: number): string {
   if (abs >= 1) return v.toFixed(2);
   if (abs === 0) return '0';
   return v.toFixed(3);
-}
-
-function drawRoundedRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number
-) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h - r);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
-  ctx.closePath();
 }
 
 export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
@@ -417,6 +395,43 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     Y2: [0, 100],
   });
   const fitOnceTriggerRef = useRef<number>(0);
+
+  // Mouse readout. Kept in refs so that moving the mouse repaints the canvas without a React render.
+  const hoverRef = useRef<{ x: number; y: number } | null>(null);
+  const drawnFrameRef = useRef<{ lanes: DrawnLane[]; tMin: number }>({ lanes: [], tMin: 0 });
+  const repaintPausedRef = useRef<() => void>(() => {});
+  const [measurePrefs, setMeasurePrefs] = useState<MeasurePreferences>(loadMeasurePreferences);
+  const updateMeasurePrefs = (patch: Partial<MeasurePreferences>) => {
+    const next = { ...measurePrefs, ...patch };
+    setMeasurePrefs(next);
+    saveMeasurePreferences(next);
+  };
+
+  // Samples keep arriving while the chart is paused. Measure on a copy, so that moving a cursor
+  // does not shift the chart and old samples do not roll out of the live buffers.
+  const pausedBuffers = useMemo(() => {
+    void bufferSessionEpoch;
+    if (!paused) return null;
+    const copy = new Map(Array.from(signalBuffersRef.current, ([key, pts]) => [key, pts.slice()]));
+    // The app can start paused, before any sample arrives. An empty copy would keep the chart empty.
+    return Array.from(copy.values()).some((pts) => pts.length > 0) ? copy : null;
+  }, [paused, bufferSessionEpoch, signalBuffersRef]);
+  const readPoints = useCallback(
+    (key: string): SignalSamplePoint[] =>
+      pausedBuffers?.get(key) ?? signalBuffersRef.current.get(key) ?? [],
+    [pausedBuffers, signalBuffersRef]
+  );
+  const readLatestTime = useCallback(
+    (sigs: PlottedSignalConfig[]): number => {
+      let latest = 0;
+      for (const s of sigs) {
+        const pts = pausedBuffers ? pausedBuffers.get(s.key) : signalBuffersRef.current.get(s.key);
+        if (pts && pts.length > 0) latest = Math.max(latest, pts[pts.length - 1].t);
+      }
+      return latest;
+    },
+    [pausedBuffers, signalBuffersRef]
+  );
   const [fitTick, setFitTick] = useState<number>(0);
 
   const updateSettings = (next: GraphicsDisplaySettings) => {
@@ -527,7 +542,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   // Calculate exact canvas height & per-lane vertical geometry so React & Canvas stay 100% synced
   const canvasLayout = useMemo(() => {
     const containerW = Math.max(300, wrapSize.width);
-    const containerH = Math.max(240, wrapSize.height);
+    const containerH = Math.max(160, wrapSize.height);
     let targetHeight = containerH;
 
     if (isMultiLaneMode && plotLanes.length > 0) {
@@ -674,7 +689,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       let lo = Infinity;
       let hi = -Infinity;
       for (const sig of sigs) {
-        const pts = signalBuffersRef.current.get(sig.key) || [];
+        const pts = readPoints(sig.key);
         for (let i = pts.length - 1; i >= 0; i--) {
           const p = pts[i];
           if (p.t < tMin) break;
@@ -833,7 +848,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       ctx.rect(x0 - 6, y0 - 6, w + 12, h + 12);
       ctx.clip();
       for (const m of markers) {
-        const val = interpolateAt(pts, m.t);
+        const val = traceValueAt(pts, m.t);
         if (val === null) continue;
         const y = y0 + (1 - (val - yMin) / ySpan) * h;
         if (y < y0 - 4 || y > y0 + h + 4) continue;
@@ -881,13 +896,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
           ctx.fillRect(0, 0, width, height);
 
           // Determine latest time across plotted signals
-          let maxT = 0;
-          for (const s of selectedSignals) {
-            const pts = signalBuffersRef.current.get(s.key);
-            if (pts && pts.length > 0) {
-              maxT = Math.max(maxT, pts[pts.length - 1].t);
-            }
-          }
+          let maxT = readLatestTime(selectedSignals);
           if (maxT <= 0) maxT = windowSec;
           const tMax = Math.max(windowSec, maxT) - panOffsetSec;
           const tMin = tMax - windowSec;
@@ -896,6 +905,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
           const tB = tMin + (cursorBPct / 100) * windowSec;
           const xA = padL + (cursorAPct / 100) * plotW;
           const xB = padL + (cursorBPct / 100) * plotW;
+
+          const drawnLanes: DrawnLane[] = [];
 
           const forceFitNow = fitOnceTriggerRef.current !== 0;
 
@@ -1015,12 +1026,15 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               }
 
               // Draw waveforms & cursor intersections inside this subplot
+              const drawnLane: DrawnLane = { y: laneY, h: laneH, traces: [] };
+              drawnLanes.push(drawnLane);
               for (const sig of lane.signals) {
-                const pts = signalBuffersRef.current.get(sig.key) || [];
+                const pts = readPoints(sig.key);
                 const [yMin, yMax] =
                   !isSingleSig && sig.axis === 'Y2' && y2Sigs.length > 0
                     ? [y2Min, y2Max]
                     : [y1Min, y1Max];
+                drawnLane.traces.push({ ...sig, points: pts, yMin, yMax });
                 drawPolyline(ctx, pts, sig.color, padL, laneY, plotW, laneH, tMin, tMax, yMin, yMax);
                 if (cursorsEnabled) {
                   drawCursorIntersections(
@@ -1049,7 +1063,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               ctx.font = '600 11px "JetBrains Mono", monospace';
 
               for (const sig of lane.signals) {
-                const pts = signalBuffersRef.current.get(sig.key) || [];
+                const pts = readPoints(sig.key);
                 const latestPt = pts.length > 0 ? pts[pts.length - 1] : null;
                 const latestText = latestPt
                   ? `${latestPt.v.toFixed(2)}${sig.unit ? ` ${sig.unit}` : ''}`
@@ -1134,9 +1148,12 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               }
             }
 
+            const drawnLane: DrawnLane = { y: PAD_TOP, h: totalPlotH, traces: [] };
+            drawnLanes.push(drawnLane);
             for (const sig of visibleSignals) {
-              const pts = signalBuffersRef.current.get(sig.key) || [];
+              const pts = readPoints(sig.key);
               const [yMin, yMax] = sig.axis === 'Y1' ? [y1Min, y1Max] : [y2Min, y2Max];
+              drawnLane.traces.push({ ...sig, points: pts, yMin, yMax });
               drawPolyline(
                 ctx,
                 pts,
@@ -1171,6 +1188,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             }
           }
 
+          drawnFrameRef.current = { lanes: drawnLanes, tMin };
+
           if (forceFitNow) {
             fitOnceTriggerRef.current = 0;
           }
@@ -1191,6 +1210,14 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
           // =================================================================
           // SYNCHRONIZED DRAGGABLE MEASUREMENT CURSORS A & B (Across All Lanes)
           // =================================================================
+          const viewTop = wrapRef.current?.scrollTop || 0;
+          const annotationTheme: AnnotationTheme = {
+            background: lightBg ? 'rgba(255, 255, 255, 0.95)' : 'rgba(12, 16, 23, 0.94)',
+            text: lightBg ? '#0f172a' : '#e2e8f0',
+            mutedText: axisLabelColor,
+            border: laneBorderColor,
+            canvasBg: settings.canvasBgColor,
+          };
           if (cursorsEnabled) {
             const bandLeft = Math.min(xA, xB);
             const bandW = Math.abs(xB - xA);
@@ -1216,7 +1243,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               const handleW = 24;
               const handleH = 18;
               const hx = Math.max(padL - 8, Math.min(padL + plotW - handleW + 8, x - handleW / 2));
-              const hy = 4;
+              const hy = viewTop + 4; // stay visible while stacked plots are scrolled
 
               drawRoundedRect(ctx, hx, hy, handleW, handleH, 4);
               ctx.fillStyle = color;
@@ -1236,6 +1263,45 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
             drawCursor('A', xA, settings.cursorAColor);
             drawCursor('B', xB, settings.cursorBColor);
+
+            drawCursorValueTags(ctx, {
+              lanes: drawnLanes,
+              xA,
+              xB,
+              tA,
+              tB,
+              padL,
+              plotW,
+              theme: annotationTheme,
+            });
+            drawDeltaTimeBadge(ctx, {
+              xA,
+              xB,
+              dt: tB - tA,
+              top: viewTop + 4,
+              padL,
+              plotW,
+              theme: annotationTheme,
+            });
+          }
+
+          const hover = hoverRef.current;
+          if (measurePrefs.hoverValues && hover && hover.x >= padL && hover.x <= padL + plotW) {
+            drawHoverReadout(ctx, {
+              lanes: drawnLanes,
+              x: hover.x,
+              y: hover.y,
+              t: tMin + ((hover.x - padL) / plotW) * windowSec,
+              tA: cursorsEnabled ? tA : null,
+              tB: cursorsEnabled ? tB : null,
+              plotTop: PAD_TOP,
+              plotH: totalPlotH,
+              viewTop,
+              viewH: wrapSize.height,
+              padL,
+              plotW,
+              theme: annotationTheme,
+            });
           }
 
           ctx.restore();
@@ -1247,6 +1313,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     };
 
     rafId = window.requestAnimationFrame(render);
+    repaintPausedRef.current = () => {
+      if (!paused) return; // the live loop repaints anyway
+      window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(render);
+    };
     return () => window.cancelAnimationFrame(rafId);
   }, [
     selectedSignals,
@@ -1254,7 +1325,10 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     plotLanes,
     isMultiLaneMode,
     canvasLayout,
-    signalBuffersRef,
+    wrapSize.height,
+    readPoints,
+    readLatestTime,
+    measurePrefs.hoverValues,
     windowSec,
     panOffsetSec,
     paused,
@@ -1269,13 +1343,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   // Compute semantic cursor delta measurements & current chart window bounds
   const cursorMetrics = useMemo(() => {
     void readoutTick;
-    let maxT = 0;
-    for (const s of selectedSignals) {
-      const pts = signalBuffersRef.current.get(s.key);
-      if (pts && pts.length > 0) {
-        maxT = Math.max(maxT, pts[pts.length - 1].t);
-      }
-    }
+    let maxT = readLatestTime(selectedSignals);
     if (maxT <= 0) maxT = windowSec;
     const tMax = Math.max(windowSec, maxT) - panOffsetSec;
     const tMin = tMax - windowSec;
@@ -1284,9 +1352,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     const dt = tB - tA;
 
     const rows = selectedSignals.map((sig, idx) => {
-      const pts = signalBuffersRef.current.get(sig.key) || [];
-      const valA = interpolateAt(pts, tA);
-      const valB = interpolateAt(pts, tB);
+      const pts = readPoints(sig.key);
+      const valA = traceValueAt(pts, tA);
+      const valB = traceValueAt(pts, tB);
       const dy = valA !== null && valB !== null ? valB - valA : null;
       const latestVal = pts.length > 0 ? pts[pts.length - 1].v : null;
       return {
@@ -1296,11 +1364,12 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
         valA,
         valB,
         dy,
+        stats: computeIntervalStats(pts, tA, tB),
       };
     });
 
     return { tMin, tMax, tA, tB, dt, rows };
-  }, [selectedSignals, signalBuffersRef, windowSec, panOffsetSec, cursorAPct, cursorBPct, readoutTick]);
+  }, [selectedSignals, readPoints, readLatestTime, windowSec, panOffsetSec, cursorAPct, cursorBPct, readoutTick]);
 
   // Feature 7: Signal Watch Table (current, min, max, mean, units, sample scope, reset)
   const watchRows = useMemo(() => {
@@ -1401,7 +1470,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   );
 
   // Pointer interaction helpers for smooth direct dragging of BOTH Cursor A and Cursor B
-  const computePctFromClientX = (clientX: number, rect: DOMRect) => {
+  const computePctFromPointer = (clientX: number, clientY: number, rect: DOMRect) => {
     const { padL, plotW } = getPlotHorizontalGeometry(
       rect.width,
       settings.layoutMode,
@@ -1409,7 +1478,27 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     );
     const rawPct = ((clientX - rect.left - padL) / plotW) * 100;
     const clamped = Math.max(0, Math.min(100, rawPct));
+
+    // Snapping needs a still chart: on a moving one the samples leave the cursor immediately.
+    if (paused && measurePrefs.snapToSamples) {
+      const { lanes, tMin } = drawnFrameRef.current;
+      const traces = laneAt(lanes, clientY - rect.top)?.traces ?? [];
+      const t = nearestSampleTime(
+        traces.map((trace) => trace.points),
+        tMin + (clamped / 100) * windowSec
+      );
+      if (t !== null) {
+        const snapped = ((t - tMin) / windowSec) * 100;
+        const distancePx = (Math.abs(snapped - clamped) / 100) * plotW;
+        if (snapped >= 0 && snapped <= 100 && distancePx <= SNAP_RADIUS_PX) return snapped;
+      }
+    }
     return Math.round(clamped * 10) / 10;
+  };
+
+  const setHover = (next: { x: number; y: number } | null) => {
+    hoverRef.current = next;
+    repaintPausedRef.current();
   };
 
   const hitTestCursor = (clientX: number, rect: DOMRect): 'A' | 'B' | null => {
@@ -1434,7 +1523,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const pct = computePctFromClientX(e.clientX, rect);
+    const pct = computePctFromPointer(e.clientX, e.clientY, rect);
     setCursorsEnabled(true);
 
     const directHit = hitTestCursor(e.clientX, rect);
@@ -1449,6 +1538,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
     draggingCursorRef.current = target;
     hoveredCursorRef.current = target;
+    setHover(null); // the A/B tags show the values during a drag
     setCanvasCursor('grabbing');
     e.currentTarget.setPointerCapture(e.pointerId);
 
@@ -1462,7 +1552,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     if (draggingCursorRef.current) {
-      const pct = computePctFromClientX(e.clientX, rect);
+      const pct = computePctFromPointer(e.clientX, e.clientY, rect);
       if (draggingCursorRef.current === 'A') {
         setCursorAPct(pct);
       } else {
@@ -1473,6 +1563,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
     const hit = hitTestCursor(e.clientX, rect);
     hoveredCursorRef.current = hit;
+    setHover({ x: e.clientX - rect.left, y: e.clientY - rect.top });
     setCanvasCursor(hit ? 'ew-resize' : 'crosshair');
   };
 
@@ -1492,6 +1583,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const handleCanvasPointerLeave = () => {
     if (!draggingCursorRef.current) {
       hoveredCursorRef.current = null;
+      setHover(null);
       setCanvasCursor('crosshair');
     }
   };
@@ -1744,6 +1836,16 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             onClick={() => setCursorsEnabled((p) => !p)}
           >
             Cursors A/B
+          </button>
+          <button
+            id="btn-graphics-hover-values"
+            type="button"
+            className={`btn btn-xs ${measurePrefs.hoverValues ? 'btn-primary' : ''}`}
+            aria-pressed={measurePrefs.hoverValues}
+            onClick={() => updateMeasurePrefs({ hoverValues: !measurePrefs.hoverValues })}
+            title="Show signal values at the mouse position on the chart"
+          >
+            Hover Values
           </button>
 
           <button
@@ -2485,6 +2587,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             ref={wrapRef}
             className="oscilloscope-canvas-wrap"
             style={{ background: settings.canvasBgColor }}
+            onScroll={() => repaintPausedRef.current()}
             onWheel={(e) => {
               const canScrollVertically =
                 wrapRef.current && wrapRef.current.scrollHeight > wrapRef.current.clientHeight + 2;
@@ -2627,31 +2730,12 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
           </div>
 
           {/* Graphics Workspace Inspector Dock: Signal Watch, Cursors A/B, Limit Alarms, Math Signals, Trigger, Log Compare */}
-          <div
-            role="region"
-            aria-label="Graphics Signal Analysis Dock"
-            style={{
-              background: 'var(--bg-canvas)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-sm)',
-              padding: '8px 10px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px',
-              maxHeight: inspectorTab === 'compare' || inspectorTab === 'uds' ? '440px' : '270px',
-              overflowY: 'auto',
-              flexShrink: 0,
-            }}
+          <ResizableDock
+            ariaLabel="Graphics Signal Analysis Dock"
+            storageKey="macvector.graphicsDockHeight.v1"
+            defaultMaxHeight={inspectorTab === 'compare' || inspectorTab === 'uds' ? 440 : 270}
           >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px',
-                flexWrap: 'wrap',
-              }}
-            >
+            <div className="resizable-dock-header">
               <div className="segmented-toggle" role="tablist" aria-label="Signal Analysis Tools">
                 <button
                   id="tab-graphics-watch"
@@ -2903,6 +2987,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                         {cursorMetrics.dt.toFixed(3)} s ({(cursorMetrics.dt * 1000).toFixed(1)} ms)
                       </strong>
                     </span>
+                    <span title="Frequency if A and B mark one period">
+                      1/Δt: <strong>{formatDeltaRate(cursorMetrics.dt) ?? '—'}</strong>
+                    </span>
                     <span className="text-muted-xs" style={{ fontFamily: 'var(--font-sans)' }}>
                       Drag A / B handles on graph · Shift+Click for B
                     </span>
@@ -2921,7 +3008,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                         step={0.5}
                         className="input mono"
                         style={{ width: '64px', padding: '2px 6px' }}
-                        value={cursorAPct}
+                        value={Math.round(cursorAPct * 10) / 10}
                         onChange={(e) =>
                           setCursorAPct(Math.max(0, Math.min(100, Number(e.target.value))))
                         }
@@ -2939,11 +3026,24 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                         step={0.5}
                         className="input mono"
                         style={{ width: '64px', padding: '2px 6px' }}
-                        value={cursorBPct}
+                        value={Math.round(cursorBPct * 10) / 10}
                         onChange={(e) =>
                           setCursorBPct(Math.max(0, Math.min(100, Number(e.target.value))))
                         }
                       />
+                    </label>
+                    <label
+                      className="text-xs"
+                      style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}
+                      title="While paused, a dragged cursor jumps to the nearest recorded sample"
+                    >
+                      <input
+                        id="chk-cursors-snap"
+                        type="checkbox"
+                        checked={measurePrefs.snapToSamples}
+                        onChange={(e) => updateMeasurePrefs({ snapToSamples: e.target.checked })}
+                      />
+                      Snap to samples (paused)
                     </label>
                     <button
                       id="btn-cursors-reset"
@@ -2974,6 +3074,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                       <th>Value @ Cursor A</th>
                       <th>Value @ Cursor B</th>
                       <th>Delta (ΔY = B − A)</th>
+                      <th title="Lowest recorded sample between A and B">Min A–B</th>
+                      <th title="Highest recorded sample between A and B">Max A–B</th>
+                      <th title="Average of the recorded samples between A and B">Mean A–B</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -3003,15 +3106,18 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                               : r.axis}
                         </td>
                         <td className="mono">
-                          {r.valA !== null ? `${r.valA.toFixed(2)} ${r.unit}` : 'No sample'}
+                          {r.valA !== null ? formatReading(r.valA, r.unit) : 'No sample'}
                         </td>
                         <td className="mono">
-                          {r.valB !== null ? `${r.valB.toFixed(2)} ${r.unit}` : 'No sample'}
+                          {r.valB !== null ? formatReading(r.valB, r.unit) : 'No sample'}
                         </td>
                         <td className="mono" style={{ fontWeight: 600, color: 'var(--accent-emerald)' }}>
-                          {r.dy !== null
-                            ? `${r.dy >= 0 ? '+' : ''}${r.dy.toFixed(2)} ${r.unit}`
-                            : '—'}
+                          {formatSignedReading(r.dy, r.unit)}
+                        </td>
+                        <td className="mono">{formatReading(r.stats?.min ?? null, r.unit)}</td>
+                        <td className="mono">{formatReading(r.stats?.max ?? null, r.unit)}</td>
+                        <td className="mono" title={`${r.stats?.count ?? 0} samples`}>
+                          {formatReading(r.stats?.mean ?? null, r.unit)}
                         </td>
                       </tr>
                     ))}
@@ -3342,7 +3448,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
             {/* 7. Passive Offline UDS Log Viewer */}
             {inspectorTab === 'uds' && <UdsLogViewerPanel channels={channels} />}
-          </div>
+          </ResizableDock>
         </div>
       </div>
     </section>
