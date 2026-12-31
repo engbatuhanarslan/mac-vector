@@ -141,3 +141,83 @@ test('computeSeriesYBounds handles flat, varying, and empty series', () => {
   ]);
   assert.ok(varying && varying.min < 0 && varying.max > 100);
 });
+
+test('computeRecordingReviewDbcSignature detects every decoding/display field and stays stable on identical content', () => {
+  const baseSig = {
+    name: 'LateSig',
+    start_bit: 0,
+    length: 16,
+    byte_order: 'little_endian',
+    value_type: 'unsigned',
+    scale: 1,
+    offset: 0,
+    minimum: 0,
+    maximum: 65535,
+    unit: 'rpm',
+    receivers: ['ECU'],
+    is_multiplexer: false,
+    multiplexer_ids: null,
+    multiplexer_signal: null,
+    spn: null,
+    choices: null,
+    comment: '',
+  };
+  const makeInputs = (sigOverride = {}, chOverride = ['dbc_1']) => ({
+    dbcs: [{ dbc_id: 'dbc_1', message_count: 1, signal_count: 1 }],
+    dbcDetails: {
+      dbc_1: {
+        messages: [
+          {
+            frame_id: 1792,
+            is_extended: false,
+            name: 'LateMsg',
+            signals: [{ ...baseSig, ...sigOverride }],
+          },
+        ],
+      },
+    },
+    channels: { CAN1: { dbc_ids: chOverride } },
+  });
+
+  const base = makeInputs();
+  const baseHash = mod.computeRecordingReviewDbcSignature(base.dbcs, base.dbcDetails, base.channels);
+  const same = makeInputs();
+  assert.equal(
+    mod.computeRecordingReviewDbcSignature(same.dbcs, same.dbcDetails, same.channels),
+    baseHash
+  );
+
+  const mutations = [
+    { name: 'RenamedSig' },
+    { start_bit: 8 },
+    { length: 8 },
+    { byte_order: 'big_endian' },
+    { value_type: 'signed' },
+    { scale: 10 },
+    { offset: 5 },
+    { minimum: -10 },
+    { maximum: 1000 },
+    { unit: 'km/h' },
+    { is_multiplexer: true },
+    { multiplexer_ids: [1, 2] },
+    { multiplexer_signal: 'Mux' },
+    { spn: 190 },
+    { choices: { 0: 'Off', 1: 'On' } },
+  ];
+  for (const patch of mutations) {
+    const modInput = makeInputs(patch);
+    const nextHash = mod.computeRecordingReviewDbcSignature(
+      modInput.dbcs,
+      modInput.dbcDetails,
+      modInput.channels
+    );
+    assert.notEqual(nextHash, baseHash, `Expected signature change for ${JSON.stringify(patch)}`);
+  }
+
+  // Channel binding change
+  const rebound = makeInputs({}, ['dbc_2']);
+  assert.notEqual(
+    mod.computeRecordingReviewDbcSignature(rebound.dbcs, rebound.dbcDetails, rebound.channels),
+    baseHash
+  );
+});

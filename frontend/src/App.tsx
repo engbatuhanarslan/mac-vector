@@ -80,6 +80,7 @@ import {
 } from './utils/workspaceViews';
 import { type WorkspaceTab } from './components/TopToolbar';
 import { RecordingReviewPanel } from './components/RecordingReviewPanel';
+import { computeRecordingReviewDbcSignature } from './utils/recordingReview';
 import { PulseSidebar } from './components/PulseSidebar';
 import { PulseHeader } from './components/PulseHeader';
 import { PulseStatusRail } from './components/PulseStatusRail';
@@ -1600,6 +1601,11 @@ export const App: React.FC = () => {
     isCompactViewport,
   ]);
 
+  const recordingReviewDbcSignature = useMemo(
+    () => computeRecordingReviewDbcSignature(dbcs, dbcDetails, channels),
+    [dbcs, dbcDetails, channels]
+  );
+
   const visibleWorkspaceAlerts = useMemo(
     () =>
       Object.values(limitStates).filter((st) => st.breached || st.transientBreach),
@@ -2446,26 +2452,7 @@ export const App: React.FC = () => {
           >
             <RecordingReviewPanel
               isActive={activeTab === 'recording_review'}
-              dbcSignature={[
-                dbcs
-                  .map((d) => `${d.dbc_id}:${d.message_count}:${d.signal_count}`)
-                  .sort()
-                  .join(','),
-                Object.keys(dbcDetails)
-                  .sort()
-                  .map((id) => {
-                    const msgs = dbcDetails[id]?.messages ?? [];
-                    const sigHash = msgs
-                      .map((m) => `${m.frame_id}:${m.is_extended ? 1 : 0}:${m.name}:${m.signals.map((s) => `${s.name}@${s.start_bit}.${s.length}`).join('.')}`)
-                      .join(';');
-                    return `${id}[${sigHash}]`;
-                  })
-                  .join('|'),
-                Object.keys(channels)
-                  .sort()
-                  .map((ch) => `${ch}=${(channels[ch]?.dbc_ids ?? []).join(',')}`)
-                  .join(';'),
-              ].join('#')}
+              dbcSignature={recordingReviewDbcSignature}
             />
           </div>
         )}

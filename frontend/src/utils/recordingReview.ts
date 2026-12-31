@@ -1,5 +1,8 @@
 import type {
   CanFrameRecord,
+  ChannelConfig,
+  DbcDetail,
+  DbcSummary,
   RecordingReviewCursorValue,
   RecordingReviewSeries,
 } from '../types';
@@ -272,4 +275,71 @@ export function createSingleFlightFrameScheduler(
       return inFlight || pending !== null || debounceTimer !== null;
     },
   };
+}
+
+/**
+ * Pure signature helper for Recording Review catalog/decoding invalidation.
+ * Captures every DBCSignalSchema field that affects decoded values or display, plus channel bindings.
+ */
+export function computeRecordingReviewDbcSignature(
+  dbcs: ReadonlyArray<Pick<DbcSummary, 'dbc_id' | 'message_count' | 'signal_count'>>,
+  dbcDetails: Readonly<Record<string, Pick<DbcDetail, 'messages'>>>,
+  channels: Readonly<Record<string, Pick<ChannelConfig, 'dbc_ids'>>>
+): string {
+  const dbPart = [...dbcs]
+    .sort((a, b) => a.dbc_id.localeCompare(b.dbc_id))
+    .map((d) => `${d.dbc_id}:${d.message_count}:${d.signal_count}`)
+    .join(',');
+
+  const detailPart = Object.keys(dbcDetails)
+    .sort()
+    .map((id) => {
+      const msgs = [...(dbcDetails[id]?.messages ?? [])].sort((a, b) => {
+        if (a.frame_id !== b.frame_id) return a.frame_id - b.frame_id;
+        return Number(a.is_extended) - Number(b.is_extended);
+      });
+      const msgSig = msgs
+        .map((m) => {
+          const sigs = [...(m.signals ?? [])]
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((s) => {
+              const muxIds = s.multiplexer_ids ? [...s.multiplexer_ids].sort((x, y) => x - y).join('/') : '';
+              const choices = s.choices
+                ? Object.keys(s.choices)
+                    .sort((x, y) => Number(x) - Number(y))
+                    .map((k) => `${k}=${s.choices![Number(k)]}`)
+                    .join('~')
+                : '';
+              return [
+                s.name,
+                s.start_bit,
+                s.length,
+                s.byte_order,
+                s.value_type,
+                s.scale,
+                s.offset,
+                s.minimum ?? '',
+                s.maximum ?? '',
+                s.unit,
+                s.is_multiplexer ? 1 : 0,
+                muxIds,
+                s.multiplexer_signal ?? '',
+                s.spn ?? '',
+                choices,
+              ].join(':');
+            })
+            .join('|');
+          return `${m.frame_id}:${m.is_extended ? 1 : 0}:${m.name}[${sigs}]`;
+        })
+        .join(';');
+      return `${id}{${msgSig}}`;
+    })
+    .join('||');
+
+  const chPart = Object.keys(channels)
+    .sort()
+    .map((ch) => `${ch}=${(channels[ch]?.dbc_ids ?? []).join(',')}`)
+    .join(';');
+
+  return `${dbPart}#${detailPart}#${chPart}`;
 }
