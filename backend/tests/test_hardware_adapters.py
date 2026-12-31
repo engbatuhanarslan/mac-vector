@@ -9,9 +9,11 @@ never opens or transmits on physical CAN hardware.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 from pathlib import Path
 import re
+import socket
 import tomllib
 from types import SimpleNamespace
 from typing import Any
@@ -90,8 +92,43 @@ def test_pyproject_declares_required_adapter_packages() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fd", [False, True], ids=["classic", "fd"])
 async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
-    tmp_path: Path, fd: bool
+    tmp_path: Path, fd: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from can.interfaces.udp_multicast.bus import GeneralPurposeUdpMulticastBus
+
+    # Pin test multicast traffic to loopback (127.0.0.1) so hosts/CI runners
+    # without a default multicast route do not fail sendto() with EHOSTUNREACH.
+    orig_create_socket = GeneralPurposeUdpMulticastBus._create_socket
+
+    def _create_loopback_socket(
+        bus_self: GeneralPurposeUdpMulticastBus,
+        address_family: socket.AddressFamily,
+    ) -> socket.socket:
+        sock = orig_create_socket(bus_self, address_family)
+        if address_family == socket.AF_INET:
+            try:
+                loopback = socket.inet_aton("127.0.0.1")
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, loopback)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+                group_bin = socket.inet_aton(bus_self.group)
+                try:
+                    sock.setsockopt(
+                        socket.IPPROTO_IP,
+                        socket.IP_ADD_MEMBERSHIP,
+                        group_bin + loopback,
+                    )
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+            except Exception:
+                sock.close()
+                raise
+        return sock
+
+    monkeypatch.setattr(
+        GeneralPurposeUdpMulticastBus, "_create_socket", _create_loopback_socket
+    )
+
     coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
     coord.upsert_channel(
         ChannelConfig(
