@@ -306,39 +306,46 @@ def _classify_tx_error(exc: Exception, bus_status: int | None = None) -> tuple[s
     return "hard", f"Transmit failed: {msg}"
 
 
-class _ThreadFallbackNotifier(can.Notifier):
-    """Fall back to a reader thread when the event loop does not implement add_reader.
+def _loop_supports_add_reader(loop: asyncio.AbstractEventLoop, fd: int) -> bool:
+    """Return True if ``loop.add_reader`` works for ``fd`` (False on Windows ProactorEventLoop)."""
+    if type(loop).add_reader is asyncio.BaseEventLoop.add_reader:
+        return False
+    try:
+        loop.add_reader(fd, lambda: None)
+    except NotImplementedError:
+        return False
+    loop.remove_reader(fd)
+    return True
 
-    Windows uses ProactorEventLoop by default, where loop.add_reader() raises
-    NotImplementedError for socket-backed python-can buses such as udp_multicast.
-    """
 
-    def add_bus(self, bus: can.BusABC) -> None:
-        can.Notifier._registry.register(bus, self)
-        self._bus_list.append(bus)
+def _no_fileno() -> int:
+    raise NotImplementedError("Event loop does not support add_reader")
 
-        file_descriptor: int = -1
+
+def _create_notifier(
+    bus: can.BusABC,
+    reader: can.AsyncBufferedReader,
+    loop: asyncio.AbstractEventLoop,
+) -> can.Notifier:
+    """Create a stock python-can Notifier, using its thread reader when add_reader is unavailable."""
+    try:
+        fd = bus.fileno()
+    except NotImplementedError:
+        fd = -1
+
+    if fd >= 0 and not _loop_supports_add_reader(loop, fd):
+        had_attr = "fileno" in bus.__dict__
+        orig_fileno = bus.__dict__.get("fileno")
+        bus.fileno = _no_fileno  # type: ignore[method-assign]
         try:
-            file_descriptor = bus.fileno()
-        except NotImplementedError:
-            pass
+            return can.Notifier(bus, [reader], timeout=0.2, loop=loop)
+        finally:
+            if had_attr:
+                bus.__dict__["fileno"] = orig_fileno
+            else:
+                bus.__dict__.pop("fileno", None)
 
-        if self._loop is not None and file_descriptor >= 0:
-            try:
-                self._loop.add_reader(file_descriptor, self._on_message_available, bus)
-                self._readers.append(file_descriptor)
-                return
-            except NotImplementedError:
-                pass
-
-        reader_thread = threading.Thread(
-            target=self._rx_thread,
-            args=(bus,),
-            name=f'{self.__class__.__qualname__} for bus "{bus.channel_info}"',
-            daemon=True,
-        )
-        reader_thread.start()
-        self._readers.append(reader_thread)
+    return can.Notifier(bus, [reader], timeout=0.2, loop=loop)
 
 
 class PythonCanChannelTransport(BusTransport):
@@ -397,7 +404,7 @@ class PythonCanChannelTransport(BusTransport):
         with self._bus_lock:
             self._bus = bus
         self._reader = can.AsyncBufferedReader()
-        self._notifier = _ThreadFallbackNotifier(bus, [self._reader], timeout=0.2, loop=loop)
+        self._notifier = _create_notifier(bus, self._reader, loop)
         self._rx_task = asyncio.create_task(self._consume_loop())
 
         if (
