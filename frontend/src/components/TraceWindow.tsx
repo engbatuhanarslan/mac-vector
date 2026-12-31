@@ -4,6 +4,7 @@ import { timingKey, type MessageStat } from './BusStatistics';
 import { TraceColumnsSidebar } from './TraceColumnsSidebar';
 import {
   TRACE_COLUMN_DEFINITIONS,
+  computeEffectiveTraceColumnWidths,
   loadTraceColumns,
   parseCanIdQuery,
   saveTraceColumns,
@@ -284,6 +285,7 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(640);
+  const [viewportWidth, setViewportWidth] = useState(0);
   const viewportRef = useRef<HTMLDivElement | null>(null);
 
   // Hysteresis latch cache for dynamic timing metrics so equal-period messages
@@ -292,12 +294,16 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
 
   useEffect(() => {
     const el = viewportRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!el) return;
+    const syncRect = (width: number, height: number) => {
+      if (height > 0) setViewportHeight(height);
+      if (width > 0) setViewportWidth(width);
+    };
+    syncRect(el.clientWidth, el.clientHeight);
+    if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        if (entry.contentRect.height > 0) {
-          setViewportHeight(entry.contentRect.height);
-        }
+        syncRect(entry.contentRect.width, entry.contentRect.height);
       }
     });
     ro.observe(el);
@@ -632,9 +638,22 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
   ]);
 
   const visibleColumns = useMemo(() => columns.filter((c) => c.visible), [columns]);
-  const totalTableMinWidth = useMemo(
+  const effectiveColumnWidths = useMemo(
+    () => computeEffectiveTraceColumnWidths(visibleColumns, viewportWidth),
+    [visibleColumns, viewportWidth]
+  );
+  const totalPreferredWidth = useMemo(
     () => visibleColumns.reduce((acc, col) => acc + col.width, 0),
     [visibleColumns]
+  );
+  const isCompactColumns = viewportWidth > 0 && viewportWidth < totalPreferredWidth;
+  const totalTableMinWidth = useMemo(
+    () =>
+      visibleColumns.reduce(
+        (acc, col) => acc + (effectiveColumnWidths[col.id] ?? col.width),
+        0
+      ),
+    [visibleColumns, effectiveColumnWidths]
   );
 
   const hasExpanded = expandedKeys.size > 0;
@@ -1207,13 +1226,16 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
           onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         >
           <table
-            className="data-table trace-fixed-table"
+            className={`data-table trace-fixed-table ${isCompactColumns ? 'is-compact-cols' : ''}`}
             style={{ width: '100%', minWidth: `${totalTableMinWidth}px` }}
             aria-label="CAN Frame Trace Table"
           >
             <colgroup>
               {visibleColumns.map((col) => (
-                <col key={col.id} style={{ width: `${col.width}px` }} />
+                <col
+                  key={col.id}
+                  style={{ width: `${effectiveColumnWidths[col.id] ?? col.width}px` }}
+                />
               ))}
             </colgroup>
 

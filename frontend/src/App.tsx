@@ -29,6 +29,10 @@ import {
   saveWorkspaceAutosave,
   type FullWorkspaceState,
 } from './utils/workspacePersistence';
+import {
+  isCompactViewportWidth,
+  resolveShellPanelState,
+} from './utils/responsiveLayout';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
 import { Ets2TelemetryPanel } from './components/Ets2TelemetryPanel';
 import { PdfReportDialog } from './components/PdfReportDialog';
@@ -144,12 +148,62 @@ export const App: React.FC = () => {
     () => initialAutosave?.activeTab ?? 'trace'
   );
   const [theme, setTheme] = useState<PulseTheme>(() => loadPulseTheme());
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440
+  );
+  const [wideSidebarCollapsed, setWideSidebarCollapsed] = useState<boolean>(() =>
     loadCollapsedFlag(SIDEBAR_COLLAPSED_KEY)
   );
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
+  const [wideRailCollapsed, setWideRailCollapsed] = useState<boolean>(() =>
     loadCollapsedFlag(RAIL_COLLAPSED_KEY)
   );
+  const [compactSidebarOpen, setCompactSidebarOpen] = useState<boolean>(false);
+  const [compactRailOpen, setCompactRailOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onResize = () => {
+      const nextWidth = window.innerWidth;
+      setViewportWidth(nextWidth);
+      if (!isCompactViewportWidth(nextWidth)) {
+        setCompactSidebarOpen(false);
+        setCompactRailOpen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const shellPanels = useMemo(
+    () =>
+      resolveShellPanelState({
+        viewportWidth,
+        wideSidebarCollapsed,
+        wideRailCollapsed,
+        compactSidebarOpen,
+        compactRailOpen,
+      }),
+    [
+      viewportWidth,
+      wideSidebarCollapsed,
+      wideRailCollapsed,
+      compactSidebarOpen,
+      compactRailOpen,
+    ]
+  );
+  const { isCompactViewport, sidebarCollapsed, railCollapsed, sidebarOverlay, railOverlay } =
+    shellPanels;
+
+  useEffect(() => {
+    if (!sidebarOverlay && !railOverlay) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCompactSidebarOpen(false);
+        setCompactRailOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sidebarOverlay, railOverlay]);
   const [pdfReportOpen, setPdfReportOpen] = useState<boolean>(false);
   const [scriptDraft, setScriptDraft] = useState<ScriptDraftState>(() =>
     createInitialScriptDraft()
@@ -189,20 +243,36 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleSidebar = useCallback(() => {
-    setSidebarCollapsed((prev) => {
+    if (isCompactViewport) {
+      setCompactSidebarOpen((prev) => {
+        const next = !prev;
+        if (next) setCompactRailOpen(false);
+        return next;
+      });
+      return;
+    }
+    setWideSidebarCollapsed((prev) => {
       const next = !prev;
       saveCollapsedFlag(SIDEBAR_COLLAPSED_KEY, next);
       return next;
     });
-  }, []);
+  }, [isCompactViewport]);
 
   const handleToggleRail = useCallback(() => {
-    setRailCollapsed((prev) => {
+    if (isCompactViewport) {
+      setCompactRailOpen((prev) => {
+        const next = !prev;
+        if (next) setCompactSidebarOpen(false);
+        return next;
+      });
+      return;
+    }
+    setWideRailCollapsed((prev) => {
       const next = !prev;
       saveCollapsedFlag(RAIL_COLLAPSED_KEY, next);
       return next;
     });
-  }, []);
+  }, [isCompactViewport]);
   const [status, setStatus] = useState<EngineStatusSnapshot>({
     running: false,
     recording: false,
@@ -1416,8 +1486,13 @@ export const App: React.FC = () => {
       if (e.key === '/' && !meta && !e.altKey && !isTyping) {
         e.preventDefault();
         if (sidebarCollapsed) {
-          setSidebarCollapsed(false);
-          saveCollapsedFlag(SIDEBAR_COLLAPSED_KEY, false);
+          if (isCompactViewport) {
+            setCompactSidebarOpen(true);
+            setCompactRailOpen(false);
+          } else {
+            setWideSidebarCollapsed(false);
+            saveCollapsedFlag(SIDEBAR_COLLAPSED_KEY, false);
+          }
           window.setTimeout(() => sidebarSearchRef.current?.focus(), 60);
         } else {
           sidebarSearchRef.current?.focus();
@@ -1473,7 +1548,13 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       unsubscribeMenu?.();
     };
-  }, [handleToggleMeasurement, handleRequestClearBuffers, handleOpenDbcShortcut, sidebarCollapsed]);
+  }, [
+    handleToggleMeasurement,
+    handleRequestClearBuffers,
+    handleOpenDbcShortcut,
+    sidebarCollapsed,
+    isCompactViewport,
+  ]);
 
   const visibleWorkspaceAlerts = useMemo(
     () =>
@@ -1609,8 +1690,20 @@ export const App: React.FC = () => {
       data-macvector-workspace="ready"
       className={`pulse-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${
         railCollapsed ? 'rail-collapsed' : ''
-      }`}
+      } ${isCompactViewport ? 'is-compact-viewport' : ''} ${
+        sidebarOverlay ? 'sidebar-overlay-open' : ''
+      } ${railOverlay ? 'rail-overlay-open' : ''}`}
     >
+      {(sidebarOverlay || railOverlay) && (
+        <div
+          className="pulse-drawer-backdrop"
+          aria-hidden="true"
+          onClick={() => {
+            setCompactSidebarOpen(false);
+            setCompactRailOpen(false);
+          }}
+        />
+      )}
       <ConnectionLossDialog status={status} wsConnected={wsConnected} />
       <PdfReportDialog
         open={pdfReportOpen}
@@ -1640,7 +1733,10 @@ export const App: React.FC = () => {
         onToggleTheme={handleToggleTheme}
         status={status}
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          if (isCompactViewport) setCompactSidebarOpen(false);
+        }}
         onToggleMeasurement={handleToggleMeasurement}
         onOpenDbc={() => void handleOpenDbcShortcut()}
         onClearBuffers={handleRequestClearBuffers}
@@ -2253,6 +2349,8 @@ export const App: React.FC = () => {
         activity={activity}
         activeLimitAlertCount={activeLimitAlertCount}
         timingAlertCount={alerts.size}
+        showCloseButton={railOverlay}
+        onClose={() => setCompactRailOpen(false)}
       />
     </div>
   );

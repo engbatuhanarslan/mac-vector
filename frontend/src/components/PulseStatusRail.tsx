@@ -12,6 +12,7 @@ import {
   IconAlertTriangle,
   IconCheckCircle,
   IconInfo,
+  IconX,
 } from './Icons';
 
 interface PulseStatusRailProps {
@@ -23,6 +24,8 @@ interface PulseStatusRailProps {
   activity: ActivityEvent[];
   activeLimitAlertCount: number;
   timingAlertCount: number;
+  showCloseButton?: boolean;
+  onClose?: () => void;
 }
 
 export const PulseStatusRail: React.FC<PulseStatusRailProps> = ({
@@ -34,6 +37,8 @@ export const PulseStatusRail: React.FC<PulseStatusRailProps> = ({
   activity,
   activeLimitAlertCount,
   timingAlertCount,
+  showCloseButton = false,
+  onClose,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -67,10 +72,25 @@ export const PulseStatusRail: React.FC<PulseStatusRailProps> = ({
     <aside className="pulse-rail" aria-label="Bus Status and Recent Activity">
       <div className="pulse-rail-header">
         <h2 className="pulse-rail-title">Bus Status</h2>
-        <span className={`pulse-rail-status ${overallState.cls}`}>
-          <span className={`status-dot ${overallState.dot}`} />
-          {overallState.label}
-        </span>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span className={`pulse-rail-status ${overallState.cls}`}>
+            <span className={`status-dot ${overallState.dot}`} />
+            {overallState.label}
+          </span>
+          {showCloseButton && onClose && (
+            <button
+              id="btn-close-rail-overlay"
+              type="button"
+              className="pulse-icon-btn"
+              style={{ width: 26, height: 26 }}
+              onClick={onClose}
+              title="Close Bus Status panel"
+              aria-label="Close Bus Status panel"
+            >
+              <IconX size={13} />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="pulse-rail-body">

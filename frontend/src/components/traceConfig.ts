@@ -305,6 +305,79 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
 
 const TRACE_COLUMNS_STORAGE_KEY = 'macvector.traceColumns.v1';
 
+export const COMPACT_TRACE_COLUMN_WIDTHS: Record<TraceColumnId, number> = {
+  sig: 36,
+  time: 66,
+  dt: 56,
+  cycle: 68,
+  channel: 50,
+  dir: 42,
+  can_id: 86,
+  type: 52,
+  j1939: 118,
+  dlc: 40,
+  count: 54,
+  data: 230,
+};
+
+/**
+ * Computes effective rendered column widths for the available Trace viewport width.
+ * - When the viewport is wide enough for all preferred column widths, returns them unchanged.
+ * - When the viewport is narrower (such as at the 1024x680 minimum window size),
+ *   proportionally compacts columns down toward COMPACT_TRACE_COLUMN_WIDTHS so TYPE,
+ *   J1939 PGN, DLC, COUNT, and DATA remain visible on screen without horizontal cutoff.
+ * - Never shrinks a column below its compact floor; very narrow panes (e.g. split view)
+ *   fall back cleanly to horizontal scrolling inside the Trace viewport.
+ */
+export function computeEffectiveTraceColumnWidths(
+  visibleColumns: ReadonlyArray<TraceColumnState>,
+  viewportWidth: number
+): Record<TraceColumnId, number> {
+  const result = {} as Record<TraceColumnId, number>;
+  if (visibleColumns.length === 0) return result;
+
+  const preferredTotal = visibleColumns.reduce((acc, col) => acc + col.width, 0);
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0 || viewportWidth >= preferredTotal) {
+    for (const col of visibleColumns) {
+      result[col.id] = col.width;
+    }
+    return result;
+  }
+
+  const floors = visibleColumns.map((col) =>
+    Math.min(col.width, COMPACT_TRACE_COLUMN_WIDTHS[col.id] ?? col.width)
+  );
+  const floorTotal = floors.reduce((acc, w) => acc + w, 0);
+
+  if (viewportWidth <= floorTotal) {
+    visibleColumns.forEach((col, idx) => {
+      result[col.id] = floors[idx];
+    });
+    return result;
+  }
+
+  const extraBudget = viewportWidth - floorTotal;
+  const totalReducible = Math.max(1, preferredTotal - floorTotal);
+  let assigned = 0;
+
+  visibleColumns.forEach((col, idx) => {
+    const floor = floors[idx];
+    const reducible = Math.max(0, col.width - floor);
+    const w = Math.floor(floor + (reducible / totalReducible) * extraBudget);
+    result[col.id] = w;
+    assigned += w;
+  });
+
+  // Give any sub-pixel rounding remainder to the DATA column (or last column)
+  const remainder = Math.floor(viewportWidth) - assigned;
+  if (remainder > 0) {
+    const dataCol = visibleColumns.find((col) => col.id === 'data') ?? visibleColumns[visibleColumns.length - 1];
+    result[dataCol.id] += remainder;
+  }
+
+  return result;
+}
+
 export function getDefaultTraceColumns(): TraceColumnState[] {
   return DEFAULT_COLUMN_ORDER.map((id) => {
     const def = TRACE_COLUMN_DEFINITIONS[id];

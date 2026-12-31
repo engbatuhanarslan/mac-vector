@@ -3214,16 +3214,91 @@ body,
 .bus-config .hardware-table td:last-child { width: 25%; }
 .bus-config .panel-body > * { flex-shrink: 0; }
 
-/* Minimum Window Refinements (1024 x 680) */
-@media (max-width: 1120px) {
+/* Minimum Window & Compact Desktop Refinements (<= 1180px, incl. 1024 x 680) */
+.pulse-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
+  background: rgba(11, 15, 20, 0.42);
+}
+
+.pulse-shell.is-compact-viewport {
+  position: relative;
+  grid-template-columns: var(--sidebar-collapsed-width) minmax(0, 1fr) 0px;
+}
+
+.pulse-shell.is-compact-viewport.sidebar-overlay-open .pulse-sidebar {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 248px;
+  z-index: 40;
+  box-shadow: var(--shadow-elevated);
+}
+
+.pulse-shell.is-compact-viewport.rail-overlay-open .pulse-rail {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 268px;
+  z-index: 40;
+  border-left: 1px solid var(--border-default);
+  box-shadow: var(--shadow-elevated);
+  pointer-events: auto;
+  visibility: visible;
+}
+
+.trace-fixed-table.is-compact-cols th.trace-th {
+  padding: 0 4px;
+  font-size: 10.5px;
+}
+
+.trace-fixed-table.is-compact-cols th.trace-th .trace-sort-indicator:not(.active) {
+  display: none;
+}
+
+.trace-fixed-table.is-compact-cols td {
+  padding: 4px 4px;
+  font-size: 11.5px;
+}
+
+.trace-fixed-table.is-compact-cols td.trace-td-center {
+  text-overflow: clip;
+  padding: 2px;
+}
+
+@media (max-width: 1180px) {
   :root {
-    --sidebar-width: 212px;
-    --rail-width: 236px;
+    --sidebar-collapsed-width: 56px;
   }
   .pulse-header {
     padding: 8px 12px;
+    gap: 8px;
+  }
+  .pulse-header-title {
+    font-size: var(--text-lg);
+  }
+  .pulse-header-subtitle {
+    display: none;
   }
   .workspace-main {
-    padding: 10px 12px;
+    padding: 8px 10px;
+  }
+  .trace-filter-bar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+  .trace-presets-bar {
+    padding: 5px 10px;
+  }
+  .trace-fixed-table th.trace-th {
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+  .trace-fixed-table td {
+    padding: 4px 5px;
+    font-size: 11.5px;
   }
 }
