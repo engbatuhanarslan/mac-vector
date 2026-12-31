@@ -306,6 +306,41 @@ def _classify_tx_error(exc: Exception, bus_status: int | None = None) -> tuple[s
     return "hard", f"Transmit failed: {msg}"
 
 
+class _ThreadFallbackNotifier(can.Notifier):
+    """Fall back to a reader thread when the event loop does not implement add_reader.
+
+    Windows uses ProactorEventLoop by default, where loop.add_reader() raises
+    NotImplementedError for socket-backed python-can buses such as udp_multicast.
+    """
+
+    def add_bus(self, bus: can.BusABC) -> None:
+        can.Notifier._registry.register(bus, self)
+        self._bus_list.append(bus)
+
+        file_descriptor: int = -1
+        try:
+            file_descriptor = bus.fileno()
+        except NotImplementedError:
+            pass
+
+        if self._loop is not None and file_descriptor >= 0:
+            try:
+                self._loop.add_reader(file_descriptor, self._on_message_available, bus)
+                self._readers.append(file_descriptor)
+                return
+            except NotImplementedError:
+                pass
+
+        reader_thread = threading.Thread(
+            target=self._rx_thread,
+            args=(bus,),
+            name=f'{self.__class__.__qualname__} for bus "{bus.channel_info}"',
+            daemon=True,
+        )
+        reader_thread.start()
+        self._readers.append(reader_thread)
+
+
 class PythonCanChannelTransport(BusTransport):
     """python-can backed implementation of BusTransport using AsyncBufferedReader."""
 
@@ -362,7 +397,7 @@ class PythonCanChannelTransport(BusTransport):
         with self._bus_lock:
             self._bus = bus
         self._reader = can.AsyncBufferedReader()
-        self._notifier = can.Notifier(bus, [self._reader], timeout=0.2, loop=loop)
+        self._notifier = _ThreadFallbackNotifier(bus, [self._reader], timeout=0.2, loop=loop)
         self._rx_task = asyncio.create_task(self._consume_loop())
 
         if (

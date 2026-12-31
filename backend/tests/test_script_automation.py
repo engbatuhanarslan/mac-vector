@@ -14,6 +14,7 @@ from macvector.automation.runner import (
     ScriptStore,
     validate_script,
 )
+from _platform import REQUIRES_MACOS_SCRIPT_SANDBOX
 
 
 def _make_client(tmp_path: Path) -> TestClient:
@@ -90,6 +91,7 @@ mv.emit_metric("count", Counter(vals)[2], "n")
     assert res["errors"] == []
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_builtin_templates_validate_and_run_cleanly(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
     _write_synthetic_csv_log(tmp_path / "recordings", "sample_capture.csv")
@@ -109,6 +111,7 @@ def test_builtin_templates_validate_and_run_cleanly(tmp_path: Path) -> None:
         assert body["duration_ms"] >= 0
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_infinite_loop_timeout_enforced(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
     resp = client.post(
@@ -122,6 +125,7 @@ def test_infinite_loop_timeout_enforced(tmp_path: Path) -> None:
     assert body["duration_ms"] < 3000.0
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_iter_log_decode_frame_metrics_alerts_and_zero_tx_side_effects(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
     coordinator = client.app.state.coordinator
@@ -178,6 +182,7 @@ mv.emit_alert("info", "Read-only audit complete")
         assert st.tx_attempt_count == 0
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_stdout_truncation_cap_and_runtime_error_line(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
 

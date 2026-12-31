@@ -1,3 +1,17 @@
+export type PlatformName = 'macos' | 'linux' | 'windows';
+
+export interface FeatureAvailability {
+  available: boolean;
+  reason: string | null;
+}
+
+/** Mirrors PlatformCapabilities in backend/macvector/models.py. */
+export interface PlatformCapabilities {
+  platform: PlatformName;
+  scripts: FeatureAvailability;
+  ets2: FeatureAvailability;
+}
+
 export interface HardwareInterfaceInfo {
   interface: string;
   title: string;
@@ -51,6 +65,7 @@ export interface EngineStatusSnapshot {
   replay_progress?: string;
   replay_error?: string | null;
   channels: Record<string, ChannelStats>;
+  platform_capabilities?: PlatformCapabilities;
 }
 
 export interface DecodedSignalValue {

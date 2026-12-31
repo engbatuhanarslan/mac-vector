@@ -7,7 +7,9 @@ from pathlib import Path
 import time
 
 from fastapi.testclient import TestClient
+import pytest
 
+from macvector.api import server
 from macvector.api.server import create_app
 
 
@@ -17,9 +19,13 @@ SAMPLE_DIR = Path(__file__).resolve().parents[2] / "sample_dbc"
 def test_full_api_and_websocket_virtual_bus_flow(tmp_path: Path) -> None:
     app = create_app(sample_dbc_dir=SAMPLE_DIR, recordings_dir=tmp_path)
     with TestClient(app) as client:
-        # 1. Health & macOS hardware discovery
+        # 1. Health & hardware discovery
         health = client.get("/api/health").json()
         assert health["status"] == "ok"
+        caps = health["platform_capabilities"]
+        assert caps["platform"] in ("macos", "linux", "windows")
+        assert isinstance(caps["scripts"]["available"], bool)
+        assert isinstance(caps["ets2"]["available"], bool)
 
         hw = client.get("/api/hardware/interfaces").json()
         names = {item["interface"] for item in hw}
@@ -129,4 +135,33 @@ BO_ 512 Test_Frame: 8 ECU_TEST
         # Deleting a non-existent DBC returns 404
         not_found_res = client.delete("/api/dbc/dbc_does_not_exist")
         assert not_found_res.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("raw_platform", "expected_platform", "expected_available"),
+    [
+        ("darwin", "macos", True),
+        ("linux", "linux", False),
+        ("win32", "windows", False),
+    ],
+)
+def test_health_reports_platform_capabilities_for_each_os(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_platform: str,
+    expected_platform: str,
+    expected_available: bool,
+) -> None:
+    monkeypatch.setattr(server.sys, "platform", raw_platform)
+    app = create_app(sample_dbc_dir=SAMPLE_DIR, recordings_dir=tmp_path)
+    with TestClient(app) as client:
+        caps = client.get("/api/health").json()["platform_capabilities"]
+        assert caps["platform"] == expected_platform
+        for feature in ("scripts", "ets2"):
+            assert caps[feature]["available"] is expected_available
+            if expected_available:
+                assert caps[feature]["reason"] is None
+            else:
+                assert isinstance(caps[feature]["reason"], str) and len(caps[feature]["reason"]) > 10
+
 

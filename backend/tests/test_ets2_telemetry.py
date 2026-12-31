@@ -22,6 +22,8 @@ from macvector.ets2 import (
     VSS_VEHICLE_SPEED_PATH,
     Ets2TelemetryReceiver,
 )
+from macvector.ets2 import receiver as ets2_receiver_mod
+from _platform import REQUIRES_ETS2_UNIX_SOCKET
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_DIR = REPO_ROOT / "sample_dbc"
@@ -73,6 +75,38 @@ def _valid_pkt(**overrides: Any) -> dict[str, Any]:
     return base
 
 
+def test_ets2_start_reports_not_available_on_windows_without_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ets2_receiver_mod.sys, "platform", "win32")
+    sock_dir = tmp_path / "ets2-win"
+    receiver = Ets2TelemetryReceiver(socket_dir=sock_dir, stale_timeout_s=1.0)
+    started = receiver.start()
+    assert started["running"] is False
+    assert started["state"] == "error"
+    assert "not available on windows yet" in (started["error"] or "").lower()
+    assert not sock_dir.exists()
+
+    app = create_app(
+        sample_dbc_dir=SAMPLE_DIR,
+        recordings_dir=tmp_path / "recordings",
+        ets2_socket_dir=sock_dir,
+        auto_start_measurement=False,
+    )
+    with TestClient(app) as client:
+        resp = client.post("/api/ets2/start")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["running"] is False
+        assert body["state"] == "error"
+        assert "not available on windows yet" in (body["error"] or "").lower()
+        status = client.get("/api/ets2/status").json()
+        assert status["running"] is False
+        assert status["state"] == "error"
+        assert "not available on windows yet" in (status["error"] or "").lower()
+
+
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_socket_permissions_and_clean_start_stop_unlink(short_socket_dir: Path) -> None:
     receiver = Ets2TelemetryReceiver(socket_dir=short_socket_dir, stale_timeout_s=1.0)
     assert receiver.snapshot()["state"] == "stopped"
@@ -100,6 +134,7 @@ def test_socket_permissions_and_clean_start_stop_unlink(short_socket_dir: Path) 
     assert not receiver.socket_path.exists()
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_driving_conversion_reverse_zero_and_intervals(short_socket_dir: Path) -> None:
     receiver = Ets2TelemetryReceiver(socket_dir=short_socket_dir, stale_timeout_s=2.0)
     receiver.start()
@@ -166,6 +201,7 @@ def test_driving_conversion_reverse_zero_and_intervals(short_socket_dir: Path) -
         receiver.stop()
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_missing_null_values_never_coerced_to_zero(short_socket_dir: Path) -> None:
     receiver = Ets2TelemetryReceiver(socket_dir=short_socket_dir)
     receiver.start()
@@ -196,6 +232,7 @@ def test_missing_null_values_never_coerced_to_zero(short_socket_dir: Path) -> No
         receiver.stop()
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_pause_resume_and_timer_restart_segments(short_socket_dir: Path) -> None:
     receiver = Ets2TelemetryReceiver(socket_dir=short_socket_dir)
     receiver.start()
@@ -256,6 +293,7 @@ def test_pause_resume_and_timer_restart_segments(short_socket_dir: Path) -> None
         receiver.stop()
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_stale_timeout_disconnect_and_reconnect_with_deterministic_clock(
     short_socket_dir: Path,
 ) -> None:
@@ -293,6 +331,7 @@ def test_stale_timeout_disconnect_and_reconnect_with_deterministic_clock(
         receiver.stop()
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_invalid_malformed_out_of_order_and_oversized_datagrams_dropped(
     short_socket_dir: Path,
 ) -> None:
@@ -349,6 +388,7 @@ def test_invalid_malformed_out_of_order_and_oversized_datagrams_dropped(
         receiver.stop()
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_history_ring_buffer_is_bounded(short_socket_dir: Path) -> None:
     receiver = Ets2TelemetryReceiver(socket_dir=short_socket_dir, max_history=5)
     for seq in range(1, 13):
@@ -361,6 +401,7 @@ def test_history_ring_buffer_is_bounded(short_socket_dir: Path) -> None:
     assert [h["sequence"] for h in snap["history"]] == [8, 9, 10, 11, 12]
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_api_endpoints_isolation_and_lifespan_shutdown(
     tmp_path: Path, short_socket_dir: Path
 ) -> None:
@@ -432,6 +473,7 @@ def test_api_endpoints_isolation_and_lifespan_shutdown(
     assert not socket_path.exists()
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 @pytest.mark.parametrize(
     "scenario,expected_state,expected_segment_id",
     [

@@ -56,10 +56,12 @@ from ..models import (
     ChannelConfig,
     DbcTextUploadRequest,
     DecodedSignalValue,
+    FeatureAvailability,
     LoggingCompareRequest,
     LoggingPdfReportRequest,
     LoggingStartRequest,
     LoggingTriggerConfig,
+    PlatformCapabilities,
     RecordingReviewFramesRequest,
     RecordingReviewOpenRequest,
     RecordingReviewSignalsRequest,
@@ -81,12 +83,48 @@ from ..models import (
 MAX_LOG_UPLOAD_BYTES = 2 * 1024**3
 
 
+def get_platform_capabilities(platform_name: str | None = None) -> PlatformCapabilities:
+    """Describe host platform and OS-gated feature availability for the UI."""
+    raw = sys.platform if platform_name is None else platform_name
+    if raw == "darwin":
+        return PlatformCapabilities(
+            platform="macos",
+            scripts=FeatureAvailability(available=True, reason=None),
+            ets2=FeatureAvailability(available=True, reason=None),
+        )
+    if raw == "win32":
+        return PlatformCapabilities(
+            platform="windows",
+            scripts=FeatureAvailability(
+                available=False,
+                reason="Automation scripts are available on macOS only until a Windows sandbox is added.",
+            ),
+            ets2=FeatureAvailability(
+                available=False,
+                reason="ETS2 telemetry is available on macOS only in this release; the Windows receiver and game plugin are not available yet.",
+            ),
+        )
+    return PlatformCapabilities(
+        platform="linux",
+        scripts=FeatureAvailability(
+            available=False,
+            reason="Automation scripts are available on macOS only until a Linux sandbox is added.",
+        ),
+        ets2=FeatureAvailability(
+            available=False,
+            reason="ETS2 telemetry is available on macOS only in this release; the game plugin has not been built or tested on Linux yet.",
+        ),
+    )
+
+
 def _recording_error(exc: ValueError | OSError) -> HTTPException:
     if isinstance(exc, RecordingExistsError):
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=str(exc))
-    status = 400 if exc.errno == errno.ENAMETOOLONG else 500
+    winerror = getattr(exc, "winerror", None)
+    is_bad_name = exc.errno == errno.ENAMETOOLONG or winerror in (123, 206)
+    status = 400 if is_bad_name else 500
     return HTTPException(
         status_code=status, detail=f"Could not write the recording: {exc.strerror or exc}"
     )
@@ -325,6 +363,7 @@ def create_app(
         return {
             "status": "ok",
             "uptime_s": round(time.time() - started_at, 2),
+            "platform_capabilities": get_platform_capabilities().model_dump(),
             **coordinator.get_status_snapshot(),
         }
 

@@ -92,6 +92,14 @@ def _detect_serial_ports() -> list[str]:
     return ports
 
 
+def _missing_libusb_hint(sys_name: str) -> str:
+    if sys_name == "Darwin":
+        return "native libusb library (`brew install libusb` on macOS)"
+    if sys_name == "Windows":
+        return "native libusb library (install a libusb-1.0 DLL and WinUSB driver)"
+    return "native libusb library (install libusb-1.0 from your distribution package manager)"
+
+
 def _check_pcan_driver() -> tuple[bool, list[str], str]:
     sys_name = platform.system()
     try:
@@ -104,8 +112,17 @@ def _check_pcan_driver() -> tuple[bool, list[str], str]:
                 f"PCAN driver unavailable ({exc}). "
                 "Install MacCAN PCBUSB (libPCBUSB.dylib) for PEAK PCAN-USB on macOS."
             )
+        elif sys_name == "Windows":
+            note = (
+                f"PCAN driver unavailable ({exc}). "
+                "Install PEAK PCAN-Basic (PCANBasic.dll) and the PEAK Windows driver."
+            )
         else:
-            note = f"PCAN driver unavailable ({exc}). Install PEAK PCAN-Basic driver."
+            note = (
+                f"PCAN driver unavailable ({exc}). "
+                "On Linux, use the mainline kernel peak_usb driver via SocketCAN, "
+                "or install PEAK's chardev driver and libpcanbasic."
+            )
         return False, [], note
 
     try:
@@ -183,6 +200,7 @@ def _enumerate_canalystii_devices() -> list[Any]:
 
 
 def _check_gs_usb() -> tuple[bool, list[str], str]:
+    sys_name = platform.system()
     pyusb_ok = _check_module("usb")
     gs_usb_ok = _check_module("gs_usb")
     libusb_ok = _check_libusb_backend() if pyusb_ok else False
@@ -193,7 +211,7 @@ def _check_gs_usb() -> tuple[bool, list[str], str]:
     if not gs_usb_ok:
         missing.append("Python package 'gs-usb'")
     if not libusb_ok:
-        missing.append("native libusb library (`brew install libusb` on macOS)")
+        missing.append(_missing_libusb_hint(sys_name))
 
     if missing:
         return False, [], f"gs_usb unavailable: missing {', '.join(missing)}."
@@ -201,17 +219,24 @@ def _check_gs_usb() -> tuple[bool, list[str], str]:
     try:
         devices = _enumerate_gs_usb_devices()
     except Exception as exc:
-        return True, [], f"gs_usb driver ready, but USB device scan failed ({exc})."
+        udev_hint = " On Linux, check udev permissions for non-root USB access." if sys_name == "Linux" else ""
+        return True, [], f"gs_usb driver ready, but USB device scan failed ({exc}).{udev_hint}"
 
     channels = [str(idx) for idx in range(len(devices))]
     if channels:
         note = f"gs_usb driver ready; detected {len(channels)} device(s): {', '.join(channels)}."
+    elif sys_name == "Linux":
+        note = (
+            "gs_usb driver ready (pyusb + gs-usb + libusb); no gs_usb adapter detected. "
+            "On Linux, check udev permissions for non-root USB access, or use the kernel gs_usb driver via SocketCAN."
+        )
     else:
         note = "gs_usb driver ready (pyusb + gs-usb + libusb); no gs_usb adapter detected."
     return True, channels, note
 
 
 def _check_canalystii() -> tuple[bool, list[str], str]:
+    sys_name = platform.system()
     canalystii_ok = _check_module("canalystii")
     pyusb_ok = _check_module("usb")
     libusb_ok = _check_libusb_backend() if pyusb_ok else False
@@ -222,7 +247,7 @@ def _check_canalystii() -> tuple[bool, list[str], str]:
     if not pyusb_ok:
         missing.append("Python package 'pyusb'")
     if not libusb_ok:
-        missing.append("native libusb library (`brew install libusb` on macOS)")
+        missing.append(_missing_libusb_hint(sys_name))
 
     if missing:
         return False, [], f"CANalyst-II unavailable: missing {', '.join(missing)}."
@@ -230,10 +255,18 @@ def _check_canalystii() -> tuple[bool, list[str], str]:
     try:
         devices = _enumerate_canalystii_devices()
     except Exception as exc:
-        return True, [], f"CANalyst-II driver ready, but USB device scan failed ({exc})."
+        udev_hint = " On Linux, check udev permissions for non-root USB access." if sys_name == "Linux" else ""
+        return True, [], f"CANalyst-II driver ready, but USB device scan failed ({exc}).{udev_hint}"
 
     count = len(devices)
     if count == 0:
+        if sys_name == "Linux":
+            return (
+                True,
+                [],
+                "CANalyst-II driver ready (canalystii + pyusb + libusb); no CANalyst-II adapter detected. "
+                "On Linux, check udev permissions for non-root USB access.",
+            )
         return (
             True,
             [],
@@ -292,8 +325,33 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
         slcan_note = "SLCAN unavailable: missing Python package 'pyserial'."
     elif serial_ports:
         slcan_note = f"Detected {len(serial_ports)} USB serial port(s)."
+    elif sys_name == "Windows":
+        slcan_note = "No USB serial CAN adapters detected. Plug in a USB-CDC adapter (for example COM3)."
+    elif sys_name == "Linux":
+        slcan_note = (
+            "No USB serial CAN adapters detected. Plug in a USB-CDC adapter "
+            "(for example /dev/ttyACM0 or /dev/ttyUSB0)."
+        )
     else:
         slcan_note = "No USB serial CAN adapters detected. Plug in a USB-CDC adapter (/dev/cu.usbmodem*)."
+
+    pcan_title = (
+        "PEAK-System PCAN-USB / PCAN-USB FD (MacCAN PCBUSB)"
+        if sys_name == "Darwin"
+        else "PEAK-System PCAN-USB / PCAN-USB FD (PCAN-Basic)"
+        if sys_name == "Windows"
+        else "PEAK-System PCAN-USB / PCAN-USB FD"
+    )
+
+    socketcan_note = (
+        "Linux SocketCAN interface available (kernel CAN drivers such as vcan, peak_usb, and gs_usb)."
+        if socketcan_ok
+        else (
+            "SocketCAN is Linux-only and not supported on Windows."
+            if sys_name == "Windows"
+            else "SocketCAN is Linux-only and not natively supported on macOS."
+        )
+    )
 
     interfaces: list[HardwareInterfaceInfo] = [
         HardwareInterfaceInfo(
@@ -316,7 +374,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
         ),
         HardwareInterfaceInfo(
             interface="pcan",
-            title="PEAK-System PCAN-USB / PCAN-USB FD (MacCAN PCBUSB)",
+            title=pcan_title,
             macos_supported=True,
             driver_available=pcan_ok,
             supports_fd="pcan" in CAN_FD_SUPPORTED_INTERFACES,
@@ -357,11 +415,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
             driver_available=socketcan_ok,
             supports_fd="socketcan" in CAN_FD_SUPPORTED_INTERFACES,
             detected_channels=socketcan_channels,
-            notes=(
-                "Linux SocketCAN interface available."
-                if socketcan_ok
-                else "SocketCAN is Linux-only and not natively supported on macOS."
-            ),
+            notes=socketcan_note,
         ),
         HardwareInterfaceInfo(
             interface="iscan",
