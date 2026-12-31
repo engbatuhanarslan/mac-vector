@@ -15,6 +15,7 @@ export type WorkspaceTab =
   | 'transmit'
   | 'scripts'
   | 'statistics'
+  | 'ets2'
   | 'bus_config'
   | 'split_trace_graphics';
 
@@ -278,6 +279,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <button type="button" id="tab-statistics"
             className={`nav-tab ${activeTab === 'statistics' ? 'active' : ''}`}
             onClick={() => onSelectTab('statistics')}>Bus Statistics</button>
+          <button
+            id="tab-ets2"
+            type="button"
+            className={`nav-tab ${activeTab === 'ets2' ? 'active' : ''}`}
+            onClick={() => onSelectTab('ets2')}
+            title="ETS2 Live Telemetry (Cmd+8)"
+          >
+            ETS2 Telemetry <span className="kbd-hint">⌘8</span>
+          </button>
           <button
             id="tab-bus-config"
             type="button"

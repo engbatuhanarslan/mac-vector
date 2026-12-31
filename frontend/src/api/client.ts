@@ -9,6 +9,7 @@ import type {
   DbcSignalSchema,
   DbcSummary,
   EngineStatusSnapshot,
+  Ets2TelemetryStatus,
   HardwareInterfaceInfo,
   LogCompareResponse,
   LogFileMetadata,
@@ -243,5 +244,23 @@ export const api = {
         timeout_s: timeoutS,
         log_filename: logFilename || null,
       }),
+    }),
+
+  getEts2Status: (signal?: AbortSignal) =>
+    apiJson<Ets2TelemetryStatus>('/api/ets2/status', signal ? { signal } : undefined),
+  startEts2Receiver: (staleTimeoutS?: number) =>
+    apiJson<Ets2TelemetryStatus>('/api/ets2/start', {
+      method: 'POST',
+      body: JSON.stringify(
+        staleTimeoutS !== undefined ? { stale_timeout_s: staleTimeoutS } : {}
+      ),
+    }),
+  stopEts2Receiver: () =>
+    apiJson<Ets2TelemetryStatus>('/api/ets2/stop', {
+      method: 'POST',
+    }),
+  resetEts2Receiver: () =>
+    apiJson<Ets2TelemetryStatus>('/api/ets2/reset', {
+      method: 'POST',
     }),
 };
