@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import logging
+import shutil
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,7 +13,7 @@ from itertools import islice
 from pathlib import Path
 from queue import Full, Queue
 from threading import Lock, RLock, Thread
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, BinaryIO, Callable, Iterator, Literal
 
 import can
 
@@ -48,6 +49,13 @@ _FIELDS = ("timestamp", "channel", "direction", "arbitration_id", "data", "is_ex
            "is_fd", "is_remote", "is_error", "bitrate_switch", "error_state_indicator")
 _FLAGS = _FIELDS[7:]
 _Row = tuple[float, str, str, int, bytes, bool, bool, bool, bool, bool, bool]
+
+
+LOG_FORMATS = ("asc", "blf", "csv")
+
+
+class RecordingExistsError(ValueError):
+    """The name already belongs to a file in the recordings directory."""
 
 
 class _PythonWriter:
@@ -155,29 +163,58 @@ class BusSessionLogger:
         filename: str | None = None,
         prefix: str = "macvector_capture",
     ) -> RecordingStatus:
-        with self._lifecycle:
-            self.stop()
-            return self._start(fmt, filename, prefix)
-
-    def _start(self, fmt: str, filename: str | None, prefix: str) -> RecordingStatus:
         ext = fmt.lower()
-        if filename:
-            clean_name = filename
-            if not clean_name.endswith(f".{ext}"):
-                clean_name = f"{clean_name}.{ext}"
-            path = self.recordings_dir / Path(clean_name).name
-        else:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            path = self.recordings_dir / f"{prefix}_{stamp}.{ext}"
-            counter = 1
-            while path.exists():
-                path = self.recordings_dir / f"{prefix}_{stamp}_{counter}.{ext}"
-                counter += 1
-
-        if ext not in ("csv", "asc", "blf"):
+        if ext not in LOG_FORMATS:
             raise ValueError(f"Unsupported log format: {fmt}")
-        if path.is_symlink() or path.parent.resolve() != self.recordings_dir.resolve():
-            raise ValueError("Recording path must be inside recordings directory")
+        with self._lifecycle:
+            # Claim the name first, so a refused one leaves the current recording running.
+            path = self._reserve_name(ext, filename, prefix)
+            try:
+                self.stop()
+                return self._start(path, ext)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+
+    def _reserve_name(self, ext: str, filename: str | None, prefix: str) -> Path:
+        if filename:
+            name = Path(filename if filename.endswith(f".{ext}") else f"{filename}.{ext}").name
+            return self._create_new(name)
+        stem = f"{prefix}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+        name = f"{stem}.{ext}"
+        counter = 0
+        while True:
+            try:
+                return self._create_new(name)
+            except RecordingExistsError:
+                counter += 1
+                name = f"{stem}_{counter}.{ext}"
+
+    def _create_new(self, name: str) -> Path:
+        """Create an empty file for this name. An existing file or link is never opened."""
+        if "\0" in name or Path(name).suffix.lstrip(".").lower() not in LOG_FORMATS:
+            raise ValueError(f"Invalid recording filename: {name!r}")
+        path = self.recordings_dir / name
+        try:
+            path.open("xb").close()
+        except FileExistsError as exc:
+            raise RecordingExistsError(
+                f"A recording named '{name}' already exists. Choose another name."
+            ) from exc
+        return path
+
+    def import_file(self, filename: str, source: BinaryIO) -> Path:
+        """Copy an uploaded log into the recordings directory under a name that is still free."""
+        path = self._create_new(Path(filename).name)
+        try:
+            with path.open("wb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return path
+
+    def _start(self, path: Path, ext: str) -> RecordingStatus:
         native = getattr(j1939._rust_core, "LogWriter", None)
         self._writer = native(str(path)) if native else _PythonWriter(path, ext)
         status = RecordingStatus(active=True, filename=path.name, filepath=str(path),

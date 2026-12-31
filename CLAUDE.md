@@ -55,7 +55,7 @@ make -C bridge/ets2 all                               # ETS2 plugin and harness
 - Electron creates `MACVECTOR_API_TOKEN` for each engine start and adds it to the main window's requests. Keep it out of the page, `process.env`, arguments, URLs and logs.
 - A `TestClient` calls its server `testserver`. `backend/tests/conftest.py` allows that name; code outside pytest passes `allowed_hosts=("testserver",)`.
 - Treat every request as untrusted: bound its size, and resolve filenames with `BusSessionLogger.resolve_recording_path` or `ScriptStore._resolve_path`.
-- Do not overwrite an existing recording without explicit consent.
+- Never overwrite an existing recording. Create files through `BusSessionLogger.start` or `import_file`, which refuse a name that is in use.
 - User scripts are untrusted code. They run in a separate process with a deny-by-default macOS sandbox, and must not run at all when it cannot start. Any change to `runner.py` or `worker.py` needs tests that try to escape it.
 
 **Electron**

@@ -94,6 +94,8 @@ The live counters exclude replayed frames and synthetic messages assembled from 
 
 In **Transmit & Logging** (⌘5), choose ASC, BLF or CSV and select **Start Recording**. To capture an event automatically, set a signal, crossing direction and threshold under **Auto-Record Signal Trigger**, then select **Arm Trigger**.
 
+MacVector never replaces a recording. If you enter a filename that is already in use, choose another one.
+
 ![Transmit and Logging with a saved, idle virtual CAN1 message on the left and manual and triggered recording controls on the right](docs/screenshots/transmit-logging.png)
 
 - **Replay a recording** from the file list at the selected speed. Keep the matching DBCs loaded to decode signals.

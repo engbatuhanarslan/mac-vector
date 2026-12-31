@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import errno
 import math
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from ..can_bus.hardware import discover_hardware_interfaces
 from ..can_bus.manager import WorkspaceSessionCoordinator
 from ..can_bus.tx_confirmation import TxConfirmationError
 from ..ets2 import Ets2TelemetryReceiver, create_ets2_router
+from ..logging_io.recorder import RecordingExistsError
 from ..project import Project
 from ..vss import (
     J1939_EEC1_PGN,
@@ -65,6 +67,20 @@ from ..models import (
     TxMessageStartRequest,
     UdsLogInspectRequest,
 )
+
+
+MAX_LOG_UPLOAD_BYTES = 2 * 1024**3
+
+
+def _recording_error(exc: ValueError | OSError) -> HTTPException:
+    if isinstance(exc, RecordingExistsError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    status = 400 if exc.errno == errno.ENAMETOOLONG else 500
+    return HTTPException(
+        status_code=status, detail=f"Could not write the recording: {exc.strerror or exc}"
+    )
 
 
 def _tx_message_error(exc: Exception) -> HTTPException:
@@ -596,7 +612,10 @@ def create_app(
 
     @app.post("/api/logging/start")
     async def start_logging(req: LoggingStartRequest) -> dict[str, Any]:
-        st = coordinator.logger.start(fmt=req.format, filename=req.filename)
+        try:
+            st = coordinator.logger.start(fmt=req.format, filename=req.filename)
+        except (ValueError, OSError) as exc:
+            raise _recording_error(exc) from exc
         return st.__dict__
 
     @app.post("/api/logging/stop")
@@ -610,9 +629,17 @@ def create_app(
 
     @app.post("/api/logging/upload")
     async def upload_log_file(file: UploadFile = File(...)) -> dict[str, Any]:
-        fname = Path(file.filename or "uploaded_capture.asc").name
-        dest = coordinator.logger.recordings_dir / fname
-        dest.write_bytes(await file.read())
+        if (file.size or 0) > MAX_LOG_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Log file is larger than {MAX_LOG_UPLOAD_BYTES // 1024**2} MB",
+            )
+        try:
+            dest = await asyncio.to_thread(
+                coordinator.logger.import_file, file.filename or "", file.file
+            )
+        except (ValueError, OSError) as exc:
+            raise _recording_error(exc) from exc
         return {"filename": dest.name, "size_bytes": dest.stat().st_size}
 
     @app.get("/api/logging/download/{filename}")

@@ -173,8 +173,9 @@ Sending on a physical interface also needs a `confirmation_token`. Without a mat
 | `POST` | `/api/transmit/messages/{id}/confirm` | The same for a saved message, used with `/api/transmit/messages/{id}/start` |
 | `POST` | `/api/transmit/send` | Transmit single-shot or start/update cyclic periodic frame (via raw hex or physical signal dictionary) |
 | `DELETE` | `/api/transmit/jobs/{job_id}` | Stop and remove a periodic transmit job |
-| `POST` | `/api/logging/start` | Start recording live frames to `.asc`, `.blf`, or `.csv` |
+| `POST` | `/api/logging/start` | Start recording live frames to `.asc`, `.blf`, or `.csv`. An existing filename returns `409`, and any current recording continues |
 | `POST` | `/api/logging/stop` | Stop recording and return file path & frame count |
+| `POST` | `/api/logging/upload` | Add an `.asc`, `.blf` or `.csv` file of up to 2 GB. An existing filename returns `409` |
 | `GET` | `/api/logging/files` | List recorded session log files (`.asc`, `.blf`, `.csv`) |
 | `GET` | `/api/logging/download/{filename}` | Download a recorded `.asc`, `.blf`, or `.csv` file |
 | `POST` | `/api/replay/start` | Replay an existing or uploaded `.asc`, `.blf`, or `.csv` log into Trace & Graphics (with speed multiplier) |
