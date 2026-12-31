@@ -23,6 +23,11 @@ from ..can_bus.manager import WorkspaceSessionCoordinator
 from ..can_bus.tx_confirmation import TxConfirmationError
 from ..ets2 import Ets2TelemetryReceiver, create_ets2_router
 from ..logging_io.recorder import RecordingExistsError
+from ..logging_io.review import (
+    get_review_frame_window,
+    get_review_signal_series,
+    open_recording_review,
+)
 from ..project import Project
 from ..vss import (
     J1939_EEC1_PGN,
@@ -54,6 +59,9 @@ from ..models import (
     LoggingPdfReportRequest,
     LoggingStartRequest,
     LoggingTriggerConfig,
+    RecordingReviewFramesRequest,
+    RecordingReviewOpenRequest,
+    RecordingReviewSignalsRequest,
     ReplayStartRequest,
     SampleDbcLoadRequest,
     ScriptRunRequest,
@@ -708,6 +716,64 @@ def create_app(
                 is_extended=req.is_extended,
                 max_frames=req.max_frames,
                 max_records=req.max_records,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/logging/review/open")
+    async def open_recording_review_endpoint(req: RecordingReviewOpenRequest) -> dict[str, Any]:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            path = coordinator.logger.resolve_recording_path(req.filename)
+            return await asyncio.to_thread(
+                open_recording_review,
+                path,
+                filename=path.name,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/logging/review/frames")
+    async def review_recording_frames_endpoint(req: RecordingReviewFramesRequest) -> dict[str, Any]:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            path = coordinator.logger.resolve_recording_path(req.filename)
+            return await asyncio.to_thread(
+                get_review_frame_window,
+                path,
+                filename=path.name,
+                time_s=req.time_s,
+                limit=req.limit,
+                before=req.before,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/logging/review/signals")
+    async def review_recording_signals_endpoint(req: RecordingReviewSignalsRequest) -> dict[str, Any]:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            path = coordinator.logger.resolve_recording_path(req.filename)
+            return await asyncio.to_thread(
+                get_review_signal_series,
+                path,
+                filename=path.name,
+                signal_keys=req.signal_keys,
+                start_s=req.start_s,
+                end_s=req.end_s,
+                buckets=req.buckets,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

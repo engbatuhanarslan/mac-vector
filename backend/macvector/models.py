@@ -252,3 +252,22 @@ class ScriptRunRequest(BaseModel):
     code: str
     timeout_s: float = Field(default=5.0, ge=0.5, le=15.0)
     log_filename: str | None = None
+
+
+class RecordingReviewOpenRequest(BaseModel):
+    filename: str
+
+
+class RecordingReviewFramesRequest(BaseModel):
+    filename: str
+    time_s: float = 0.0
+    limit: int = Field(default=250, ge=1, le=1_000)
+    before: int | None = Field(default=None, ge=0, le=999)
+
+
+class RecordingReviewSignalsRequest(BaseModel):
+    filename: str
+    signal_keys: list[str] = Field(default_factory=list)
+    start_s: float | None = None
+    end_s: float | None = None
+    buckets: int = Field(default=400, ge=10, le=1_000)
