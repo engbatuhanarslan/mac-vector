@@ -1,0 +1,191 @@
+name: Build Linux & Windows packages (x64)
+
+on:
+  push:
+    branches: [main, "feat/**", "feature/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The runner's 7-Zip reads this archive. Only its unmodified MinGW64 DLL is used.
+  LIBUSB_WINDOWS_URL: https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z
+  LIBUSB_WINDOWS_SHA256: 7fb1dfec805b97983763d7d0ae244320da12add1003d4249c96cc4d586398c79
+
+jobs:
+  # Separate from packaging, so a failing test does not hide whether the packages work.
+  test:
+    name: Tests (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, label: linux-x64, venv_bin: backend/.venv/bin }
+          - { runner: windows-2025, label: windows-x64, venv_bin: backend/.venv/Scripts }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Electron tests
+        run: node --test electron/*.test.cjs
+
+      - name: Install dependencies
+        if: ${{ !cancelled() }}
+        run: |
+          python -m venv backend/.venv
+          "${{ matrix.venv_bin }}/python" -m pip install -e "backend[dev]"
+          npm --prefix frontend ci
+
+      - name: Backend tests
+        if: ${{ !cancelled() }}
+        run: '"${{ matrix.venv_bin }}/python" -m pytest backend/tests -v -ra --tb=short'
+
+      - name: Frontend tests
+        if: ${{ !cancelled() }}
+        run: node --test --test-concurrency=1 frontend/tests/*.test.mjs
+
+  package:
+    name: Package (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported runner, because the engine needs at least the glibc it was built with.
+          - { runner: ubuntu-22.04, label: linux-x64, venv_bin: backend/.venv/bin }
+          - { runner: windows-2025, label: windows-x64, venv_bin: backend/.venv/Scripts }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # PyInstaller bundles libusb only when the build machine has it.
+      - name: Install libusb and a virtual display (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libusb-1.0-0 libfuse2 xvfb
+      - name: Get libusb (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p "$RUNNER_TEMP/libusb"
+          cd "$RUNNER_TEMP/libusb"
+          curl -fsSL --retry 3 -o libusb.7z "$LIBUSB_WINDOWS_URL"
+          echo "$LIBUSB_WINDOWS_SHA256  libusb.7z" | sha256sum -c -
+          7z e libusb.7z MinGW64/dll/libusb-1.0.dll
+          cygpath -w "$PWD" >> "$GITHUB_PATH"
+
+      - name: Build the interface
+        run: |
+          npm ci
+          npm --prefix frontend ci
+          npm run build:frontend
+
+      - name: Build the engine
+        run: |
+          python -m venv backend/.venv
+          "${{ matrix.venv_bin }}/python" -m pip install -e "backend[dev]"
+          "${{ matrix.venv_bin }}/python" scripts/build_engine.py
+
+      - name: Build the packages (Linux)
+        if: runner.os == 'Linux'
+        run: npm run dist:linux
+      - name: Build the installer (Windows)
+        if: runner.os == 'Windows'
+        run: npm run dist:win
+
+      # Uploaded before the checks, so a package that fails them can be examined.
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacVector-${{ matrix.label }}
+          if-no-files-found: error
+          path: |
+            release/*.AppImage
+            release/*.deb
+            release/*.exe
+
+      - name: Check the packaged engine
+        run: |
+          resources=release/linux-unpacked/resources
+          if [ "$RUNNER_OS" = Windows ]; then resources=release/win-unpacked/resources; fi
+          "${{ matrix.venv_bin }}/python" scripts/check_packaged_engine.py "$resources"
+
+      - name: Install and start the deb, then start the AppImage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          dpkg-deb --info release/*.deb
+          sudo apt-get install -y ./release/*.deb
+          xvfb-run -a python scripts/check_app_start.py /usr/bin/macvector
+          chmod +x release/*.AppImage
+          xvfb-run -a python scripts/check_app_start.py "$(ls "$PWD"/release/*.AppImage)"
+
+      - name: Install, start and uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-Item release/*.exe).FullName
+          $app = "$env:RUNNER_TEMP\MacVector-installed"
+          $install = Start-Process $setup -ArgumentList '/S', '/currentuser', "/D=$app" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          python scripts/check_app_start.py "$app\MacVector.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'The installed app did not start and quit cleanly' }
+          $uninstall = Start-Process "$app\Uninstall MacVector.exe" -ArgumentList '/S', '/currentuser', "_?=$app" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$app\MacVector.exe")) { throw 'Uninstall failed' }
+
+  # The deb must also work on newer systems than the one it was built on.
+  check-deb:
+    name: Check the deb on Ubuntu 24.04 and Debian 12
+    needs: package
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: MacVector-linux-x64
+          path: packages
+
+      - name: Declared dependencies are complete on clean systems
+        run: |
+          for image in ubuntu:24.04 debian:12; do
+            echo "== $image"
+            docker run --rm -v "$PWD/packages:/packages:ro" "$image" bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends /packages/*.deb >/tmp/apt.log 2>&1 || { tail -30 /tmp/apt.log; exit 1; }
+              missing=$(ldd /opt/MacVector/macvector | grep "not found" || true)
+              if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
+              /opt/MacVector/resources/backend/macvector-engine/macvector-engine --help >/dev/null
+              echo "all libraries found, engine runs"'
+          done
+
+      - name: Install and start on Ubuntu 24.04
+        run: |
+          # When this is 1, only the setuid sandbox helper from the deb lets the app start.
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo apt-get update
+          sudo apt-get install -y xvfb ./packages/*.deb
+          stat -c '%A %U %n' /opt/MacVector/chrome-sandbox
+          xvfb-run -a python3 scripts/check_app_start.py /usr/bin/macvector

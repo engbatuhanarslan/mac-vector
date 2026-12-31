@@ -14,6 +14,9 @@ const {
 let mainWindow = null;
 let quitting = false;
 let backendProcess = null;
+// Set while the engine shuts down on Linux and Windows. Resolves when it has ended.
+let backendExit = null;
+const ENGINE_STOP_TIMEOUT_MS = 20000;
 let backendPort = Number(process.env.MACVECTOR_PORT || 8765);
 // New for every engine start. Only this process and the engine know it: the page never sees it.
 let backendToken = '';
@@ -309,8 +312,10 @@ async function startPythonBackend() {
     ];
   } else {
     const repoRoot = path.resolve(__dirname, '..');
-    const venvPy = path.join(repoRoot, 'backend', '.venv', 'bin', 'python');
-    cmd = fs.existsSync(venvPy) ? venvPy : 'python3';
+    const [venvPy, systemPy] = process.platform === 'win32'
+      ? [path.join(repoRoot, 'backend', '.venv', 'Scripts', 'python.exe'), 'python']
+      : [path.join(repoRoot, 'backend', '.venv', 'bin', 'python'), 'python3'];
+    cmd = fs.existsSync(venvPy) ? venvPy : systemPy;
     args = [
       path.join(repoRoot, 'backend', 'macvector_server.py'),
       '--host',
@@ -320,8 +325,13 @@ async function startPythonBackend() {
     ];
   }
 
+  // Windows has no SIGTERM, so there the engine stops when its input closes.
+  const stopsOnStdin = process.platform === 'win32';
+  if (stopsOnStdin) args.push('--stop-on-stdin-close');
+
   backendProcess = spawn(cmd, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [stopsOnStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    windowsHide: true, // The engine is a console program.
     env: {
       ...process.env,
       MACVECTOR_PORT: String(backendPort),
@@ -342,12 +352,43 @@ async function startPythonBackend() {
 
 function stopPythonBackend() {
   if (backendProcess && !backendProcess.killed) {
-    backendProcess.kill('SIGTERM');
+    const engine = backendProcess;
     backendProcess = null;
+    if (process.platform === 'darwin') {
+      engine.kill('SIGTERM');
+      return;
+    }
+    if (!engine.pid || engine.exitCode !== null || engine.signalCode !== null) return;
+    // The app must outlive the engine: Windows ends child processes with their parent, and an
+    // AppImage unmounts the engine's files. Ending early would lose the end of a recording.
+    backendExit = new Promise(resolve => {
+      const timer = setTimeout(() => {
+        console.error('The MacVector engine did not stop in time and was ended');
+        engine.kill('SIGKILL');
+        resolve();
+      }, ENGINE_STOP_TIMEOUT_MS);
+      engine.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    if (process.platform === 'win32') {
+      engine.stdin.on('error', () => {}); // It may have ended already.
+      engine.stdin.end();
+    } else {
+      engine.kill('SIGTERM');
+    }
   }
 }
 
-function buildNativeMacMenu() {
+// Packaged Windows builds use the icon inside the .exe, and macOS uses the bundle icon.
+function windowIcon() {
+  if (process.platform === 'linux') return path.join(__dirname, '../assets/linux/icons/256x256.png');
+  if (process.platform === 'win32' && !app.isPackaged) return path.join(__dirname, '../assets/win/MacVector.ico');
+  return undefined;
+}
+
+function buildAppMenu() {
   const sendCmd = (cmd) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('menu:command', cmd);
@@ -440,6 +481,8 @@ function buildNativeMacMenu() {
         { role: 'togglefullscreen' },
       ],
     },
+    // macOS has About in the app menu. Updates are macOS only, so they have no item here.
+    ...(process.platform === 'darwin' ? [] : [{ label: 'Help', submenu: [{ role: 'about' }] }]),
   ];
 
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
@@ -522,6 +565,7 @@ async function createWindow() {
     minHeight: 680,
     backgroundColor: '#0e1116',
     title: 'MacVector — Automotive CAN, CANdb++ & SAE J1939 Analyzer',
+    icon: windowIcon(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -556,7 +600,7 @@ async function launch() {
   try {
     splash = new BrowserWindow({
       width: 360, height: 280, frame: false, resizable: false,
-      backgroundColor: '#0e1116', title: 'Starting MacVector',
+      backgroundColor: '#0e1116', title: 'Starting MacVector', icon: windowIcon(),
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
     // Closing the startup window manually cancels the launch.
@@ -581,7 +625,7 @@ app.whenReady().then(async () => {
   if (process.platform === 'darwin' && !app.isPackaged) {
     app.dock.setIcon(path.join(__dirname, '../assets/mac/MacVector.iconset/icon_512x512@2x.png'));
   }
-  buildNativeMacMenu();
+  buildAppMenu();
   await launch();
 
   app.on('activate', async () => {
@@ -594,6 +638,15 @@ app.whenReady().then(async () => {
 app.on('before-quit', () => {
   quitting = true;
   stopPythonBackend();
+});
+
+// Windows are closed by now. Wait for the engine, then quit again.
+app.on('will-quit', (event) => {
+  if (!backendExit) return;
+  event.preventDefault();
+  const stopped = backendExit;
+  backendExit = null;
+  stopped.then(() => app.quit());
 });
 
 app.on('window-all-closed', () => {

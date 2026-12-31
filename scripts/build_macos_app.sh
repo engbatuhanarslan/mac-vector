@@ -43,29 +43,8 @@ if [ ! -d "backend/.venv" ]; then
   fi
 fi
 
-backend/.venv/bin/pyinstaller \
-  --noconfirm \
-  --clean \
-  --onedir \
-  --name macvector-engine \
-  --distpath backend/dist \
-  --workpath backend/build \
-  --specpath backend \
-  --collect-data macvector.vss \
-  --hidden-import can.interfaces.virtual \
-  --hidden-import can.interfaces.slcan \
-  --hidden-import can.interfaces.pcan \
-  --hidden-import can.interfaces.gs_usb \
-  --hidden-import can.interfaces.canalystii \
-  --hidden-import can.interfaces.udp_multicast \
-  --hidden-import can.interfaces.socketcan \
-  --hidden-import can.interfaces.iscan \
-  --hidden-import uvicorn.logging \
-  --hidden-import uvicorn.loops.auto \
-  --hidden-import uvicorn.protocols.http.auto \
-  --hidden-import uvicorn.protocols.websockets.auto \
-  --hidden-import uvicorn.lifespan.on \
-  backend/macvector_server.py
+# Linux and Windows builds share these PyInstaller options.
+backend/.venv/bin/python scripts/build_engine.py
 
 echo "==> [3/5] Installing Electron & Packaging MacVector.app..."
 npm install --no-audit --no-fund

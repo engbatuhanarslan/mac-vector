@@ -166,6 +166,35 @@ The script packages the interface, Python engine and sample DBCs under `release/
 
 To keep the MacVector icon on the disk image file in Finder, open the workflow artifact’s `.dmg.zip` with macOS Archive Utility. Downloading the raw `.dmg` can strip the file icon. The mounted disk and the app retain their icons either way.
 
+### Linux and Windows (x64)
+
+These packages are new. CI builds, installs and starts them, but they have not been tried on real PCs or with CAN adapters. User scripts and the ETS2 bridge work on macOS only, and there is no automatic update.
+
+Build on the system you want the package for. Install libusb first, because the engine bundles the copy it finds: `sudo apt install libusb-1.0-0` on Linux, or a folder on `PATH` with the MinGW64 `libusb-1.0.dll` from a [libusb release](https://github.com/libusb/libusb/releases) on Windows.
+
+```bash
+npm ci
+npm --prefix frontend ci
+npm run build:frontend
+
+# Linux
+python3 -m venv backend/.venv
+backend/.venv/bin/python -m pip install -e "backend[dev]"
+backend/.venv/bin/python scripts/build_engine.py
+npm run dist:linux
+
+# Windows
+py -3.12 -m venv backend/.venv
+backend/.venv/Scripts/python -m pip install -e "backend[dev]"
+backend/.venv/Scripts/python scripts/build_engine.py
+npm run dist:win
+```
+
+The [Linux and Windows workflow](https://github.com/engbatuhanarslan/mac-vector/actions/workflows/build-linux-windows.yml) uploads the packages as artifacts. They need Ubuntu 22.04, Debian 12 or newer, or Windows 10 or newer.
+
+- **Use the `.deb` on Ubuntu 23.10 and newer.** These versions stop an AppImage from starting its browser sandbox, and MacVector does not turn that sandbox off. The AppImage also needs `libfuse2`.
+- **Windows shows an unknown publisher warning**, because the installer is not signed.
+
 ## Development checks
 
 ```bash

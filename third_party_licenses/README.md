@@ -3,8 +3,13 @@
 ## libusb
 
 The packaged engine includes libusb 1.0 as a separate, unmodified shared
-library: `Contents/Resources/backend/macvector-engine/_internal/libusb-1.0.dylib`.
-It is used for gs_usb and CANalyst-II adapters.
+library in `backend/macvector-engine/_internal/`, inside the app's resources folder
+(`Contents/Resources` on macOS, `resources` on Linux and Windows). It is used for
+gs_usb and CANalyst-II adapters.
+
+- macOS: `libusb-1.0.dylib`
+- Linux: `libusb-1.0.so.0`, from the Ubuntu package `libusb-1.0-0`
+- Windows: `libusb-1.0.dll`, from the libusb 1.0.30 release (MinGW64 build)
 
 - Licence: GNU Lesser General Public License 2.1 or later, see `libusb-LGPL-2.1.txt`
 - Source: https://github.com/libusb/libusb
