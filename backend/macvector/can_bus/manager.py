@@ -95,6 +95,15 @@ _PCAN_ERROR_INITIALIZE = 0x4000000
 _PCAN_INVALID_HANDLES = {_PCAN_ERROR_ILLHW, _PCAN_ERROR_ILLNET, _PCAN_ERROR_ILLCLIENT}
 
 _LISTEN_ONLY_INTERFACES = {"pcan", "virtual"}
+_CAN_FD_SUPPORTED_INTERFACES = {"virtual", "pcan", "udp_multicast", "socketcan"}
+
+
+def _validate_can_fd(cfg: ChannelConfig) -> None:
+    if cfg.fd and cfg.interface not in _CAN_FD_SUPPORTED_INTERFACES:
+        raise ValueError(
+            f"CAN FD is not supported on interface '{cfg.interface}'. "
+            f"Supported CAN FD interfaces: {', '.join(sorted(_CAN_FD_SUPPORTED_INTERFACES))}."
+        )
 
 _PCAN_FD_CLOCK_HZ = 80_000_000
 _PCAN_FD_MAX_NOM_BITRATE = 1_000_000
@@ -320,6 +329,7 @@ class PythonCanChannelTransport(BusTransport):
 
     async def connect(self) -> None:
         _validate_listen_only(self.config)
+        _validate_can_fd(self.config)
         loop = asyncio.get_running_loop()
         kwargs: dict[str, Any] = {
             "interface": self.config.interface,
@@ -327,6 +337,10 @@ class PythonCanChannelTransport(BusTransport):
         }
         if self.config.interface == "virtual":
             kwargs["receive_own_messages"] = False
+            if self.config.fd:
+                kwargs["protocol"] = can.CanProtocol.CAN_FD
+        elif self.config.interface == "udp_multicast":
+            kwargs["fd"] = self.config.fd
         elif self.config.interface == "pcan" and self.config.fd:
             kwargs["fd"] = True
             kwargs["timing"] = build_pcan_fd_timing(

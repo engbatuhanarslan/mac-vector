@@ -162,6 +162,24 @@ def _detect_channels_safe(interface: str) -> list[str]:
     return channels
 
 
+def _enumerate_gs_usb_devices() -> list[Any]:
+    """Enumerate attached gs_usb USB devices without opening or claiming them."""
+    import usb.core
+    from gs_usb.gs_usb import GsUsb
+
+    return list(usb.core.find(find_all=True, custom_match=GsUsb.is_gs_usb_device) or [])
+
+
+def _enumerate_canalystii_devices() -> list[Any]:
+    """Enumerate attached CANalyst-II USB devices without opening or claiming them."""
+    import usb.core
+    from canalystii.protocol import USB_ID_PRODUCT, USB_ID_VENDOR
+
+    return list(
+        usb.core.find(find_all=True, idVendor=USB_ID_VENDOR, idProduct=USB_ID_PRODUCT) or []
+    )
+
+
 def _check_gs_usb() -> tuple[bool, list[str], str]:
     pyusb_ok = _check_module("usb")
     gs_usb_ok = _check_module("gs_usb")
@@ -178,9 +196,14 @@ def _check_gs_usb() -> tuple[bool, list[str], str]:
     if missing:
         return False, [], f"gs_usb unavailable: missing {', '.join(missing)}."
 
-    channels = _detect_channels_safe("gs_usb")
+    try:
+        devices = _enumerate_gs_usb_devices()
+    except Exception as exc:
+        return True, [], f"gs_usb driver ready, but USB device scan failed ({exc})."
+
+    channels = [str(idx) for idx in range(len(devices))]
     if channels:
-        note = f"gs_usb driver ready; detected {len(channels)} device(s)."
+        note = f"gs_usb driver ready; detected {len(channels)} device(s): {', '.join(channels)}."
     else:
         note = "gs_usb driver ready (pyusb + gs-usb + libusb); no gs_usb adapter detected."
     return True, channels, note
@@ -202,11 +225,28 @@ def _check_canalystii() -> tuple[bool, list[str], str]:
     if missing:
         return False, [], f"CANalyst-II unavailable: missing {', '.join(missing)}."
 
-    channels = _detect_channels_safe("canalystii")
-    if channels:
-        note = f"CANalyst-II driver ready; detected {len(channels)} device(s)."
+    try:
+        devices = _enumerate_canalystii_devices()
+    except Exception as exc:
+        return True, [], f"CANalyst-II driver ready, but USB device scan failed ({exc})."
+
+    count = len(devices)
+    if count == 0:
+        return (
+            True,
+            [],
+            "CANalyst-II driver ready (canalystii + pyusb + libusb); no CANalyst-II adapter detected.",
+        )
+
+    # CANalystIIBus takes CAN channel numbers ("0", "1") on device 0; connect() has no device selector.
+    channels = ["0", "1"]
+    if count == 1:
+        note = "CANalyst-II driver ready; detected 1 adapter (device 0, CAN channels 0 and 1)."
     else:
-        note = "CANalyst-II driver ready (canalystii + pyusb + libusb); no CANalyst-II adapter detected."
+        note = (
+            f"CANalyst-II driver ready; detected {count} adapters, but only device 0 "
+            "(CAN channels 0 and 1) can be selected because multi-device selection is not supported."
+        )
     return True, channels, note
 
 

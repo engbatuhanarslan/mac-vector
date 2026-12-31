@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import re
+import tomllib
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -73,6 +75,81 @@ def test_adapter_packages_importable_and_udp_multicast_opens_locally() -> None:
         bus.shutdown()
 
 
+def test_pyproject_declares_required_adapter_packages() -> None:
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    deps = data["project"]["dependencies"]
+    pkg_names = {
+        re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].strip().lower().replace("_", "-")
+        for dep in deps
+    }
+    for required in ("pyusb", "gs-usb", "canalystii", "msgpack"):
+        assert required in pkg_names, f"{required!r} missing from backend/pyproject.toml dependencies"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fd", [False, True], ids=["classic", "fd"])
+async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
+    tmp_path: Path, fd: bool
+) -> None:
+    coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
+    coord.upsert_channel(
+        ChannelConfig(
+            id="CAN1",
+            enabled=True,
+            interface="udp_multicast",
+            hardware_channel="239.74.163.2",
+            bitrate=500_000,
+            fd=fd,
+            data_bitrate=2_000_000,
+            simulator_profile="none",
+        )
+    )
+    coord.channels["CAN2"].enabled = False
+
+    q = coord.subscribe()
+    sender = can.Bus(
+        interface="udp_multicast",
+        channel="239.74.163.2",
+        hop_limit=0,
+        fd=fd,
+    )
+    try:
+        snap = await coord.start_measurement()
+        assert snap["channels"]["CAN1"]["status"] == "connected"
+
+        payload = bytes(range(12)) if fd else b"\x11\x22\x33\x44\x55\x66\x77\x88"
+        arb_id = 0x321 if fd else 0x123
+        msg = can.Message(
+            arbitration_id=arb_id,
+            data=payload,
+            is_extended_id=False,
+            is_fd=fd,
+        )
+
+        # Retry send briefly in case the receiver thread is still entering recv()
+        received = None
+        for _ in range(10):
+            sender.send(msg)
+            try:
+                rec = await asyncio.wait_for(q.get(), timeout=0.2)
+                if rec.arbitration_id == arb_id:
+                    received = rec
+                    break
+            except asyncio.TimeoutError:
+                continue
+
+        assert received is not None, f"Coordinator did not receive udp_multicast frame (fd={fd})"
+        assert received.channel == "CAN1"
+        assert received.is_fd is fd
+        assert received.dlc == len(payload)
+        assert received.data_hex == payload.hex(" ").upper()
+    finally:
+        coord.unsubscribe(q)
+        sender.shutdown()
+        await coord.stop_measurement()
+
+
 # ---------------------------------------------------------------------------
 # 2. Honest discovery in can_bus/hardware.py
 # ---------------------------------------------------------------------------
@@ -85,6 +162,8 @@ def test_hardware_discovery_honest_availability_and_no_invented_channels(
     monkeypatch.setattr(hw_mod, "_check_pcan_driver", lambda: (False, [], "PCAN unavailable"))
     monkeypatch.setattr(hw_mod, "_detect_serial_ports", lambda: [])
     monkeypatch.setattr(hw_mod, "_detect_channels_safe", lambda iface: [])
+    monkeypatch.setattr(hw_mod, "_enumerate_gs_usb_devices", lambda: [])
+    monkeypatch.setattr(hw_mod, "_enumerate_canalystii_devices", lambda: [])
 
     # Case A: only pyusb exists (canalystii, gs_usb, msgpack missing, libusb missing)
     monkeypatch.setattr(hw_mod, "_check_module", lambda name: name in ("usb", "serial"))
@@ -132,6 +211,113 @@ def test_hardware_discovery_honest_availability_and_no_invented_channels(
     assert by_name_ready["gs_usb"].detected_channels == []
     assert by_name_ready["canalystii"].driver_available is True
     assert by_name_ready["canalystii"].detected_channels == []
+
+
+def test_gs_usb_enumeration_zero_one_two_devices_and_scan_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import usb.core
+    from gs_usb.gs_usb import GS_USB_ID_PRODUCT, GS_USB_ID_VENDOR
+
+    monkeypatch.setattr(hw_mod, "_check_module", lambda name: True)
+    monkeypatch.setattr(hw_mod, "_check_libusb_backend", lambda: True)
+
+    fake_gs = SimpleNamespace(idVendor=GS_USB_ID_VENDOR, idProduct=GS_USB_ID_PRODUCT)
+    fake_other = SimpleNamespace(idVendor=0x1234, idProduct=0x5678)
+
+    def make_finder(pool: list[Any]):
+        def fake_find(*, find_all: bool = False, custom_match: Any = None, **kwargs: Any):
+            assert find_all is True
+            assert callable(custom_match)
+            return [d for d in pool if custom_match(d)]
+
+        return fake_find
+
+    # Zero matching devices (even if another USB device exists)
+    monkeypatch.setattr(usb.core, "find", make_finder([fake_other]))
+    ok, channels, note = hw_mod._check_gs_usb()
+    assert ok is True
+    assert channels == []
+    assert "no gs_usb adapter detected" in note.lower()
+
+    # One gs_usb device -> channel "0"
+    monkeypatch.setattr(usb.core, "find", make_finder([fake_other, fake_gs]))
+    ok, channels, note = hw_mod._check_gs_usb()
+    assert ok is True
+    assert channels == ["0"]
+    assert "1 device" in note.lower()
+
+    # Two gs_usb devices -> channels "0", "1"
+    monkeypatch.setattr(usb.core, "find", make_finder([fake_gs, fake_other, fake_gs]))
+    ok, channels, note = hw_mod._check_gs_usb()
+    assert ok is True
+    assert channels == ["0", "1"]
+    assert "2 device" in note.lower()
+
+    # Scan error -> note reports scan failure, NOT "no adapter detected"
+    def failing_find(**kwargs: Any):
+        raise PermissionError("USB access denied")
+
+    monkeypatch.setattr(usb.core, "find", failing_find)
+    ok, channels, note = hw_mod._check_gs_usb()
+    assert ok is True
+    assert channels == []
+    assert "scan failed" in note.lower()
+    assert "no gs_usb adapter" not in note.lower()
+
+
+def test_canalystii_enumeration_zero_one_two_devices_and_scan_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import usb.core
+    from canalystii.protocol import USB_ID_PRODUCT, USB_ID_VENDOR
+
+    monkeypatch.setattr(hw_mod, "_check_module", lambda name: True)
+    monkeypatch.setattr(hw_mod, "_check_libusb_backend", lambda: True)
+
+    fake_dev = SimpleNamespace(idVendor=USB_ID_VENDOR, idProduct=USB_ID_PRODUCT)
+
+    def make_finder(devices: list[Any]):
+        def fake_find(*, find_all: bool = False, idVendor: int | None = None, idProduct: int | None = None, **kwargs: Any):
+            assert find_all is True
+            assert idVendor == USB_ID_VENDOR
+            assert idProduct == USB_ID_PRODUCT
+            return list(devices)
+
+        return fake_find
+
+    # Zero devices -> []
+    monkeypatch.setattr(usb.core, "find", make_finder([]))
+    ok, channels, note = hw_mod._check_canalystii()
+    assert ok is True
+    assert channels == []
+    assert "no canalyst-ii adapter detected" in note.lower()
+
+    # One device -> CAN channels "0", "1" on device 0
+    monkeypatch.setattr(usb.core, "find", make_finder([fake_dev]))
+    ok, channels, note = hw_mod._check_canalystii()
+    assert ok is True
+    assert channels == ["0", "1"]
+    assert "1 adapter" in note.lower()
+
+    # Two devices -> still only device 0 channels "0", "1", with note explaining limitation
+    monkeypatch.setattr(usb.core, "find", make_finder([fake_dev, fake_dev]))
+    ok, channels, note = hw_mod._check_canalystii()
+    assert ok is True
+    assert channels == ["0", "1"]
+    assert "2 adapters" in note.lower()
+    assert "device 0" in note.lower()
+
+    # Scan error -> note reports scan failure, NOT "no adapter detected"
+    def failing_find(**kwargs: Any):
+        raise PermissionError("USB permission error")
+
+    monkeypatch.setattr(usb.core, "find", failing_find)
+    ok, channels, note = hw_mod._check_canalystii()
+    assert ok is True
+    assert channels == []
+    assert "scan failed" in note.lower()
+    assert "no canalyst-ii adapter" not in note.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +571,74 @@ async def test_pcan_fd_connect_uses_bit_timing_and_rejects_unsupported(
                 bus_spy.assert_not_called()
             finally:
                 await coord.stop_measurement()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iface", ["gs_usb", "canalystii", "slcan", "iscan"])
+async def test_can_fd_rejected_on_classic_only_interfaces_before_opening_bus(
+    tmp_path: Path, iface: str
+) -> None:
+    coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
+    coord.channels["CAN2"].enabled = False
+    coord.upsert_channel(
+        ChannelConfig(
+            id="CAN1",
+            enabled=True,
+            interface=iface,
+            hardware_channel="0",
+            bitrate=500_000,
+            fd=True,
+            data_bitrate=2_000_000,
+        )
+    )
+    bus_spy = MagicMock(side_effect=AssertionError(f"can.Bus must not open {iface} with fd=True"))
+    with patch("macvector.can_bus.manager.can.Bus", bus_spy):
+        snap = await coord.start_measurement()
+        try:
+            assert snap["channels"]["CAN1"]["status"] == "error"
+            err = (snap["channels"]["CAN1"]["error_message"] or "").lower()
+            assert "can fd is not supported" in err
+            assert iface in err
+            bus_spy.assert_not_called()
+        finally:
+            await coord.stop_measurement()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iface", ["virtual", "pcan", "udp_multicast", "socketcan"])
+async def test_can_fd_allowed_on_supported_interfaces(tmp_path: Path, iface: str) -> None:
+    coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
+    coord.channels["CAN2"].enabled = False
+    coord.upsert_channel(
+        ChannelConfig(
+            id="CAN1",
+            enabled=True,
+            interface=iface,
+            hardware_channel="vcan_fd_test" if iface == "virtual" else "PCAN_USBBUS1",
+            bitrate=500_000,
+            fd=True,
+            data_bitrate=2_000_000,
+            simulator_profile="none",
+        )
+    )
+    created: list[_FakeBus] = []
+
+    def fake_bus(**kwargs: Any) -> _FakeBus:
+        b = _FakeBus(**kwargs)
+        created.append(b)
+        return b
+
+    with patch("macvector.can_bus.manager.can.Bus", side_effect=fake_bus):
+        snap = await coord.start_measurement()
+        try:
+            assert snap["channels"]["CAN1"]["status"] == "connected"
+            assert len(created) == 1
+            if iface == "virtual":
+                assert created[0].kwargs.get("protocol") == can.CanProtocol.CAN_FD
+            else:
+                assert created[0].kwargs.get("fd") is True
+        finally:
+            await coord.stop_measurement()
 
 
 # ---------------------------------------------------------------------------
