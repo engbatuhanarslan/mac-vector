@@ -2444,7 +2444,10 @@ export const App: React.FC = () => {
               minHeight: 0,
             }}
           >
-            <RecordingReviewPanel isActive={activeTab === 'recording_review'} />
+            <RecordingReviewPanel
+              isActive={activeTab === 'recording_review'}
+              dbcSignature={dbcs.map((d) => d.dbc_id).sort().join(',')}
+            />
           </div>
         )}
 

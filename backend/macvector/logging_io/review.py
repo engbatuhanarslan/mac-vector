@@ -83,12 +83,12 @@ _INDEX_CACHE: OrderedDict[tuple[str, int, int], _RecordingIndex] = OrderedDict()
 _INDEX_CACHE_LOCK = Lock()
 
 _ACTIVE_REQUESTS_LOCK = Lock()
-_ACTIVE_REQUESTS: dict[tuple[str, str], Event] = {}
+_ACTIVE_REQUESTS: dict[tuple[str, str, str], Event] = {}
 
 
-def _begin_request(kind: str, resolved_path: str) -> Event:
-    """Cancel any earlier in-flight request of the same kind for this recording."""
-    key = (kind, resolved_path)
+def _begin_request(kind: str, resolved_path: str, client_id: str | None = None) -> Event:
+    """Cancel any earlier in-flight request of the same kind for this client and recording."""
+    key = (kind, resolved_path, client_id or "default")
     ev = Event()
     with _ACTIVE_REQUESTS_LOCK:
         prev = _ACTIVE_REQUESTS.get(key)
@@ -98,11 +98,15 @@ def _begin_request(kind: str, resolved_path: str) -> Event:
     return ev
 
 
-def _finish_request(kind: str, resolved_path: str, ev: Event) -> None:
-    key = (kind, resolved_path)
+def _finish_request(kind: str, resolved_path: str, ev: Event, client_id: str | None = None) -> None:
+    key = (kind, resolved_path, client_id or "default")
     with _ACTIVE_REQUESTS_LOCK:
         if _ACTIVE_REQUESTS.get(key) is ev:
             _ACTIVE_REQUESTS.pop(key, None)
+
+
+def _rel_time_rounded(ts: float, start_time: float) -> float:
+    return round(ts - start_time, 6)
 
 
 def _format_id_hex(arb_id: int, is_extended: bool) -> str:
@@ -1065,9 +1069,9 @@ def _to_frame_record(
     dbc_engine: DbcEngine,
 ) -> CanFrameRecord:
     pgn: int | None = None
-    j1939_info: j1939.J1939Info | None = None
+    j1939_info: J1939FrameInfo | None = None
     if is_ext and not is_error:
-        j1939_info = j1939.parse_j1939_id(arb)
+        j1939_info = j1939.decode_j1939_id(arb)
         pgn = j1939_info.pgn
 
     msg_name: str | None = None
@@ -1079,7 +1083,7 @@ def _to_frame_record(
             dbc_ids, arb, data, is_ext, pgn
         )
 
-    rel_time = ts - start_time
+    rel_time = _rel_time_rounded(ts, start_time)
     dt = (ts - prev_ts) if prev_ts is not None else 0.0
     if not math.isfinite(dt):
         dt = 0.0
@@ -1087,7 +1091,7 @@ def _to_frame_record(
     return CanFrameRecord(
         seq=seq,
         timestamp=ts,
-        rel_time=round(rel_time, 6),
+        rel_time=rel_time,
         dt=round(dt, 6),
         channel=ch,
         direction="Tx" if direction == "Tx" else "Rx",
@@ -1104,22 +1108,42 @@ def _to_frame_record(
         message_name=msg_name,
         sender=sender,
         signals=decoded_signals,
-        j1939=_j1939_model(j1939_info),
+        j1939=j1939_info,
     )
+
+
+def _find_checkpoint_containing_index(checkpoints: list[_Checkpoint], frame_index: int) -> int:
+    """Return index of the last checkpoint whose ``frame_index <= target``."""
+    if not checkpoints:
+        return -1
+    lo, hi = 0, len(checkpoints) - 1
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if checkpoints[mid].frame_index <= frame_index:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def _resolve_cursor_values(
     index: _RecordingIndex,
     signal_keys: list[str],
-    target_ts: float,
+    target_rel_t: float,
     start_time: float,
-    search_cp_idx: int,
     already_seen_rows: list[_RawRow],
     channel_dbc_ids: dict[str, list[str]],
     dbc_engine: DbcEngine,
     cancel_event: Event | None,
 ) -> dict[str, dict[str, Any]]:
-    """Find the exact last decoded sample at or before ``target_ts`` for each requested signal."""
+    """Find the exact last decoded sample with ``round(ts - start_time, 6) <= target_rel_t``.
+
+    For monotonic logs, scans backwards from the checkpoint containing the earliest seen row
+    (never from a stale ``best - 1`` checkpoint). For out-of-order logs, scans overlapping
+    checkpoints and selects the latest matching sample by ``(rel_time, seq)``.
+    """
     if not signal_keys:
         return {}
     selected = list(dict.fromkeys(k.strip() for k in signal_keys if k and k.strip()))[:MAX_SIGNALS_SELECTED]
@@ -1142,22 +1166,123 @@ def _resolve_cursor_values(
         targets_by_fkey.setdefault(fkey, []).append((key, info["signal_name"]))
         remaining.add(key)
 
-    def inspect_row(row: _RawRow) -> None:
-        if not remaining:
-            return
+    def _decode_row(row: _RawRow) -> tuple[float, int, float, dict[str, DecodedSignalValue]] | None:
         idx, ts, ch, _dir, arb, data, is_ext, _is_fd, is_remote, is_error = row
-        if ts > target_ts + 1e-9 or is_error or is_remote:
-            return
+        if is_error or is_remote:
+            return None
+        row_rel = _rel_time_rounded(ts, start_time)
+        if row_rel > target_rel_t:
+            return None
         targets = targets_by_fkey.get((ch, arb, is_ext))
         if not targets:
-            return
+            return None
         dbc_ids = channel_dbc_ids.get(ch)
         if not dbc_ids:
-            return
+            return None
         pgn = j1939.extract_pgn_from_dbc_frame_id(arb) if is_ext else None
         _msg_name, _sender, decoded = dbc_engine.decode_frame(dbc_ids, arb, data, is_ext, pgn)
         if not decoded:
+            return None
+        return row_rel, idx + 1, ts, decoded
+
+    if index.has_out_of_order:
+        # Out-of-order: scan all checkpoints that could hold a frame <= target_rel_t
+        # (bounded by MAX_CURSOR_BACKSCAN_FRAMES) and pick the latest (row_rel, seq).
+        target_abs = start_time + target_rel_t
+        best_for_key: dict[str, tuple[float, int, dict[str, Any]]] = {}
+        scanned = 0
+        hit_limit = False
+
+        if index.checkpoints:
+            for ci, cp in enumerate(index.checkpoints):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if cp.min_ts > target_abs + 1e-6:
+                    continue
+                if scanned >= MAX_CURSOR_BACKSCAN_FRAMES:
+                    hit_limit = True
+                    break
+                chunk = _iter_single_checkpoint(index, ci, cancel_event)
+                for row in chunk:
+                    if scanned >= MAX_CURSOR_BACKSCAN_FRAMES:
+                        hit_limit = True
+                        break
+                    scanned += 1
+                    parsed = _decode_row(row)
+                    if parsed is None:
+                        continue
+                    row_rel, seq, ts, decoded = parsed
+                    targets = targets_by_fkey[(row[2], row[4], row[6])]
+                    for full_key, sig_name in targets:
+                        entry = decoded.get(sig_name)
+                        if entry is None or entry.value is None or (isinstance(entry.value, float) and not math.isfinite(entry.value)):
+                            continue
+                        prev = best_for_key.get(full_key)
+                        if prev is None or (row_rel, seq) >= (prev[0], prev[1]):
+                            best_for_key[full_key] = (
+                                row_rel,
+                                seq,
+                                {
+                                    "value": entry.value,
+                                    "unit": entry.unit or "",
+                                    "timestamp": ts,
+                                    "rel_time": row_rel,
+                                    "seq": seq,
+                                    "status": "ok",
+                                },
+                            )
+        else:
+            for row in already_seen_rows:
+                scanned += 1
+                parsed = _decode_row(row)
+                if parsed is None:
+                    continue
+                row_rel, seq, ts, decoded = parsed
+                targets = targets_by_fkey[(row[2], row[4], row[6])]
+                for full_key, sig_name in targets:
+                    entry = decoded.get(sig_name)
+                    if entry is None or entry.value is None or (isinstance(entry.value, float) and not math.isfinite(entry.value)):
+                        continue
+                    prev = best_for_key.get(full_key)
+                    if prev is None or (row_rel, seq) >= (prev[0], prev[1]):
+                        best_for_key[full_key] = (
+                            row_rel,
+                            seq,
+                            {
+                                "value": entry.value,
+                                "unit": entry.unit or "",
+                                "timestamp": ts,
+                                "rel_time": row_rel,
+                                "seq": seq,
+                                "status": "ok",
+                            },
+                        )
+
+        for key in remaining:
+            found = best_for_key.get(key)
+            if found is not None:
+                result[key] = found[2]
+            else:
+                result[key] = {
+                    "value": None,
+                    "unit": by_key[key]["unit"],
+                    "timestamp": None,
+                    "rel_time": None,
+                    "seq": None,
+                    "status": "not_in_scan_limit" if hit_limit else "not_found",
+                }
+        return result
+
+    # Monotonic (ordered) path: reverse scan from window, then backwards from the checkpoint
+    # that ACTUALLY contains earliest_seen_idx down to checkpoint 0.
+    def inspect_row(row: _RawRow) -> None:
+        if not remaining:
             return
+        parsed = _decode_row(row)
+        if parsed is None:
+            return
+        row_rel, seq, ts, decoded = parsed
+        targets = targets_by_fkey[(row[2], row[4], row[6])]
         for full_key, sig_name in targets:
             if full_key not in remaining:
                 continue
@@ -1171,30 +1296,27 @@ def _resolve_cursor_values(
                 "value": val,
                 "unit": entry.unit or "",
                 "timestamp": ts,
-                "rel_time": round(max(0.0, ts - start_time), 6),
-                "seq": idx + 1,
+                "rel_time": row_rel,
+                "seq": seq,
                 "status": "ok",
             }
             remaining.discard(full_key)
 
     scanned = 0
-    # 1. Check already-read rows around target_ts in reverse order (covers normal-rate signals in 0 extra I/O).
     for row in reversed(already_seen_rows):
         if not remaining:
             break
         scanned += 1
         inspect_row(row)
 
-    # 2. For slow signals not found inside the Trace window, walk backwards through earlier checkpoints.
     if remaining and index.checkpoints:
         earliest_seen_idx = already_seen_rows[0][0] if already_seen_rows else index.frame_count
-        for ci in range(search_cp_idx, -1, -1):
+        start_ci = _find_checkpoint_containing_index(index.checkpoints, max(0, earliest_seen_idx - 1))
+        for ci in range(start_ci, -1, -1):
             if not remaining or scanned >= MAX_CURSOR_BACKSCAN_FRAMES:
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
-            if index.checkpoints[ci].frame_index >= earliest_seen_idx:
-                continue
             chunk = _iter_single_checkpoint(index, ci, cancel_event)
             for row in reversed(chunk):
                 if row[0] >= earliest_seen_idx:
@@ -1226,6 +1348,7 @@ def get_review_frame_window(
     limit: int = DEFAULT_TRACE_WINDOW_FRAMES,
     before: int | None = None,
     signal_keys: list[str] | None = None,
+    client_id: str | None = None,
     channel_dbc_ids: dict[str, list[str]],
     dbc_engine: DbcEngine,
 ) -> dict[str, Any]:
@@ -1240,7 +1363,7 @@ def get_review_frame_window(
     )
 
     resolved_key = str(path.resolve())
-    cancel_event = _begin_request("frames", resolved_key)
+    cancel_event = _begin_request("frames", resolved_key, client_id)
     try:
         index = _get_or_build_index(path)
         if cancel_event.is_set():
@@ -1261,7 +1384,8 @@ def get_review_frame_window(
             }
 
         clamped_time = max(0.0, min(time_s, index.duration_s))
-        target_ts = index.start_time + clamped_time
+        target_rel_t = round(clamped_time, 6)
+        target_ts = index.start_time + target_rel_t
 
         cp_idx = _find_seek_checkpoint_index(index.checkpoints, target_ts, index.has_out_of_order)
         rows_iter = _iter_rows_from_checkpoint(index, cp_idx, cancel_event)
@@ -1272,16 +1396,16 @@ def get_review_frame_window(
         for row in rows_iter:
             if cancel_event.is_set():
                 return {
-                    "filename": filename, "time_s": round(clamped_time, 6),
+                    "filename": filename, "time_s": target_rel_t,
                     "total_frames": index.frame_count,
                     "window_start_index": 0, "window_end_index": 0,
                     "window_start_time_s": 0.0, "window_end_time_s": 0.0,
                     "frames": [], "limit": bounded_limit, "truncated": False,
                     "cursor_values": {}, "cancelled": True,
                 }
-            ts = row[1]
+            row_rel = _rel_time_rounded(row[1], index.start_time)
             if not found_target:
-                if ts <= target_ts + 1e-9:
+                if row_rel <= target_rel_t:
                     if before_count > 0:
                         before_buf.append(row)
                         if len(before_buf) > before_count:
@@ -1298,13 +1422,11 @@ def get_review_frame_window(
         if not found_target:
             window_rows = before_buf[-bounded_limit:]
 
-        # Exact decoded sample at or before target_ts (separate from downsampled plot points).
         cursor_values = _resolve_cursor_values(
             index=index,
             signal_keys=signal_keys or [],
-            target_ts=target_ts,
+            target_rel_t=target_rel_t,
             start_time=index.start_time,
-            search_cp_idx=cp_idx,
             already_seen_rows=window_rows,
             channel_dbc_ids=channel_dbc_ids,
             dbc_engine=dbc_engine,
@@ -1313,7 +1435,7 @@ def get_review_frame_window(
 
         if cancel_event.is_set():
             return {
-                "filename": filename, "time_s": round(clamped_time, 6),
+                "filename": filename, "time_s": target_rel_t,
                 "total_frames": index.frame_count,
                 "window_start_index": 0, "window_end_index": 0,
                 "window_start_time_s": 0.0, "window_end_time_s": 0.0,
@@ -1346,17 +1468,17 @@ def get_review_frame_window(
 
         win_start_idx = window_rows[0][0] if window_rows else 0
         win_end_idx = window_rows[-1][0] if window_rows else 0
-        win_start_s = max(0.0, window_rows[0][1] - index.start_time) if window_rows else 0.0
-        win_end_s = max(0.0, window_rows[-1][1] - index.start_time) if window_rows else 0.0
+        win_start_s = max(0.0, _rel_time_rounded(window_rows[0][1], index.start_time)) if window_rows else 0.0
+        win_end_s = max(0.0, _rel_time_rounded(window_rows[-1][1], index.start_time)) if window_rows else 0.0
 
         return {
             "filename": filename,
-            "time_s": round(clamped_time, 6),
+            "time_s": target_rel_t,
             "total_frames": index.frame_count,
             "window_start_index": win_start_idx,
             "window_end_index": win_end_idx,
-            "window_start_time_s": round(win_start_s, 6),
-            "window_end_time_s": round(win_end_s, 6),
+            "window_start_time_s": win_start_s,
+            "window_end_time_s": win_end_s,
             "frames": records,
             "limit": bounded_limit,
             "truncated": index.truncated or index.frame_count > len(records),
@@ -1364,7 +1486,7 @@ def get_review_frame_window(
             "cancelled": False,
         }
     finally:
-        _finish_request("frames", resolved_key, cancel_event)
+        _finish_request("frames", resolved_key, cancel_event, client_id)
 
 
 @dataclass
@@ -1469,6 +1591,7 @@ def get_review_signal_series(
     start_s: float | None = None,
     end_s: float | None = None,
     buckets: int = DEFAULT_SIGNAL_BUCKETS,
+    client_id: str | None = None,
     channel_dbc_ids: dict[str, list[str]],
     dbc_engine: DbcEngine,
 ) -> dict[str, Any]:
@@ -1492,7 +1615,7 @@ def get_review_signal_series(
     selected_keys = unique_requested[:MAX_SIGNALS_SELECTED]
 
     resolved_key = str(path.resolve())
-    cancel_event = _begin_request("signals", resolved_key)
+    cancel_event = _begin_request("signals", resolved_key, client_id)
     try:
         index = _get_or_build_index(path)
         if cancel_event.is_set():
@@ -1624,4 +1747,4 @@ def get_review_signal_series(
             "cancelled": False,
         }
     finally:
-        _finish_request("signals", resolved_key, cancel_event)
+        _finish_request("signals", resolved_key, cancel_event, client_id)

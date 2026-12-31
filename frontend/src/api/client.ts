@@ -235,6 +235,7 @@ export const api = {
     limit?: number;
     before?: number;
     signal_keys?: string[];
+    client_id?: string;
   }) =>
     apiJson<RecordingReviewFramesResponse>('/api/logging/review/frames', {
       method: 'POST',
@@ -246,6 +247,7 @@ export const api = {
     start_s?: number;
     end_s?: number;
     buckets?: number;
+    client_id?: string;
   }) =>
     apiJson<RecordingReviewSignalsResponse>('/api/logging/review/signals', {
       method: 'POST',

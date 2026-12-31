@@ -752,6 +752,7 @@ def create_app(
                 limit=req.limit,
                 before=req.before,
                 signal_keys=req.signal_keys,
+                client_id=req.client_id,
                 channel_dbc_ids=channel_dbc_ids,
                 dbc_engine=dbc_snapshot,
             )
@@ -773,6 +774,7 @@ def create_app(
                 start_s=req.start_s,
                 end_s=req.end_s,
                 buckets=req.buckets,
+                client_id=req.client_id,
                 channel_dbc_ids=channel_dbc_ids,
                 dbc_engine=dbc_snapshot,
             )

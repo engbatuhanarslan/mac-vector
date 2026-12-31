@@ -29,6 +29,7 @@ import './RecordingReview.css';
 
 interface RecordingReviewPanelProps {
   isActive?: boolean;
+  dbcSignature?: string;
 }
 
 const PLOT_PAD_LEFT = 48;
@@ -36,7 +37,10 @@ const PLOT_PAD_RIGHT = 28;
 const PLOT_PAD_TOP = 10;
 const PLOT_PAD_BOTTOM = 20;
 
-export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isActive = true }) => {
+export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
+  isActive = true,
+  dbcSignature = '',
+}) => {
   const [files, setFiles] = useState<LogFileMetadata[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>('');
   const [summary, setSummary] = useState<RecordingReviewSummary | null>(null);
@@ -59,6 +63,8 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
   const [loadingFrames, setLoadingFrames] = useState<boolean>(false);
   const [loadingSignals, setLoadingSignals] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [framesError, setFramesError] = useState<string | null>(null);
+  const [signalsError, setSignalsError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -68,12 +74,21 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
 
   const openGateRef = useRef(createRequestGate());
   const signalsGateRef = useRef(createRequestGate());
+  const clientIdRef = useRef<string>(
+    `rr-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`
+  );
   const draggingTimelineRef = useRef(false);
   const draggingPlotRef = useRef(false);
   const selectedKeysRef = useRef<string[]>([]);
+  const summaryRef = useRef<RecordingReviewSummary | null>(null);
+  const cursorTimeRef = useRef<number>(0);
+  const needsRefetchOnActiveRef = useRef<boolean>(false);
+  const lastDbcSigRef = useRef<string>(dbcSignature);
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
   selectedKeysRef.current = selectedSignalKeys;
+  summaryRef.current = summary;
+  cursorTimeRef.current = cursorTimeS;
 
   const frameSchedulerRef = useRef(
     createSingleFlightFrameScheduler(async (target, reqToken) => {
@@ -84,6 +99,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
           time_s: target.timeS,
           limit: REVIEW_TRACE_WINDOW_LIMIT,
           signal_keys: target.signalKeys,
+          client_id: clientIdRef.current,
         });
         if (res.cancelled || !frameSchedulerRef.current.isLatest(reqToken)) return;
         setFrames(res.frames);
@@ -94,10 +110,11 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
           totalFrames: res.total_frames,
           truncated: res.truncated,
         });
-        setError(null);
+        setFramesError(null);
+        needsRefetchOnActiveRef.current = false;
       } catch (err) {
         if (!frameSchedulerRef.current.isLatest(reqToken)) return;
-        setError(err instanceof Error ? err.message : String(err));
+        setFramesError(err instanceof Error ? err.message : String(err));
       } finally {
         if (frameSchedulerRef.current.isLatest(reqToken)) {
           setLoadingFrames(false);
@@ -128,9 +145,23 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
   useEffect(() => {
     if (isActive) {
       void refreshFiles();
+      const openSummary = summaryRef.current;
+      if (needsRefetchOnActiveRef.current && openSummary && !openSummary.empty) {
+        needsRefetchOnActiveRef.current = false;
+        frameSchedulerRef.current.requestImmediate({
+          filename: openSummary.filename,
+          timeS: cursorTimeRef.current,
+          signalKeys: selectedKeysRef.current,
+        });
+      }
     } else {
-      // Cancel any pending debounced frame fetch while hidden so we do no work in background.
+      // If a frame request is in flight or queued when leaving the tab, cancel it cleanly
+      // and mark it for refetch when returning so the UI never gets stuck on "Loading window…".
+      if (frameSchedulerRef.current.isInFlight()) {
+        needsRefetchOnActiveRef.current = true;
+      }
       frameSchedulerRef.current.cancel();
+      setLoadingFrames(false);
     }
   }, [isActive, refreshFiles]);
 
@@ -155,14 +186,15 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
         start_s: 0,
         end_s: durationS,
         buckets: REVIEW_SIGNAL_BUCKETS,
+        client_id: clientIdRef.current,
       });
       if (res.cancelled || !signalsGateRef.current.isLatest(token)) return;
       setSeries(res.series);
       setSignalsTruncated(res.truncated);
-      setError(null);
+      setSignalsError(null);
     } catch (err) {
       if (!signalsGateRef.current.isLatest(token)) return;
-      setError(err instanceof Error ? err.message : String(err));
+      setSignalsError(err instanceof Error ? err.message : String(err));
     } finally {
       if (signalsGateRef.current.isLatest(token)) {
         setLoadingSignals(false);
@@ -171,35 +203,43 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
   }, []);
 
   const handleOpenRecording = useCallback(
-    async (filename: string) => {
+    async (filename: string, options?: { preserveCursor?: boolean }) => {
       if (!filename) return;
       const token = openGateRef.current.next();
       frameSchedulerRef.current.cancel();
       signalsGateRef.current.invalidate();
+      needsRefetchOnActiveRef.current = false;
       setOpening(true);
       setError(null);
+      setFramesError(null);
+      setSignalsError(null);
       setSelectedFile(filename);
       try {
         const res = await api.openRecordingReview(filename);
         if (!openGateRef.current.isLatest(token)) return;
+        const keepCursor = Boolean(options?.preserveCursor);
+        const nextCursor = keepCursor ? clampCursorTime(cursorTimeRef.current, res.duration_s) : 0;
+        const availableKeys = new Set(res.signals.map((s) => s.key));
+        const nextKeys = keepCursor
+          ? selectedKeysRef.current.filter((k) => availableKeys.has(k))
+          : res.signals.slice(0, Math.min(3, res.signals.length)).map((s) => s.key);
         setSummary(res);
-        setCursorTimeS(0);
+        setCursorTimeS(nextCursor);
         setFrames([]);
         setCursorValues({});
         setWindowInfo(null);
         setSeries([]);
         setSignalsTruncated(false);
-        const initialKeys = res.signals.slice(0, Math.min(3, res.signals.length)).map((s) => s.key);
-        setSelectedSignalKeys(initialKeys);
-        selectedKeysRef.current = initialKeys;
+        setSelectedSignalKeys(nextKeys);
+        selectedKeysRef.current = nextKeys;
         if (!res.empty) {
           frameSchedulerRef.current.requestImmediate({
             filename: res.filename,
-            timeS: 0,
-            signalKeys: initialKeys,
+            timeS: nextCursor,
+            signalKeys: nextKeys,
           });
-          if (initialKeys.length > 0) {
-            void loadSignals(res.filename, initialKeys, res.duration_s);
+          if (nextKeys.length > 0) {
+            void loadSignals(res.filename, nextKeys, res.duration_s);
           }
         }
       } catch (err) {
@@ -220,6 +260,16 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
     },
     [loadSignals]
   );
+
+  // Refresh the signal catalog when DBCs are added/removed while a recording is open.
+  useEffect(() => {
+    if (dbcSignature === lastDbcSigRef.current) return;
+    lastDbcSigRef.current = dbcSignature;
+    const openSummary = summaryRef.current;
+    if (openSummary && isActiveRef.current) {
+      void handleOpenRecording(openSummary.filename, { preserveCursor: true });
+    }
+  }, [dbcSignature, handleOpenRecording]);
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -538,6 +588,8 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
       </div>
 
       {(error ||
+        framesError ||
+        signalsError ||
         anyTruncation ||
         (summary && !summary.empty && !summary.has_dbc_match) ||
         summary?.has_out_of_order) && (
@@ -545,6 +597,16 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({ isAc
           {error && (
             <div id="rr-error-banner" className="rr-notice rr-notice-error" role="alert">
               {error}
+            </div>
+          )}
+          {framesError && (
+            <div id="rr-frames-error-banner" className="rr-notice rr-notice-error" role="alert">
+              Trace window error: {framesError}
+            </div>
+          )}
+          {signalsError && (
+            <div id="rr-signals-error-banner" className="rr-notice rr-notice-error" role="alert">
+              Signal plot error: {signalsError}
             </div>
           )}
           {summary && !summary.empty && !summary.has_dbc_match && (

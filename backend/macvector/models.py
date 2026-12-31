@@ -264,6 +264,7 @@ class RecordingReviewFramesRequest(BaseModel):
     limit: int = Field(default=250, ge=1, le=1_000)
     before: int | None = Field(default=None, ge=0, le=999)
     signal_keys: list[str] = Field(default_factory=list)
+    client_id: str | None = Field(default=None, max_length=64)
 
 
 class RecordingReviewSignalsRequest(BaseModel):
@@ -272,3 +273,4 @@ class RecordingReviewSignalsRequest(BaseModel):
     start_s: float | None = None
     end_s: float | None = None
     buckets: int = Field(default=400, ge=10, le=1_000)
+    client_id: str | None = Field(default=None, max_length=64)

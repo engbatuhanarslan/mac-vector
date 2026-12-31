@@ -480,3 +480,170 @@ def test_window_limit_validation(tmp_path: Path) -> None:
         json={"filename": "any.csv", "time_s": 0.0, "limit": MAX_TRACE_WINDOW_FRAMES + 1},
     )
     assert resp.status_code == 422
+
+
+def test_extended_j1939_frames_endpoint_with_and_without_dbc(tmp_path: Path) -> None:
+    """Regression test for Bug #1: 29-bit extended frames must return 200 with valid j1939 info."""
+    # Without matching DBC (plain extended frame 0x18FF1234)
+    client_no_dbc = _make_client(tmp_path)
+    rec_dir = tmp_path / "recordings"
+    _write_csv(
+        rec_dir / "ext_raw.csv",
+        [
+            (1.0, "CAN1", "Rx", 0x18FF1234, b"\x01\x02\x03\x04\x05\x06\x07\x08", True),
+            (1.1, "CAN1", "Rx", 0x18FF1234, b"\x11\x12\x13\x14\x15\x16\x17\x18", True),
+        ],
+    )
+    assert client_no_dbc.post("/api/logging/review/open", json={"filename": "ext_raw.csv"}).status_code == 200
+    r_raw = client_no_dbc.post(
+        "/api/logging/review/frames",
+        json={"filename": "ext_raw.csv", "time_s": 0.0, "limit": 10},
+    )
+    assert r_raw.status_code == 200
+    raw_frames = r_raw.json()["frames"]
+    assert len(raw_frames) == 2
+    assert raw_frames[0]["j1939"]["sa_hex"] == "0x34"
+    assert raw_frames[0]["j1939"]["pgn_hex"] == "0x0FF12"
+
+    # With J1939 DBC on CAN2, alternating SA 0x00 and SA 0x21
+    client = _make_client(tmp_path / "j1939_case", j1939_can2=True)
+    j_dir = tmp_path / "j1939_case" / "recordings"
+    rows = [
+        (10.0, "CAN2", "Rx", 0x0CF00400, bytes([0, 0, 0, 0x40, 0x1F, 0, 0, 0]), True),  # 1000 rpm
+        (10.1, "CAN2", "Rx", 0x0CF00421, bytes([0, 0, 0, 0x80, 0x3E, 0, 0, 0]), True),  # 2000 rpm
+    ]
+    _write_csv(j_dir / "j1939_frames.csv", rows)
+    opened = client.post("/api/logging/review/open", json={"filename": "j1939_frames.csv"}).json()
+    rpm_00 = next(s for s in opened["signals"] if s["id_hex"] == "0x0CF00400" and s["unit"] == "rpm")
+    rpm_21 = next(s for s in opened["signals"] if s["id_hex"] == "0x0CF00421" and s["signal_name"] == rpm_00["signal_name"])
+
+    r_frames = client.post(
+        "/api/logging/review/frames",
+        json={
+            "filename": "j1939_frames.csv",
+            "time_s": 0.1,
+            "limit": 10,
+            "signal_keys": [rpm_00["key"], rpm_21["key"]],
+        },
+    )
+    assert r_frames.status_code == 200
+    body = r_frames.json()
+    assert len(body["frames"]) == 2
+    assert body["frames"][0]["j1939"]["sa_hex"] == "0x00"
+    assert body["frames"][1]["j1939"]["sa_hex"] == "0x21"
+    cv = body["cursor_values"]
+    assert cv[rpm_00["key"]]["status"] == "ok"
+    assert cv[rpm_21["key"]]["status"] == "ok"
+    assert cv[rpm_00["key"]]["value"] != cv[rpm_21["key"]]["value"]
+
+
+def test_sparse_signal_cursor_across_checkpoint_boundaries(tmp_path: Path) -> None:
+    """Regression test for Bug #3: sparse signal inside the window's own checkpoint must be found."""
+    client = _make_client(tmp_path, load_dbc=True)
+    rec_dir = tmp_path / "recordings"
+    dbc_loaded = client.app.state.coordinator.dbc_engine.get_loaded("dbc_powertrain_ev")
+    assert dbc_loaded is not None
+    std_msgs = [m for m in dbc_loaded.db.messages if not m.is_extended_frame and m.signals]
+    sparse_msg = std_msgs[0]
+    sparse_sig = sparse_msg.signals[0]
+    lo = sparse_sig.minimum if sparse_sig.minimum is not None else 0.0
+    hi = sparse_sig.maximum if sparse_sig.maximum is not None else (lo + 10.0)
+
+    def enc(v: float) -> bytes:
+        payload = {s.name: (s.minimum if s.minimum is not None else 0) for s in sparse_msg.signals}
+        payload[sparse_sig.name] = max(lo, min(hi, v))
+        return sparse_msg.encode(payload, strict=False)
+
+    # 9,000 frames (>2 checkpoints of 4096): sparse message appears every 1,000 frames.
+    rows = []
+    expected_at: list[tuple[float, float]] = []
+    for i in range(9000):
+        t = i * 0.001
+        if i % 1000 == 0:
+            val = lo + (hi - lo) * ((i // 1000) / 8.0)
+            data = enc(val)
+            rows.append((t, "CAN1", "Rx", sparse_msg.frame_id, data, False))
+            decoded = sparse_msg.decode(data, decode_choices=False)[sparse_sig.name]
+            expected_at.append((round(t, 6), float(decoded)))
+        else:
+            rows.append((t, "CAN1", "Rx", 0x555, b"\x00\x00\x00\x00\x00\x00\x00\x00", False))
+
+    _write_csv(rec_dir / "sparse_cp.csv", rows)
+    key = make_signal_key("CAN1", sparse_msg.frame_id, False, sparse_msg.name, sparse_sig.name)
+    assert client.post("/api/logging/review/open", json={"filename": "sparse_cp.csv"}).status_code == 200
+
+    # Check cursors just inside checkpoint 2 (e.g. 5.6s where last sparse sample was 5.0s, inside same checkpoint!).
+    for probe_t in (0.5, 4.05, 4.5, 5.6, 8.2, 8.99):
+        exp = max((e for e in expected_at if e[0] <= probe_t), key=lambda x: x[0])
+        win = client.post(
+            "/api/logging/review/frames",
+            json={"filename": "sparse_cp.csv", "time_s": probe_t, "limit": 50, "signal_keys": [key]},
+        ).json()
+        cv = win["cursor_values"][key]
+        assert cv["status"] == "ok"
+        assert cv["rel_time"] == pytest.approx(exp[0], abs=1e-6), f"mismatch at {probe_t}"
+        assert cv["value"] == pytest.approx(exp[1], rel=1e-3, abs=1e-3)
+
+
+def test_epoch_timestamp_rounding_and_same_microsecond_tie(tmp_path: Path) -> None:
+    """Regression test for Bug #4: clicking a row using rounded rel_time matches that exact row."""
+    client = _make_client(tmp_path, load_dbc=True)
+    rec_dir = tmp_path / "recordings"
+    dbc_loaded = client.app.state.coordinator.dbc_engine.get_loaded("dbc_powertrain_ev")
+    assert dbc_loaded is not None
+    msg = next(m for m in dbc_loaded.db.messages if not m.is_extended_frame and m.signals)
+    sig = msg.signals[0]
+    lo = sig.minimum if sig.minimum is not None else 0.0
+    hi = sig.maximum if sig.maximum is not None else (lo + 10.0)
+
+    def enc(frac: float) -> bytes:
+        payload = {s.name: (s.minimum if s.minimum is not None else 0) for s in msg.signals}
+        payload[sig.name] = max(lo, min(hi, lo + (hi - lo) * frac))
+        return msg.encode(payload, strict=False)
+
+    base = 1767200000.123456
+    # First pair forces sub-microsecond rounding; second pair shares the exact same microsecond (last wins).
+    rows = [
+        (base, "CAN1", "Rx", msg.frame_id, enc(0.0), False),
+        (base + 0.0100004, "CAN1", "Rx", msg.frame_id, enc(0.5), False),
+        (base + 0.0200001, "CAN1", "Rx", msg.frame_id, enc(0.25), False),
+        (base + 0.0200004, "CAN1", "Rx", msg.frame_id, enc(0.75), False),
+    ]
+    _write_csv(rec_dir / "epoch_tie.csv", rows)
+    key = make_signal_key("CAN1", msg.frame_id, False, msg.name, sig.name)
+    assert client.post("/api/logging/review/open", json={"filename": "epoch_tie.csv"}).status_code == 200
+
+    first_win = client.post(
+        "/api/logging/review/frames",
+        json={"filename": "epoch_tie.csv", "time_s": 0.0, "limit": 20, "signal_keys": [key]},
+    ).json()
+    frames = first_win["frames"]
+
+    # Clicking row 2 via its rounded rel_time must return row 2's value, never row 1!
+    clicked_rel = frames[1]["rel_time"]
+    row2_val = frames[1]["signals"][sig.name]["value"]
+    win2 = client.post(
+        "/api/logging/review/frames",
+        json={"filename": "epoch_tie.csv", "time_s": clicked_rel, "limit": 20, "signal_keys": [key]},
+    ).json()
+    assert win2["cursor_values"][key]["status"] == "ok"
+    assert win2["cursor_values"][key]["value"] == pytest.approx(row2_val, rel=1e-4, abs=1e-4)
+
+    # Same-microsecond pair (rows 3 & 4): last frame in file order (row 4) wins deterministically.
+    tie_rel = frames[3]["rel_time"]
+    row4_val = frames[3]["signals"][sig.name]["value"]
+    win_tie = client.post(
+        "/api/logging/review/frames",
+        json={"filename": "epoch_tie.csv", "time_s": tie_rel, "limit": 20, "signal_keys": [key]},
+    ).json()
+    assert win_tie["cursor_values"][key]["value"] == pytest.approx(row4_val, rel=1e-4, abs=1e-4)
+
+
+def test_cancellation_isolated_per_client_id() -> None:
+    """Check (a): two different clients reviewing the same file must not cancel each other."""
+    ev_a = _begin_request("frames", "/same/file.csv", "client-a")
+    ev_b = _begin_request("frames", "/same/file.csv", "client-b")
+    assert ev_a.is_set() is False
+    assert ev_b.is_set() is False
+    _finish_request("frames", "/same/file.csv", ev_a, "client-a")
+    _finish_request("frames", "/same/file.csv", ev_b, "client-b")
