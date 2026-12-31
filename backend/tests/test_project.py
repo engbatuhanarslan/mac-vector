@@ -31,6 +31,7 @@ def test_roundtrip_with_custom_dbc_and_tx(workspace):
         "signal_values": {"Speed": 321}, "periodic": True, "period_ms": 200,
     }).json()
     project = client.get("/api/project").json()
+    assert project["version"] == 2
     assert len(project["databases"]) == 3
     assert project["tx_messages"] == [message]
     assert "active" not in message
@@ -75,3 +76,20 @@ def test_block_active_workspace(workspace):
             assert client.post("/api/project", json=project).status_code == 409
         finally:
             setattr(target, flag, False)
+
+
+def test_version_1_project_still_opens_without_starting_jobs(workspace):
+    client, _ = workspace
+    project = client.get("/api/project").json()
+    v1_project = deepcopy(project)
+    v1_project["version"] = 1
+    v1_project["channels"][0]["bitrate"] = 125000
+
+    res = client.post("/api/project", json=v1_project)
+    assert res.is_success, res.text
+    state = res.json()
+    assert state["configs"]["CAN1"]["bitrate"] == 125000
+    assert state["status"]["running"] is False
+    assert state["status"]["recording"] is False
+    assert state["status"]["replaying"] is False
+    assert client.get("/api/transmit/jobs").json() == []

@@ -67,6 +67,7 @@ export interface LiveSignalDashboardProps {
   onPlotSignal?: (key: string, unit?: string, label?: string) => void;
   storage?: StorageLike | null;
   initialLayout?: DashboardLayoutConfig;
+  onLayoutChange?: (layout: DashboardLayoutConfig) => void;
 }
 
 function getBrowserStorage(override?: StorageLike | null): StorageLike | null {
@@ -118,6 +119,7 @@ export const LiveSignalDashboard: React.FC<LiveSignalDashboardProps> = ({
   onPlotSignal,
   storage: storageProp,
   initialLayout,
+  onLayoutChange,
 }) => {
   const storage = useMemo(() => getBrowserStorage(storageProp), [storageProp]);
   const scope = useMemo(
@@ -215,10 +217,11 @@ export const LiveSignalDashboard: React.FC<LiveSignalDashboardProps> = ({
         if (scopeReady || storageProp) {
           saveScopedDashboardLayout(storage, scope, next);
         }
+        onLayoutChange?.(next);
         return next;
       });
     },
-    [scope, scopeReady, storage, storageProp]
+    [scope, scopeReady, storage, storageProp, onLayoutChange]
   );
 
   const { items: catalogItems, dbcBoundsByKey } = useMemo(

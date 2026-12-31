@@ -52,7 +52,7 @@ from ..models import (
     TxMessage,
     TxMessageDraft,
 )
-from ..project import EmbeddedDbc, Project
+from ..project import CURRENT_PROJECT_VERSION, EmbeddedDbc, Project
 from ..protocol_base import BusProtocolFamily, BusTransport, RawBusEvent
 from ..sim.traffic import AutomotiveTrafficSimulator
 from .monitor import LiveBusMonitor
@@ -1584,7 +1584,7 @@ class WorkspaceSessionCoordinator:
         ]
         for row in self.tx_messages.values():
             self._validate_saved_encoding(row, self.channels, self.dbc_engine)
-        return Project(format="macvector", version=1, channels=list(self.channels.values()),
+        return Project(format="macvector", version=CURRENT_PROJECT_VERSION, channels=list(self.channels.values()),
                        databases=databases, tx_messages=list(self.tx_messages.values()))
 
     def load_project(self, project: Project) -> None:

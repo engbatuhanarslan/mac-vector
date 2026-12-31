@@ -16,6 +16,19 @@ import {
   shouldTriggerClearBuffersShortcut,
   type ClearBuffersSnapshot,
 } from './utils/clearBuffersGuard';
+import {
+  computeDashboardScope,
+  createEmptyDashboardLayout,
+  loadScopedDashboardLayout,
+  saveScopedDashboardLayout,
+  type DashboardLayoutConfig,
+  type StorageLike,
+} from './utils/liveSignalDashboard';
+import {
+  loadWorkspaceAutosave,
+  saveWorkspaceAutosave,
+  type FullWorkspaceState,
+} from './utils/workspacePersistence';
 import { ConnectionLossDialog } from './components/ConnectionLossDialog';
 import { Ets2TelemetryPanel } from './components/Ets2TelemetryPanel';
 import { PdfReportDialog } from './components/PdfReportDialog';
@@ -115,9 +128,21 @@ import {
 } from './utils/streamIngestion';
 
 const CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS = 500;
+const WORKSPACE_AUTOSAVE_DEBOUNCE_MS = 250;
+
+function getSafeLocalStorage(): StorageLike | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('trace');
+  const [initialAutosave] = useState(() => loadWorkspaceAutosave(getSafeLocalStorage()));
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(
+    () => initialAutosave?.activeTab ?? 'trace'
+  );
   const [theme, setTheme] = useState<PulseTheme>(() => loadPulseTheme());
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     loadCollapsedFlag(SIDEBAR_COLLAPSED_KEY)
@@ -186,7 +211,15 @@ export const App: React.FC = () => {
   });
   const [channels, setChannels] = useState<Record<string, ChannelConfig>>({});
   const [interfaces, setInterfaces] = useState<HardwareInterfaceInfo[]>([]);
-  const [vssMappings, setVssMappings] = useState<DbcVssMapping[]>([]);
+  const [vssMappings, setVssMappings] = useState<DbcVssMapping[]>(
+    () => initialAutosave?.vssMappings ?? []
+  );
+  const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig>(
+    () => initialAutosave?.dashboardLayout ?? createEmptyDashboardLayout()
+  );
+  const pendingAutosaveDashboardRef = useRef<DashboardLayoutConfig | null>(
+    initialAutosave?.dashboardLayout ?? null
+  );
   const [dbcs, setDbcs] = useState<DbcSummary[]>([]);
   const [dbcDetails, setDbcDetails] = useState<Record<string, DbcDetail>>({});
   const [focusedDbcId, setFocusedDbcId] = useState<string | null>(null);
@@ -197,6 +230,9 @@ export const App: React.FC = () => {
   const [traceViewCollection, setTraceViewCollection] = useState<
     ViewCollectionState<TraceViewState>
   >(() => {
+    if (initialAutosave?.traceViews) {
+      return initialAutosave.traceViews;
+    }
     let savedMode: 'overwrite' | 'scroll' = 'overwrite';
     try {
       const saved = window.localStorage.getItem('macvector.traceDisplayMode');
@@ -234,11 +270,16 @@ export const App: React.FC = () => {
   const activeWindowMsRef = useRef<number>(activeWindowSeconds * 1000);
   const lastCatalogSnapshotAtMsRef = useRef<number>(0);
   const [bufferSessionEpoch, setBufferSessionEpoch] = useState<number>(0);
-  const [derivedSignals, setDerivedSignals] = useState<DerivedSignalDefinition[]>([]);
-  const derivedSignalsRef = useRef<DerivedSignalDefinition[]>([]);
+  const [derivedSignals, setDerivedSignals] = useState<DerivedSignalDefinition[]>(
+    () => initialAutosave?.derivedSignals ?? []
+  );
+  const derivedSignalsRef = useRef<DerivedSignalDefinition[]>(derivedSignals);
 
   // Workspace-wide Signal Limit Alarms & Mute state (active across all workspace tabs and when chart is paused)
   const [limitRules, setLimitRules] = useState<Record<string, SignalLimitRule>>(() => {
+    if (initialAutosave?.limitRules) {
+      return initialAutosave.limitRules;
+    }
     try {
       const raw = window.localStorage.getItem('macvector.signalLimitRules.v1');
       if (!raw) return {};
@@ -250,6 +291,9 @@ export const App: React.FC = () => {
   });
   const limitRulesRef = useRef<Record<string, SignalLimitRule>>(limitRules);
   const [alarmsMuted, setAlarmsMuted] = useState<boolean>(() => {
+    if (initialAutosave) {
+      return initialAutosave.alarmsMuted;
+    }
     try {
       return window.localStorage.getItem('macvector.signalAlarmsMuted.v1') === 'true';
     } catch {
@@ -407,6 +451,16 @@ export const App: React.FC = () => {
   const [graphicsViewCollection, setGraphicsViewCollection] = useState<
     ViewCollectionState<GraphicsViewState>
   >(() => {
+    if (initialAutosave?.graphicsViews) {
+      const initialTheme = loadPulseTheme();
+      return {
+        ...initialAutosave.graphicsViews,
+        views: initialAutosave.graphicsViews.views.map((view) => ({
+          ...view,
+          settings: adaptGraphicsSettingsForTheme(view.settings, initialTheme),
+        })),
+      };
+    }
     const savedColors = signalColorOverridesRef.current;
     return createInitialGraphicsViewCollection({
       initialSignals: [
@@ -780,11 +834,6 @@ export const App: React.FC = () => {
         api.getHardwareInterfaces(),
         api.listDbcs(),
       ]);
-      setChannels(chRes.configs);
-      setStatus(chRes.status);
-      setInterfaces(hwRes);
-      setDbcs(dbcList);
-
       const detailEntries = await Promise.all(
         dbcList.map(async (d) => [d.dbc_id, await api.getDbcDetail(d.dbc_id)] as const)
       );
@@ -792,6 +841,22 @@ export const App: React.FC = () => {
       for (const [id, det] of detailEntries) {
         nextDetails[id] = det;
       }
+      const storage = getSafeLocalStorage();
+      const scope = computeDashboardScope(chRes.configs, nextDetails);
+      if (pendingAutosaveDashboardRef.current) {
+        saveScopedDashboardLayout(storage, scope, pendingAutosaveDashboardRef.current);
+        setDashboardLayout(pendingAutosaveDashboardRef.current);
+        pendingAutosaveDashboardRef.current = null;
+      } else {
+        const { layout: scopedLayout, found } = loadScopedDashboardLayout(storage, scope);
+        if (found) {
+          setDashboardLayout(scopedLayout);
+        }
+      }
+      setChannels(chRes.configs);
+      setStatus(chRes.status);
+      setInterfaces(hwRes);
+      setDbcs(dbcList);
       setDbcDetails(nextDetails);
     } catch {
       // Backend still warming up
@@ -1464,6 +1529,56 @@ export const App: React.FC = () => {
     return map;
   }, [graphicsViewCollection.views]);
 
+  const currentWorkspaceState = useMemo<FullWorkspaceState>(
+    () => ({
+      traceViews: traceViewCollection,
+      graphicsViews: graphicsViewCollection,
+      derivedSignals,
+      limitRules,
+      alarmsMuted,
+      dashboardLayout,
+      vssMappings,
+    }),
+    [
+      traceViewCollection,
+      graphicsViewCollection,
+      derivedSignals,
+      limitRules,
+      alarmsMuted,
+      dashboardLayout,
+      vssMappings,
+    ]
+  );
+
+  const autosaveStateRef = useRef<{
+    workspace: FullWorkspaceState;
+    activeTab: WorkspaceTab;
+  }>({
+    workspace: currentWorkspaceState,
+    activeTab,
+  });
+
+  useEffect(() => {
+    autosaveStateRef.current = { workspace: currentWorkspaceState, activeTab };
+    const timer = window.setTimeout(() => {
+      saveWorkspaceAutosave(getSafeLocalStorage(), currentWorkspaceState, activeTab);
+    }, WORKSPACE_AUTOSAVE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [currentWorkspaceState, activeTab]);
+
+  useEffect(() => {
+    const flushAutosave = () => {
+      const snap = autosaveStateRef.current;
+      saveWorkspaceAutosave(getSafeLocalStorage(), snap.workspace, snap.activeTab);
+    };
+    window.addEventListener('beforeunload', flushAutosave);
+    window.addEventListener('pagehide', flushAutosave);
+    return () => {
+      window.removeEventListener('beforeunload', flushAutosave);
+      window.removeEventListener('pagehide', flushAutosave);
+    };
+  }, []);
+
   const showTraceViewName = shouldShowViewSublist(
     traceViewCollection.views,
     `${DEFAULT_TRACE_VIEW_PREFIX} 1`
@@ -1539,16 +1654,11 @@ export const App: React.FC = () => {
         }}
         projectControls={
           <ProjectControls
-            view={{
-              plots: activeGraphicsView.selectedSignals,
-              display: activeTraceView.displayMode,
-              query: activeTraceView.filterText,
-              channel: activeTraceView.channelFilter,
-              filters: activeTraceView.filters,
-            }}
+            workspace={currentWorkspaceState}
             status={status}
-            restore={(session, view) => {
+            restore={(session, restoredWorkspace) => {
               clearBuffersImmediate();
+              mappedPlots.current.clear();
               channelsRef.current = session.configs;
               statusRef.current = session.status;
               setChannels(session.configs);
@@ -1556,19 +1666,75 @@ export const App: React.FC = () => {
               setDbcs(session.databases);
               setDbcDetails(session.details);
               setFocusedDbcId(session.databases[0]?.dbc_id ?? null);
-              handleChangeTraceDisplayMode(view.display);
-              handleChangeTraceChannelFilter(view.channel);
-              handleChangeTraceFilterText(view.query);
-              handleChangeTraceFilters(view.filters);
-              saveGraphicsSettings(view.graphics);
-              updateActiveGraphicsView((curr) => ({
-                ...curr,
-                selectedSignals: view.plots,
-                settings: adaptGraphicsSettingsForTheme(view.graphics, theme),
-              }));
+
+              const nextGraphicsViews: ViewCollectionState<GraphicsViewState> = {
+                ...restoredWorkspace.graphicsViews,
+                views: restoredWorkspace.graphicsViews.views.map((view) => ({
+                  ...view,
+                  settings: adaptGraphicsSettingsForTheme(view.settings, theme),
+                })),
+              };
+              const primaryTrace = restoredWorkspace.traceViews.views[0];
+              if (primaryTrace) {
+                try {
+                  window.localStorage.setItem('macvector.traceDisplayMode', primaryTrace.displayMode);
+                } catch {
+                  // ignore storage errors
+                }
+                saveTraceColumns(primaryTrace.columns);
+              }
+              const primaryGraphics = nextGraphicsViews.views[0];
+              if (primaryGraphics) {
+                saveGraphicsSettings(primaryGraphics.settings);
+              }
+
+              setTraceViewCollection(restoredWorkspace.traceViews);
+              setGraphicsViewCollection(nextGraphicsViews);
+
+              derivedSignalsRef.current = restoredWorkspace.derivedSignals;
+              setDerivedSignals(restoredWorkspace.derivedSignals);
+
+              limitRulesRef.current = restoredWorkspace.limitRules;
+              setLimitRules(restoredWorkspace.limitRules);
+              try {
+                window.localStorage.setItem(
+                  'macvector.signalLimitRules.v1',
+                  JSON.stringify(restoredWorkspace.limitRules)
+                );
+              } catch {
+                // ignore storage errors
+              }
+
+              alarmsMutedRef.current = restoredWorkspace.alarmsMuted;
+              setAlarmsMuted(restoredWorkspace.alarmsMuted);
+              try {
+                window.localStorage.setItem(
+                  'macvector.signalAlarmsMuted.v1',
+                  String(restoredWorkspace.alarmsMuted)
+                );
+              } catch {
+                // ignore storage errors
+              }
+
+              const nextScope = computeDashboardScope(session.configs, session.details);
+              saveScopedDashboardLayout(
+                getSafeLocalStorage(),
+                nextScope,
+                restoredWorkspace.dashboardLayout
+              );
+              pendingAutosaveDashboardRef.current = null;
+              setDashboardLayout(restoredWorkspace.dashboardLayout);
+              setVssMappings(restoredWorkspace.vssMappings);
+
+              const finalWorkspace: FullWorkspaceState = {
+                ...restoredWorkspace,
+                graphicsViews: nextGraphicsViews,
+              };
+              saveWorkspaceAutosave(getSafeLocalStorage(), finalWorkspace, 'bus_config');
+
               setProjectEpoch((n) => n + 1);
               setActiveTab('bus_config');
-              pushActivity('ok', 'Project restored');
+              pushActivity('ok', 'Project restored (measurement, recording and TX remain stopped)');
             }}
           />
         }
@@ -1969,6 +2135,8 @@ export const App: React.FC = () => {
             status={status}
             wsConnected={wsConnected}
             limitStates={limitStates}
+            initialLayout={dashboardLayout}
+            onLayoutChange={setDashboardLayout}
             onPlotSignal={(key, unit, label) => {
               handlePlotFromTrace(key, unit, label);
               setActiveTab('graphics');
