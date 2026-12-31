@@ -96,3 +96,18 @@ MacVector implements the read-only local receiver in `backend/macvector/ets2/rec
   python3 scripts/ets2_fixture_sender.py --scenario timer_restart
   ```
 - **Verification scope:** Local Unix-domain receiver behavior, VSS conversion, state transitions, CAN isolation, and fixture sender delivery are verified by `backend/tests/test_ets2_telemetry.py`. Live in-game ETS2 x86_64 plug-in callback delivery remains unverified on Apple Silicon without Rosetta 2.
+
+## Phase 4.2 Read-Only SCS 1.17 Bridge (#1303)
+
+`bridge/ets2/` provides a minimal, clean-room, strictly read-only SCS Telemetry SDK 1.17 (API 1.01, `game_id == "eut2"`) bridge exporting `scs_telemetry_init` and `scs_telemetry_shutdown`:
+
+- `scs_telemetry_abi.h` — clean-room ABI structs/constants verified against SDK 1.17 (MIT-style license notice preserved).
+- `ets2_bridge.cpp` — registers `truck.engine.rpm` and `truck.speed` (`SCS_TELEMETRY_CHANNEL_FLAG_each_frame | SCS_TELEMETRY_CHANNEL_FLAG_no_value`), clears per-frame values on `frame_start`, emits JSON `null` for missing/non-finite values, tracks `paused`/`started` and `timer_restart`, sends nonblocking `AF_UNIX` `SOCK_DGRAM` on `frame_end` (socket override via `MACVECTOR_ETS2_SOCKET`), drops on backpressure, and supports clean shutdown/reinit.
+- Build & local verification:
+  ```bash
+  make -C bridge/ets2 all
+  file bridge/ets2/macvector_ets2_bridge_x86_64.so
+  lipo -archs bridge/ets2/macvector_ets2_bridge_x86_64.so
+  python3 bridge/ets2/verify_bridge.py
+  ```
+- **Unverified in game:** Live ETS2 bundle loading, Rosetta 2 execution, signing constraints, and in-game callback delivery remain untested.
