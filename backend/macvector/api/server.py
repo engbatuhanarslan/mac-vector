@@ -8,6 +8,7 @@ import errno
 import math
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -1104,4 +1105,7 @@ def create_app(
     return app
 
 
-app = create_app()
+# For "uvicorn macvector.api.server:app" from the source tree. The packaged engine builds its own app;
+# a second one would create its folders inside the installed package, which is read-only on Linux.
+if not getattr(sys, "frozen", False):
+    app = create_app()

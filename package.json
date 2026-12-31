@@ -16,7 +16,7 @@
     "pack:mac:dir": "electron-builder --mac dir --x64 --arm64",
     "dist:mac": "electron-builder --mac dmg zip --x64 --arm64",
     "dist:linux": "electron-builder --linux AppImage deb --x64 --publish never",
-    "dist:win": "electron-builder --win nsis --x64 --publish never",
+    "dist:win": "node scripts/fix_nsis_first_install.cjs && electron-builder --win nsis --x64 --publish never",
     "test:electron": "node --test electron/*.test.cjs",
     "generate:update-manifest": "node scripts/generate_update_manifest.cjs"
   },
