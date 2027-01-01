@@ -490,6 +490,9 @@ def test_limits_truncation_and_optional_dbc_spn_name(tmp_path: Path, fmt: str) -
     # Frame cap
     trunc_frames = analyze_j1939_log(path, filename=path.name, max_frames=4)
     assert trunc_frames["summary"]["truncated"] is True
+    assert trunc_frames["summary"]["frame_limit_reached"] is True
+    exact = analyze_j1939_log(path, filename=path.name, max_frames=10)
+    assert exact["summary"]["frame_limit_reached"] is False
     assert trunc_frames["summary"]["total_frames"] == 4
     assert "4 CAN frames" in (trunc_frames["summary"]["truncation_reason"] or "")
 
@@ -502,6 +505,7 @@ def test_limits_truncation_and_optional_dbc_spn_name(tmp_path: Path, fmt: str) -
     dm2_path = _write_can_log(tmp_path / f"tl_cap.{fmt}", dm2_msgs)
     trunc_tl = analyze_j1939_log(dm2_path, filename=dm2_path.name, max_timeline_events=3)
     assert trunc_tl["summary"]["truncated"] is True
+    assert trunc_tl["summary"]["frame_limit_reached"] is False
     assert len(trunc_tl["timeline"]) == 3
     assert "Timeline limited to 3" in (trunc_tl["summary"]["truncation_reason"] or "")
 
@@ -761,6 +765,7 @@ def test_review_7_fault_cap_sets_truncated(tmp_path: Path) -> None:
     p_faults = _write_can_log(tmp_path / "cap_faults.asc", fault_msgs)
     r_faults = analyze_j1939_log(p_faults, filename=p_faults.name, max_faults=3)
     assert r_faults["summary"]["truncated"] is True
+    assert r_faults["summary"]["frame_limit_reached"] is False
     assert len(r_faults["faults"]) == 3
     assert "Fault list limited to 3" in (r_faults["summary"]["truncation_reason"] or "")
 
@@ -775,6 +780,7 @@ def test_review_7_name_history_cap_sets_truncated(tmp_path: Path) -> None:
     p_names = _write_can_log(tmp_path / "cap_names.asc", acl_msgs)
     r_names = analyze_j1939_log(p_names, filename=p_names.name)
     assert r_names["summary"]["truncated"] is True
+    assert r_names["summary"]["frame_limit_reached"] is False
     assert len(r_names["control_units"][0]["name_history"]) == 64
     assert "NAME history limited to 64" in (r_names["summary"]["truncation_reason"] or "")
 
@@ -793,6 +799,7 @@ def test_review_7_occurrence_change_cap_sets_truncated(tmp_path: Path) -> None:
     p_occ = _write_can_log(tmp_path / "cap_occ.asc", occ_msgs)
     r_occ = analyze_j1939_log(p_occ, filename=p_occ.name)
     assert r_occ["summary"]["truncated"] is True
+    assert r_occ["summary"]["frame_limit_reached"] is False
     assert len(r_occ["faults"][0]["occurrence_changes"]) == 128
     assert "Occurrence count history limited to 128" in (
         r_occ["summary"]["truncation_reason"] or ""

@@ -153,6 +153,7 @@ test('Traffic Analysis SSR integration: renders empty, populated/truncated Traff
           estimated_bus_load_pct: 1.68,
           peak_bucket_bus_load_pct: 3.12,
           truncated: true,
+          frame_limit_reached: false,
           truncation_reason: 'Anomalies capped at 200 events.',
           channels_seen: [{ channel: 'CAN1', frame_count: 150, share_pct: 100.0 }],
         },

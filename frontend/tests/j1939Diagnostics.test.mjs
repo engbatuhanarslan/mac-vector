@@ -46,7 +46,7 @@ const result = ({ summary = {}, units = [unit()], faults = [], timeline = [], ma
     total_frames: 100, j1939_frames: 90, ignored_standard_frames: 10, error_frames: 0, remote_frames: 0,
     control_unit_count: units.length, dm1_message_count: 9, valid_dm1_message_count: 9, dm2_message_count: 0,
     valid_dm2_message_count: 0, acl_message_count: 1, fault_count: faults.length, incomplete_transfer_count: 0,
-    malformed_message_count: malformed.length, channels_seen: ['CAN1'], truncated: false, truncation_reason: null,
+    malformed_message_count: malformed.length, channels_seen: ['CAN1'], truncated: false, frame_limit_reached: false, truncation_reason: null,
     ...summary,
   },
   control_units: units, faults, timeline, malformed_messages: malformed,
@@ -202,7 +202,7 @@ test('state: unknown identity, and an identity that was claimed only later', () 
 
 test('state: truncated result says why, also when no fault was found', () => {
   const html = render({
-    initialResult: result({ summary: { truncated: true, truncation_reason: 'Scan limited to 500000 CAN frames.' } }),
+    initialResult: result({ summary: { truncated: true, frame_limit_reached: true, truncation_reason: 'Scan limited to 500000 CAN frames.' } }),
   });
   assert.match(html, /id="j1939-truncation-banner"/);
   assert.match(html, /Scan limited to 500000 CAN frames\./);

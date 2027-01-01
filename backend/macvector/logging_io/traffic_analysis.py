@@ -193,6 +193,7 @@ def analyze_traffic_log(
 
     truncation_reasons: list[str] = []
     truncated = False
+    frame_limit_hit = False
 
     # Pass 1: Bounded scan for summary totals, time span, channels, and per-ID accumulators
     scanned_frames = 0
@@ -214,7 +215,7 @@ def analyze_traffic_log(
     try:
         for frame in rows:
             if scanned_frames >= bounded_frames:
-                truncated = True
+                truncated = frame_limit_hit = True
                 truncation_reasons.append(f"Scan limited to {bounded_frames} CAN frames.")
                 break
             scanned_frames += 1
@@ -311,6 +312,7 @@ def analyze_traffic_log(
                 "estimated_bus_load_pct": None,
                 "peak_bucket_bus_load_pct": None,
                 "truncated": truncated,
+                "frame_limit_reached": frame_limit_hit,
                 "truncation_reason": " ".join(truncation_reasons) if truncation_reasons else None,
                 "channels_seen": channels_seen,
             },
@@ -556,6 +558,7 @@ def analyze_traffic_log(
             "estimated_bus_load_pct": estimated_bus_load_pct,
             "peak_bucket_bus_load_pct": peak_bucket_bus_load_pct,
             "truncated": truncated,
+            "frame_limit_reached": frame_limit_hit,
             "truncation_reason": " ".join(truncation_reasons) if truncation_reasons else None,
             "channels_seen": channels_seen,
         },

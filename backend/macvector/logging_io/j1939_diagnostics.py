@@ -1118,6 +1118,7 @@ def analyze_j1939_log(
             "malformed_message_count": sum(u.malformed_messages for u in units.values()),
             "channels_seen": sorted(channels_seen_set),
             "truncated": truncated,
+            "frame_limit_reached": frame_limit_hit,
             "truncation_reason": " ".join(truncation_reasons) if truncation_reasons else None,
         },
         "control_units": control_units_out,

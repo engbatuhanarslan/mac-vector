@@ -228,6 +228,7 @@ def test_empty_single_frame_non_monotonic_canfd_and_bounds(tmp_path: Path) -> No
     # 4. Bounded max_frames truncation
     trunc_res = analyze_traffic_log(mixed_path, filename="mixed.csv", max_frames=2)
     assert trunc_res["summary"]["truncated"] is True
+    assert trunc_res["summary"]["frame_limit_reached"] is True
     assert trunc_res["summary"]["total_frames"] == 2
     assert "2 CAN frames" in (trunc_res["summary"]["truncation_reason"] or "")
 
@@ -238,3 +239,37 @@ def test_empty_single_frame_non_monotonic_canfd_and_bounds(tmp_path: Path) -> No
         assert client.post("/api/logging/traffic/analyze", json={"filename": "nope.csv"}).status_code == 404
         assert client.post("/api/logging/traffic/analyze", json={"filename": "single.csv", "bitrate": 0}).status_code == 422
         assert client.post("/api/logging/traffic/analyze", json={"filename": "single.csv", "bucket_count": 5}).status_code == 422
+
+
+def test_frame_limit_is_reported_apart_from_the_other_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the frame limit means that a part of the recording was not read."""
+    path = _write_log(
+        tmp_path,
+        "limits.csv",
+        "csv",
+        [
+            {"timestamp": i * 0.01, "arbitration_id": 0x100 + i, "data": b"\x00", "is_error": True}
+            for i in range(4)
+        ],
+    )
+
+    def summary(**limits: int) -> dict:
+        return analyze_traffic_log(path, filename=path.name, **limits)["summary"]
+
+    complete = summary()
+    assert (complete["truncated"], complete["frame_limit_reached"]) == (False, False)
+    exact = summary(max_frames=4)
+    assert (exact["truncated"], exact["frame_limit_reached"]) == (False, False)
+    stopped = summary(max_frames=3)
+    assert (stopped["truncated"], stopped["frame_limit_reached"]) == (True, True)
+    anomalies = summary(max_anomalies=1)
+    assert (anomalies["truncated"], anomalies["frame_limit_reached"]) == (True, False)
+    nothing_matched = summary(max_frames=3, channel="CAN9")
+    assert nothing_matched["total_frames"] == 0
+    assert nothing_matched["frame_limit_reached"] is True
+
+    monkeypatch.setattr("macvector.logging_io.traffic_analysis.MAX_UNIQUE_ID_KEYS", 2)
+    ids = summary()
+    assert (ids["truncated"], ids["frame_limit_reached"]) == (True, False)

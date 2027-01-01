@@ -390,6 +390,8 @@ export interface TrafficSummary {
   estimated_bus_load_pct: number | null;
   peak_bucket_bus_load_pct: number | null;
   truncated: boolean;
+  /** The frame limit stopped the reading. `truncated` is also true for other limits. */
+  frame_limit_reached: boolean;
   truncation_reason: string | null;
   channels_seen: TrafficChannelShare[];
 }
@@ -640,6 +642,8 @@ export interface J1939DiagnosticsSummary {
   malformed_message_count: number;
   channels_seen: string[];
   truncated: boolean;
+  /** The frame limit stopped the reading. `truncated` is also true for other limits. */
+  frame_limit_reached: boolean;
   truncation_reason: string | null;
 }
 
