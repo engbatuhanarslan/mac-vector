@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "macvector-backend"
-version = "1.0.0"
+version = "1.0.1"
 description = "Automotive CAN, DBC, and SAE J1939 analysis engine for macOS powered by python-can and cantools"
 requires-python = ">=3.10"
 dependencies = [

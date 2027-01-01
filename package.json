@@ -1,7 +1,7 @@
 {
   "name": "mac-vector",
   "productName": "MacVector",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MacVector: CAN, CAN FD, SAE J1939 & DBC analysis powered by python-can and cantools",
   "main": "electron/main.cjs",
   "homepage": "https://github.com/engbatuhanarslan/mac-vector",

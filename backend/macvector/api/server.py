@@ -338,7 +338,7 @@ def create_app(
 
     app = FastAPI(
         title="MacVector Automotive CAN & SAE J1939 Engine",
-        version="1.0.0",
+        version="1.0.1",
         lifespan=lifespan,
     )
     app.state.coordinator = coordinator
