@@ -53,6 +53,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from macvector.api.server import create_app  # noqa: E402
 from macvector.can_bus.hardware import discover_hardware_interfaces  # noqa: E402
+from macvector.can_bus.pcan_driver import PCAN_DRIVER  # noqa: E402
 from macvector.can_bus.manager import _PCAN_ERROR_OK  # noqa: E402
 
 
@@ -479,7 +480,7 @@ def probe_physical_pcan_readonly() -> dict[str, Any]:
     if not pcan_info.driver_available:
         return report
 
-    try:
+    def read_details() -> None:
         from can.interfaces.pcan import basic as pcan_basic
 
         pb = pcan_basic.PCANBasic()
@@ -522,6 +523,10 @@ def probe_physical_pcan_readonly() -> dict[str, Any]:
                         else str(val)
                     )
             report["channel_details"][ch_name] = detail
+
+    try:
+        # On the driver thread, like every other call that can start the PCAN driver.
+        PCAN_DRIVER.submit(read_details).result()
     except Exception as exc:
         report["readonly_query_warning"] = str(exc)
 

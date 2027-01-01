@@ -20,7 +20,9 @@ from fastapi.staticfiles import StaticFiles
 from .guard import TOKEN_ENV, TOKEN_HEADER, LocalApiGuard, env_list
 from ..automation.runner import validate_script
 from ..can_bus.hardware import discover_hardware_interfaces
+from ..can_bus.hardware_scan import HardwareScanner
 from ..can_bus.manager import WorkspaceSessionCoordinator
+from ..can_bus.pcan_driver import DriverBusyError
 from ..can_bus.tx_confirmation import TxConfirmationError
 from ..ets2 import Ets2TelemetryReceiver, create_ets2_router
 from ..logging_io.recorder import RecordingExistsError
@@ -340,6 +342,14 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.coordinator = coordinator
+    hardware_scanner = HardwareScanner(lambda: discover_hardware_interfaces())
+
+    def release_driver_waits() -> None:
+        """Called when the engine quits, before the server waits for its open requests."""
+        hardware_scanner.release()
+        coordinator.cancel_start()
+
+    app.state.release_driver_waits = release_driver_waits
     app.state.vss_model = VssModel.empty()
     app.state.vss_mappings: list[DbcVssMapping] = []
 
@@ -369,8 +379,11 @@ def create_app(
         }
 
     @app.get("/api/hardware/interfaces")
-    def list_hardware_interfaces() -> list[dict[str, Any]]:
-        return [item.model_dump() for item in discover_hardware_interfaces()]
+    async def list_hardware_interfaces() -> list[dict[str, Any]]:
+        try:
+            return [item.model_dump() for item in await hardware_scanner.scan()]
+        except DriverBusyError as exc:
+            raise HTTPException(status_code=503, detail=f"Hardware scan: {exc}") from exc
 
     @app.get("/api/project")
     async def export_project() -> Project:
@@ -406,7 +419,7 @@ def create_app(
 
     @app.post("/api/channels")
     async def upsert_channel(cfg: ChannelConfig) -> dict[str, Any]:
-        was_running = coordinator.running
+        was_running = coordinator.running or coordinator.starting
         try:
             coordinator.upsert_channel(cfg)
         except ValueError as exc:

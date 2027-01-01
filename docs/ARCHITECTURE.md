@@ -68,6 +68,8 @@ mac-vector/
 │   │   ├── protocol_base.py         # Modular BusTransport abstraction (CAN/CAN-FD v1; extensible to LIN/Ethernet)
 │   │   ├── can_bus/
 │   │   │   ├── hardware.py          # macOS python-can driver discovery (pcan, slcan, gs_usb, canalystii, virtual...)
+│   │   │   ├── hardware_scan.py     # Runs one hardware scan at a time, off the event loop
+│   │   │   ├── pcan_driver.py       # One thread for every call that can start or stop the PCAN driver
 │   │   │   └── manager.py           # Multi-channel async CAN receiver/transmitter, bus load & error statistics
 │   │   ├── dbc/
 │   │   │   └── engine.py            # cantools DBC parser, channel binder, 8x8 bit-layout calculator, signal editor & saver

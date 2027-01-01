@@ -17,10 +17,10 @@ if __name__ == "__main__" and sys.argv[1:] == ["--script-worker"]:
 
     raise SystemExit(script_worker_main())
 
-import uvicorn
-
+from macvector.api.engine_server import run_engine
 from macvector.api.guard import TOKEN_ENV, is_loopback_host
 from macvector.api.server import create_app
+from macvector.api.ws_shutdown import quit_safe_ws_protocol
 
 
 def _bundle_root() -> Path:
@@ -74,12 +74,14 @@ def main() -> None:
         static_dir=static_dir if static_dir.exists() else None,
         auto_start_measurement=args.autostart,
     )
-    uvicorn.run(
+    run_engine(
         fastapi_app,
+        before_shutdown=fastapi_app.state.release_driver_waits,
         host=args.host,
         port=args.port,
         log_level="info",
         proxy_headers=False,
+        ws=quit_safe_ws_protocol(),
         # Outside macOS the desktop app waits for the engine and then ends it. An open request
         # must not use up that time, because the recording is finished after the requests.
         timeout_graceful_shutdown=None if sys.platform == "darwin" else 5,
