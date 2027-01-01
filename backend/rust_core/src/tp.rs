@@ -65,9 +65,14 @@ impl TransportReassembler {
         let da = (can_id >> 8) as u8;
         if pgn == CM && data.len() >= 8 {
             let length = u16::from_le_bytes([data[1], data[2]]) as usize;
-            let count = data[3] as usize;
+            // A count that does not match the size accepts no packets. The session still
+            // opens: it ends an earlier one with the same key and absorbs what follows.
+            let count = match data[3] as usize {
+                n if length > 8 && n == length.div_ceil(7) => n,
+                _ => 0,
+            };
             match data[0] {
-                BAM | RTS if length > 8 && count >= 2 => {
+                BAM | RTS => {
                     let (dest, protocol) = if data[0] == BAM {
                         (255, "BAM")
                     } else {
@@ -102,8 +107,16 @@ impl TransportReassembler {
             key.2 = 255;
         }
         let session = self.sessions.get_mut(&key)?;
+        if session.packets.is_empty() {
+            session.last_activity = timestamp;
+            return None;
+        }
         let index = data[0].checked_sub(1)? as usize;
         let slot = session.packets.get_mut(index)?;
+        // A short packet would shift every byte after it, so it is not stored.
+        if data.len() - 1 < (session.length - index * 7).min(7) {
+            return None;
+        }
         session.last_activity = timestamp;
         if slot.replace(data[1..data.len().min(8)].to_vec()).is_none() {
             session.missing -= 1;
@@ -139,7 +152,7 @@ mod tests {
     fn broadcast_duplicate_and_timeout_boundary() {
         let mut tp = TransportReassembler::new(5.);
         tp.feed("a", 0., 0xecff01, &ANNOUNCE);
-        tp.feed("a", 1., 0xeb0201, &[2, 0]);
+        tp.feed("a", 1., 0xeb0201, &[2, 0, 0]);
         tp.feed("a", 2., 0xebff01, &[2, 8, 9, 10]);
         assert!(tp.feed("b", 3., 0xebff01, &[1, 1]).is_none());
         assert_eq!(
@@ -149,6 +162,54 @@ mod tests {
         tp.feed("a", 6., 0xecff01, &ANNOUNCE);
         tp.feed("a", 11.01, 0, &[]);
         assert!(tp.sessions.is_empty());
+    }
+
+    #[test]
+    fn announcement_with_wrong_packet_count_never_completes() {
+        for (ctrl, cm, dt) in [(BAM, 0xecff01, 0xebff01), (RTS, 0xec0201, 0xeb0201)] {
+            for (length, count) in [(22, 2), (22, 5), (14, 3), (9, 1), (8, 2), (0, 0)] {
+                let mut tp = TransportReassembler::new(5.);
+                // An earlier valid transfer with the same key, one packet short.
+                tp.feed("a", 0., cm, &[ctrl, 14, 0, 2, 255, 4, 240, 0]);
+                tp.feed("a", 0.1, dt, &[1; 8]);
+                tp.feed("a", 0.2, cm, &[ctrl, length, 0, count, 255, 4, 240, 0]);
+                for seq in [2, 1, 2, 3, 4, 5] {
+                    assert!(tp.feed("a", 0.3, dt, &[seq; 8]).is_none());
+                }
+                assert_eq!(tp.pending(), 1);
+                tp.feed("a", 5.31, 0, &[]);
+                assert_eq!(tp.pending(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn packets_of_a_rejected_rts_do_not_enter_a_broadcast() {
+        let mut tp = TransportReassembler::new(5.);
+        tp.feed("a", 0., 0xecff01, &ANNOUNCE);
+        tp.feed("a", 0., 0xec0201, &[RTS, 22, 0, 2, 255, 4, 240, 0]);
+        tp.feed("a", 0.1, 0xebff01, &[1, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(tp.feed("a", 0.2, 0xeb0201, &[2; 8]).is_none());
+        let done = tp.feed("a", 0.3, 0xebff01, &[2, 8, 9]).expect("BAM");
+        assert_eq!(done.5, (1..=9).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn short_data_packet_is_not_stored() {
+        let mut tp = TransportReassembler::new(5.);
+        tp.feed("a", 0., 0xecff01, &ANNOUNCE);
+        tp.feed("a", 1., 0xebff01, &[1, 1, 2, 3, 4, 5, 6]);
+        assert!(tp.feed("a", 1., 0xebff01, &[2, 8, 9]).is_none());
+        tp.feed("a", 1., 0xebff01, &[2, 0]);
+        let done = tp.feed("a", 2., 0xebff01, &[1, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(done.expect("full repeat").5, (1..=9).collect::<Vec<u8>>());
+
+        // The last packet needs the remaining bytes, and a short one is no activity.
+        tp.feed("a", 3., 0xecff01, &ANNOUNCE);
+        tp.feed("a", 4., 0xebff01, &[1, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(tp.feed("a", 8., 0xebff01, &[2, 8]).is_none());
+        tp.feed("a", 9.01, 0, &[]);
+        assert_eq!(tp.pending(), 0);
     }
 
     #[test]

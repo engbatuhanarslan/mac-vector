@@ -160,6 +160,32 @@ def extract_pgn_from_dbc_frame_id(frame_id: int) -> int:
     return decode_j1939_id(can_id).pgn
 
 
+def tp_announcement(data: bytes) -> tuple[int, int]:
+    """Return (total bytes, packets to accept) from a BAM or RTS of at least 8 bytes.
+
+    Accepts 0 packets when the count does not match the size, or the size needs no transfer.
+    The session is still opened: it ends an earlier one with the same key and absorbs the
+    packets that follow, so they cannot enter another transfer. It never completes.
+    """
+    total_bytes = data[1] | (data[2] << 8)
+    total_packets = data[3]
+    valid = total_bytes > 8 and total_packets == (total_bytes + 6) // 7
+    return total_bytes, total_packets if valid else 0
+
+
+def tp_packet_is_activity(data: bytes, total_bytes: int, total_packets: int) -> bool:
+    """Whether a TP.DT packet keeps its session alive.
+
+    True for a packet that can be stored: known sequence number, and 7 data bytes or, in the
+    last packet, at least the remaining bytes. Also true for any packet of a rejected
+    announcement (0 packets), so that its session absorbs the whole transfer.
+    """
+    if total_packets == 0:
+        return True
+    needed = min(7, total_bytes - (data[0] - 1) * 7)
+    return 1 <= data[0] <= total_packets and len(data) - 1 >= needed
+
+
 @dataclass
 class _TpSession:
     channel: str
@@ -249,42 +275,37 @@ class J1939TransportReassembler:
             ctrl = data[0]
             target_pgn = data[5] | (data[6] << 8) | (data[7] << 16)
             if ctrl == TP_CTRL_BAM:
-                total_bytes = data[1] | (data[2] << 8)
-                total_packets = data[3]
-                if total_bytes > 8 and total_packets >= 2:
-                    self._sessions[(channel, info.sa, 0xFF)] = _TpSession(
-                        channel=channel,
-                        sa=info.sa,
-                        da=0xFF,
-                        target_pgn=target_pgn,
-                        total_bytes=total_bytes,
-                        total_packets=total_packets,
-                        protocol="BAM",
-                        started_at=timestamp,
-                        last_activity_at=timestamp,
-                    )
+                total_bytes, total_packets = tp_announcement(data)
+                self._sessions[(channel, info.sa, 0xFF)] = _TpSession(
+                    channel=channel,
+                    sa=info.sa,
+                    da=0xFF,
+                    target_pgn=target_pgn,
+                    total_bytes=total_bytes,
+                    total_packets=total_packets,
+                    protocol="BAM",
+                    started_at=timestamp,
+                    last_activity_at=timestamp,
+                )
             elif ctrl == TP_CTRL_RTS:
-                total_bytes = data[1] | (data[2] << 8)
-                total_packets = data[3]
-                if total_bytes > 8 and total_packets >= 2:
-                    self._sessions[(channel, info.sa, info.da)] = _TpSession(
-                        channel=channel,
-                        sa=info.sa,
-                        da=info.da,
-                        target_pgn=target_pgn,
-                        total_bytes=total_bytes,
-                        total_packets=total_packets,
-                        protocol="RTS/CTS",
-                        started_at=timestamp,
-                        last_activity_at=timestamp,
-                    )
+                total_bytes, total_packets = tp_announcement(data)
+                self._sessions[(channel, info.sa, info.da)] = _TpSession(
+                    channel=channel,
+                    sa=info.sa,
+                    da=info.da,
+                    target_pgn=target_pgn,
+                    total_bytes=total_bytes,
+                    total_packets=total_packets,
+                    protocol="RTS/CTS",
+                    started_at=timestamp,
+                    last_activity_at=timestamp,
+                )
             elif ctrl == TP_CTRL_ABORT:
                 self._sessions.pop((channel, info.sa, info.da), None)
                 self._sessions.pop((channel, info.da, info.sa), None)
             return info, None
 
         if info.pgn == PGN_TP_DT and len(data) >= 2:
-            seq_num = data[0]
             key = (channel, info.sa, info.da)
             sess = self._sessions.get(key)
             if sess is None and info.da != 0xFF:
@@ -295,13 +316,14 @@ class J1939TransportReassembler:
             if sess is None:
                 return info, None
 
-            if 1 <= seq_num <= sess.total_packets:
-                sess.packets[seq_num] = bytes(data[1:8])
-                sess.last_activity_at = timestamp
+            if not tp_packet_is_activity(data, sess.total_bytes, sess.total_packets):
+                return info, None
+            sess.last_activity_at = timestamp
+            if sess.total_packets == 0:
+                return info, None
+            sess.packets[data[0]] = bytes(data[1:8])
 
-            if len(sess.packets) >= sess.total_packets and all(
-                idx in sess.packets for idx in range(1, sess.total_packets + 1)
-            ):
+            if len(sess.packets) == sess.total_packets:
                 assembled = b"".join(
                     sess.packets[idx] for idx in range(1, sess.total_packets + 1)
                 )[: sess.total_bytes]

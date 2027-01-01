@@ -185,3 +185,90 @@ def test_j1939_tp_stalled_session_still_expires_after_inactivity() -> None:
     _, res = reassembler.feed("CAN1", 17.01, dt_id, bytes([2, 8, 9, 10, 11, 12, 13, 14]))
     assert res is None
     assert reassembler.pending_count == 0
+
+
+def _tp_cm(ctrl: int, size: int, count: int, pgn: int = 65226) -> bytes:
+    return bytes([ctrl, *size.to_bytes(2, "little"), count, 0xFF, *pgn.to_bytes(3, "little")])
+
+
+def _feed_all(frames: list[tuple[int, bytes]]) -> tuple[list[bytes], J1939TransportReassembler]:
+    """Feed (arbitration ID, data) 10 ms apart; return completed payloads and the reassembler."""
+    reassembler = J1939TransportReassembler()
+    done = []
+    for i, (arb_id, data) in enumerate(frames):
+        _, res = reassembler.feed("CAN1", 1.0 + i * 0.01, arb_id, data)
+        if res is not None:
+            done.append(res.payload)
+    return done, reassembler
+
+
+_TP_PEERS = [pytest.param(0x20, 0xFF, id="BAM"), pytest.param(0x10, 0x30, id="RTS")]
+
+
+@pytest.mark.parametrize(("ctrl", "da"), _TP_PEERS)
+@pytest.mark.parametrize(("size", "count"), [(22, 2), (22, 5), (14, 3), (15, 2), (1785, 254)])
+def test_tp_announcement_with_wrong_packet_count_is_not_reassembled(
+    ctrl: int, da: int, size: int, count: int
+) -> None:
+    cm = build_j1939_id(pgn=0x0EC00, sa=0x21, da=da)
+    dt = build_j1939_id(pgn=0x0EB00, sa=0x21, da=da)
+    packets = [(dt, bytes([seq]) + b"1234567") for seq in range(1, count + 1)]
+    done, _ = _feed_all([(cm, _tp_cm(ctrl, size, count)), *packets])
+    assert done == []
+
+
+@pytest.mark.parametrize(("ctrl", "da"), _TP_PEERS)
+@pytest.mark.parametrize(("size", "count"), [(22, 2), (10, 1), (8, 2), (0, 0)])
+def test_invalid_tp_announcement_ends_the_earlier_session(
+    ctrl: int, da: int, size: int, count: int
+) -> None:
+    """Packets after the invalid announcement must not complete the older transfer."""
+    cm = build_j1939_id(pgn=0x0EC00, sa=0x21, da=da)
+    dt = build_j1939_id(pgn=0x0EB00, sa=0x21, da=da)
+    done, _ = _feed_all([
+        (cm, _tp_cm(ctrl, 14, 2)),
+        (dt, b"\x01OLD_OLD"),
+        (cm, _tp_cm(ctrl, size, count)),
+        (dt, b"\x01NEW_NEW"),
+        (dt, b"\x02NEW_NEW"),
+    ])
+    assert done == []
+
+
+def test_packets_of_an_invalid_rts_do_not_enter_a_broadcast_of_the_same_unit() -> None:
+    bam_cm = build_j1939_id(pgn=0x0EC00, sa=0x21, da=0xFF)
+    bam_dt = build_j1939_id(pgn=0x0EB00, sa=0x21, da=0xFF)
+    rts_cm = build_j1939_id(pgn=0x0EC00, sa=0x21, da=0x30)
+    rts_dt = build_j1939_id(pgn=0x0EB00, sa=0x21, da=0x30)
+    done, _ = _feed_all([
+        (bam_cm, _tp_cm(0x20, 14, 2)),
+        (rts_cm, _tp_cm(0x10, 22, 2)),
+        (bam_dt, b"\x01BAM_ONE"),
+        (rts_dt, b"\x01RTS_ONE"),
+        (rts_dt, b"\x02RTS_TWO"),
+        (bam_dt, b"\x02BAM_TWO"),
+    ])
+    assert done == [b"BAM_ONEBAM_TWO"]
+
+
+@pytest.mark.parametrize(("ctrl", "da"), _TP_PEERS)
+def test_short_tp_data_packet_is_not_stored(ctrl: int, da: int) -> None:
+    """A short packet never shifts later bytes; a full repeat still completes the transfer."""
+    cm = build_j1939_id(pgn=0x0EC00, sa=0x21, da=da)
+    dt = build_j1939_id(pgn=0x0EB00, sa=0x21, da=da)
+    announce = (cm, _tp_cm(ctrl, 10, 2))
+    first, last = (dt, b"\x01ABCDEFG"), (dt, b"\x02HIJ")
+
+    # The last packet needs only the remaining 3 bytes.
+    assert _feed_all([announce, first, last])[0] == [b"ABCDEFGHIJ"]
+
+    for short in (b"\x01ABCDEF", b"\x01A"):
+        done, reassembler = _feed_all([announce, (dt, short), last])
+        assert done == [] and reassembler.pending_count == 1
+        assert _feed_all([announce, (dt, short), last, first])[0] == [b"ABCDEFGHIJ"]
+    # A short repeat does not replace a full packet.
+    assert _feed_all([announce, first, (dt, b"\x01X"), last])[0] == [b"ABCDEFGHIJ"]
+
+    done, reassembler = _feed_all([announce, first, (dt, b"\x02HI")])
+    assert done == [] and reassembler.pending_count == 1
+    assert _feed_all([announce, first, (dt, b"\x02HI"), last])[0] == [b"ABCDEFGHIJ"]

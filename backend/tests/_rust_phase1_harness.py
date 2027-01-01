@@ -744,7 +744,18 @@ def run_j1939_tp_workload() -> dict[str, Any]:
     feed_step("reset_fresh_dt1", "CAN1", 90.04, ch1_bam_dt, _dt_bytes(1, b"FRESH_1"))
     feed_step("reset_fresh_dt2", "CAN1", 90.05, ch1_bam_dt, _dt_bytes(2, b"FRESH_2"))
 
-    # 11. Max J1939 TP message: 255 packets = 1785 bytes
+    # 11. Packet count that does not match the size, and short data packets
+    feed_step("bad_count_old_cm", "CAN1", 95.0, ch1_bam_cm, _cm_bytes(TP_CTRL_BAM, 14, 2, 65260))
+    feed_step("bad_count_old_dt1", "CAN1", 95.01, ch1_bam_dt, _dt_bytes(1, b"OLD_OLD"))
+    feed_step("bad_count_cm", "CAN1", 95.02, ch1_bam_cm, _cm_bytes(TP_CTRL_BAM, 22, 2, 65260))
+    feed_step("bad_count_dt1", "CAN1", 95.03, ch1_bam_dt, _dt_bytes(1, b"BADBAD1"))
+    feed_step("bad_count_dt2", "CAN1", 95.04, ch1_bam_dt, _dt_bytes(2, b"BADBAD2"))
+    feed_step("short_dt_cm", "CAN1", 96.0, ch1_bam_cm, _cm_bytes(TP_CTRL_BAM, 10, 2, 65260))
+    feed_step("short_dt1", "CAN1", 96.01, ch1_bam_dt, _dt_bytes(1, b"SHORT", pad=False))
+    feed_step("short_dt2_last", "CAN1", 96.02, ch1_bam_dt, _dt_bytes(2, b"890", pad=False))
+    feed_step("short_dt1_full", "CAN1", 96.03, ch1_bam_dt, _dt_bytes(1, b"1234567"))
+
+    # 12. Max J1939 TP message: 255 packets = 1785 bytes
     max_payload = bytes((i * 37 + 13) & 0xFF for i in range(1785))
     feed_step("max_255_cm", "CAN3", 100.0, cm_bam_id, _cm_bytes(TP_CTRL_BAM, 1785, 255, 65260))
     for seq in range(1, 256):

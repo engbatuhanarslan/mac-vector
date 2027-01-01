@@ -98,14 +98,19 @@ def decode_dm_payload(payload: bytes) -> tuple[dict[str, str] | None, list[Decod
     """Decode DM1 or DM2 payload into (lamps, dtcs, malformed_reason).
 
     - Bytes 0..1 are lamp status and lamp flash.
+    - At least one complete fault entry is required (6 bytes). A shorter payload proves
+      nothing about the faults, even when it is padded with 0xFF.
     - Remaining bytes are 4-byte fault entries.
     - All-zero 4-byte entries mean "no fault".
     - Trailing 0xFF bytes are ignored only when all remaining bytes are 0xFF.
     - Incomplete non-0xFF trailing bytes are reported as malformed without guessing,
       while complete preceding 4-byte fault entries are preserved.
     """
-    if len(payload) < 2:
-        return None, [], f"Payload too short ({len(payload)} bytes; expected at least 2 for lamps)."
+    if len(payload) < 6:
+        return None, [], (
+            f"Payload too short ({len(payload)} bytes; "
+            "expected at least 6 for lamps and one fault entry)."
+        )
 
     lamps = decode_j1939_lamps(payload[0], payload[1])
     rem = payload[2:]
@@ -295,8 +300,9 @@ def analyze_j1939_log(
     spn_names_by_channel = _build_dbc_spn_name_map(dbc_engine, channel_dbc_ids)
     tp_timeout_s = 5.0
     reassembler = j1939.J1939TransportReassembler(session_timeout_s=tp_timeout_s)
-    # Shadow map mirroring active TP sessions: (channel, sa, da) -> (last_activity_at, total_packets)
-    active_tp: dict[tuple[str, int, int], tuple[float, int]] = {}
+    # Shadow map mirroring active TP sessions:
+    # (channel, sa, da) -> (last_activity_at, total_bytes, total_packets)
+    active_tp: dict[tuple[str, int, int], tuple[float, int, int]] = {}
 
     units: dict[tuple[str, int], _UnitState] = {}
     # Each NAME's latest claimed SA per channel (None after cannot-claim).
@@ -493,7 +499,7 @@ def analyze_j1939_log(
             name_history_cap_hit = True
 
     def evict_shadow_tp(now: float) -> None:
-        expired = [k for k, (last_ts, _pkts) in active_tp.items() if (now - last_ts) > tp_timeout_s]
+        expired = [k for k, session in active_tp.items() if (now - session[0]) > tp_timeout_s]
         for k in expired:
             active_tp.pop(k, None)
             ch_e, sa_e, _da_e = k
@@ -810,18 +816,12 @@ def analyze_j1939_log(
             # Mirror TP session lifecycle to count incomplete transfers per unit.
             if info.pgn == j1939.PGN_TP_CM and len(data) >= 8:
                 ctrl = data[0]
-                total_bytes = data[1] | (data[2] << 8)
-                total_packets = data[3]
-                if ctrl == j1939.TP_CTRL_BAM and total_bytes > 8 and total_packets >= 2:
-                    tp_key = (ch, info.sa, 0xFF)
+                if ctrl in (j1939.TP_CTRL_BAM, j1939.TP_CTRL_RTS):
+                    tp_key = (ch, info.sa, 0xFF if ctrl == j1939.TP_CTRL_BAM else info.da)
                     if tp_key in active_tp:
                         unit.incomplete_transfers += 1
-                    active_tp[tp_key] = (ts, total_packets)
-                elif ctrl == j1939.TP_CTRL_RTS and total_bytes > 8 and total_packets >= 2:
-                    tp_key = (ch, info.sa, info.da)
-                    if tp_key in active_tp:
-                        unit.incomplete_transfers += 1
-                    active_tp[tp_key] = (ts, total_packets)
+                    # A rejected announcement never completes, so it ends as incomplete too.
+                    active_tp[tp_key] = (ts, *j1939.tp_announcement(data))
                 elif ctrl == j1939.TP_CTRL_ABORT:
                     if (ch, info.sa, info.da) in active_tp:
                         active_tp.pop((ch, info.sa, info.da), None)
@@ -839,10 +839,9 @@ def analyze_j1939_log(
                     if reassembled is not None:
                         active_tp.pop(tp_key, None)
                     else:
-                        seq = data[0]
-                        _prev_ts, total_packets = active_tp[tp_key]
-                        if 1 <= seq <= total_packets:
-                            active_tp[tp_key] = (ts, total_packets)
+                        _prev_ts, *announced = active_tp[tp_key]
+                        if j1939.tp_packet_is_activity(data, *announced):
+                            active_tp[tp_key] = (ts, *announced)
 
             if info.pgn == PGN_ACL:
                 handle_acl(ch, info.sa, ts, data)

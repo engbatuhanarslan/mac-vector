@@ -169,6 +169,10 @@ def test_python_oracle_j1939_tp_workload() -> None:
     assert steps["reset_after_dt2_ignored"]["result"]["reassembled"] is None
     assert bytes.fromhex(steps["reset_fresh_dt2"]["result"]["reassembled"]["payload"]["hex"]) == b"FRESH_1FRESH_2"
     # Max 255-packet message
+    assert steps["bad_count_dt2"]["result"]["reassembled"] is None
+    assert steps["short_dt2_last"]["result"]["reassembled"] is None
+    assert bytes.fromhex(steps["short_dt1_full"]["result"]["reassembled"]["payload"]["hex"]) == b"1234567890"
+
     max_res = steps["max_255_complete"]["result"]["reassembled"]
     assert max_res is not None
     assert max_res["payload"]["len"] == 1785

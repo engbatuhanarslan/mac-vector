@@ -1160,6 +1160,38 @@ def test_compare_independent_j1939_tp_and_no_live_state_mutation(tmp_path: Path)
         coord.unsubscribe(ws_queue)
 
 
+def test_damaged_tp_transfers_give_no_values_in_live_decoding_or_compare(tmp_path: Path) -> None:
+    """A wrong packet count or a short packet must not become a decoded message."""
+    coord = WorkspaceSessionCoordinator(sample_dbc_dir=SAMPLE_DBC_DIR, recordings_dir=tmp_path)
+    payload, _ = coord.dbc_engine.encode_frame(
+        "dbc_j1939_heavy_duty", 2566843392, {"FleetUnitNumber": 42, "ModelYear": 2026}
+    )
+    good = _make_bam_frames(channel="CAN2", base_ts=100.0, sa=0x33, target_pgn=65260, payload=payload)
+
+    wrong_count = list(good[:3])  # 17 bytes announced in 2 packets, and only 2 sent
+    ts, ch, aid, data = wrong_count[0]
+    wrong_count[0] = (ts, ch, aid, data[:3] + b"\x02" + data[4:])
+    short_packet = list(good)
+    ts, ch, aid, data = short_packet[1]
+    short_packet[1] = (ts, ch, aid, data[:5])
+
+    key = "CAN2.VI_FleetIdent.FleetUnitNumber"
+    logger = BusSessionLogger(tmp_path)
+    for name, frames, expected in (
+        ("good", good, True), ("wrong_count", wrong_count, False), ("short_packet", short_packet, False)
+    ):
+        logger.start(fmt="csv", filename=f"{name}.csv")
+        for ts, ch, aid, data in frames:
+            logger.record_frame(ts, ch, "Rx", aid, data, is_extended=True)
+        logger.stop()
+        for log in coord.compare_logs([f"{name}.csv", f"{name}.csv"])["logs"]:
+            assert (key in {s["key"] for s in log["series"]}) is expected, name
+
+        coord.tp_reassembler.reset()
+        live = [coord.tp_reassembler.feed(ch, ts, aid, data)[1] for ts, ch, aid, data in frames]
+        assert [m.payload for m in live if m is not None] == ([payload] if expected else []), name
+
+
 def test_compare_point_cap_and_truncation_flag(tmp_path: Path) -> None:
     """Series exceeding 2,000 points must stay <= 2,000 points and set truncated=True."""
     coord = WorkspaceSessionCoordinator(sample_dbc_dir=SAMPLE_DBC_DIR, recordings_dir=tmp_path)

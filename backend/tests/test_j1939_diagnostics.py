@@ -903,3 +903,124 @@ def test_j1939_analysis_closes_an_unreadable_recording(tmp_path: Path) -> None:
         failed = True
     assert failed
     path.unlink()
+
+
+# ---------------------------------------------------------------------------
+# Incomplete DM1/DM2 payloads and damaged transfers (ASC and BLF)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("payload", ["00 FF", "00 FF FF", "00 FF FF FF FF", "00 FF 00 00 00"])
+def test_dm_payload_without_a_complete_fault_field_is_malformed(payload: str) -> None:
+    lamps, dtcs, reason = decode_dm_payload(bytes.fromhex(payload))
+    assert lamps is None and dtcs == []
+    assert reason is not None and "expected at least 6" in reason
+
+
+@pytest.mark.parametrize("payload", ["00 FF 00 00 00 00", "00 FF FF FF FF FF FF FF"])
+def test_dm_payload_with_an_empty_fault_field_stays_valid(payload: str) -> None:
+    lamps, dtcs, reason = decode_dm_payload(bytes.fromhex(payload))
+    assert lamps is not None and dtcs == [] and reason is None
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_short_dm1_and_dm2_do_not_clear_faults(tmp_path: Path, fmt: str) -> None:
+    dm1, dm2 = (build_j1939_id(pgn=pgn, sa=0x10, priority=6) for pgn in (PGN_DM1, PGN_DM2))
+    path = _write_can_log(tmp_path / f"short.{fmt}", [
+        _msg(0.0, dm1, _F),
+        _msg(1.0, dm1, bytes.fromhex("00 FF")),
+        _msg(2.0, dm1, bytes.fromhex("00 FF FF FF FF")),
+        _msg(3.0, dm2, bytes.fromhex("00 FF")),
+    ])
+    res = analyze_j1939_log(path, filename=path.name)
+    (fault,), (unit,) = res["faults"], res["control_units"]
+    assert fault["state"] == "last_seen" and fault["cleared_at"] is None
+    assert (unit["dm1_count"], unit["valid_dm1_count"]) == (3, 1)
+    assert (unit["dm2_count"], unit["valid_dm2_count"]) == (1, 0)
+    assert unit["malformed_messages"] == 3
+
+
+_TP_SA = 0x21
+
+
+def _analyze_tp(
+    tmp_path: Path, fmt: str, da: int, steps: list[tuple[float, int, str]]
+) -> dict:
+    """Analyze an open fault (SPN 110) followed by (time, TP PGN, hex payload) from one unit."""
+    msgs = [_msg(0.0, build_j1939_id(pgn=PGN_DM1, sa=_TP_SA, priority=6), _F)]
+    msgs += [
+        _msg(t, build_j1939_id(pgn=pgn, sa=_TP_SA, priority=7, da=da), bytes.fromhex(data))
+        for t, pgn, data in steps
+    ]
+    path = _write_can_log(tmp_path / f"tp.{fmt}", msgs)
+    return analyze_j1939_log(path, filename=path.name)
+
+
+_PEERS = [pytest.param("20", 0xFF, id="BAM"), pytest.param("10", 0x30, id="RTS")]
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("ctrl", "da"), _PEERS)
+@pytest.mark.parametrize("after_s", [1.2, 20.0])
+def test_wrong_packet_count_is_an_incomplete_transfer(
+    tmp_path: Path, fmt: str, ctrl: str, da: int, after_s: float
+) -> None:
+    """22 bytes announced in 2 packets: nothing decoded or cleared, one incomplete transfer."""
+    res = _analyze_tp(tmp_path, fmt, da, [
+        (1.0, PGN_TP_CM, f"{ctrl} 16 00 02 FF CA FE 00"),
+        (1.05, PGN_TP_DT, "01 04 FF 64 00 01 05 BE"),
+        (1.1, PGN_TP_DT, "02 00 03 02 6E 00 00 07"),
+        (after_s, 61444, "00 00 00 00 00 00 00 00"),
+    ])
+    assert [(f["spn"], f["state"]) for f in res["faults"]] == [(110, "last_seen")]
+    assert res["control_units"][0]["incomplete_transfers"] == 1
+    assert res["summary"]["incomplete_transfer_count"] == 1
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("ctrl", "da"), _PEERS)
+def test_invalid_announcement_and_the_transfer_it_ends_are_both_incomplete(
+    tmp_path: Path, fmt: str, ctrl: str, da: int
+) -> None:
+    res = _analyze_tp(tmp_path, fmt, da, [
+        (1.0, PGN_TP_CM, f"{ctrl} 0A 00 02 FF CA FE 00"),
+        (1.05, PGN_TP_DT, "01 04 FF 64 00 01 05 BE"),
+        (1.1, PGN_TP_CM, f"{ctrl} 16 00 02 FF CA FE 00"),
+        (1.15, PGN_TP_DT, "02 00 03 02 6E 00 00 07"),
+    ])
+    assert [(f["spn"], f["state"]) for f in res["faults"]] == [(110, "last_seen")]
+    assert res["control_units"][0]["incomplete_transfers"] == 2
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("ctrl", "da"), _PEERS)
+def test_short_data_packet_is_an_incomplete_transfer_unless_repeated(
+    tmp_path: Path, fmt: str, ctrl: str, da: int
+) -> None:
+    steps = [
+        (1.0, PGN_TP_CM, f"{ctrl} 0E 00 02 FF CA FE 00"),
+        (1.05, PGN_TP_DT, "01 04 FF 64 00"),
+        (1.1, PGN_TP_DT, "02 00 03 02 6E 00 10 07"),
+    ]
+    res = _analyze_tp(tmp_path, fmt, da, steps)
+    assert [(f["spn"], f["state"]) for f in res["faults"]] == [(110, "last_seen")]
+    assert res["control_units"][0]["incomplete_transfers"] == 1
+
+    res = _analyze_tp(tmp_path, fmt, da, [*steps, (1.15, PGN_TP_DT, "01 04 FF 64 00 01 05 BE")])
+    assert {(f["spn"], f["fmi"], f["state"]) for f in res["faults"]} == {
+        (100, 1, "last_seen"), (190, 3, "last_seen"), (110, 16, "last_seen"),
+    }
+    assert res["control_units"][0]["incomplete_transfers"] == 0
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_short_data_packet_does_not_extend_the_session(tmp_path: Path, fmt: str) -> None:
+    """The analysis counts the transfer as lost exactly when the reassembler drops it."""
+    res = _analyze_tp(tmp_path, fmt, 0xFF, [
+        (1.0, PGN_TP_CM, "20 0A 00 02 FF CA FE 00"),
+        (4.0, PGN_TP_DT, "01 04 FF 64"),
+        (7.0, PGN_TP_DT, "01 04 FF 64 00 01 05 BE"),
+        (7.1, PGN_TP_DT, "02 00 03 02 FF FF FF FF"),
+    ])
+    assert [(f["spn"], f["state"]) for f in res["faults"]] == [(110, "last_seen")]
+    assert res["control_units"][0]["incomplete_transfers"] == 1
