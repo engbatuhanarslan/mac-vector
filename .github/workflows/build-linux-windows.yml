@@ -59,6 +59,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: node --test --test-concurrency=1 frontend/tests/*.test.mjs
 
+      - name: Cyclic transmit timing on the virtual bus (report only)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: '"${{ matrix.venv_bin }}/python" scripts/measure_cyclic_tx.py'
+
   package:
     name: Package (${{ matrix.label }})
     strategy:
@@ -84,7 +89,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0 libfuse2 xvfb
+          sudo apt-get install -y libusb-1.0-0 libfuse2 xvfb imagemagick
       - name: Get libusb (Windows)
         if: runner.os == 'Windows'
         run: |
@@ -140,6 +145,10 @@ jobs:
           chmod +x release/*.AppImage
           xvfb-run -a python scripts/check_app_start.py "$(ls "$PWD"/release/*.AppImage)"
 
+      - name: Check what the window of the installed deb shows (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/check_app_ui.mjs ui-check /usr/bin/macvector
+
       - name: Install, start and uninstall (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -158,8 +167,18 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
           python scripts/check_app_start.py "$app\MacVector.exe"
           if ($LASTEXITCODE -ne 0) { throw 'The installed app did not start and quit cleanly' }
+          node scripts/check_app_ui.mjs ui-check "$app\MacVector.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'The window of the installed app failed its check' }
           $uninstall = Start-Process "$app\Uninstall MacVector.exe" -ArgumentList '/S', '/currentuser', "_?=$app" -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Test-Path "$app\MacVector.exe")) { throw 'Uninstall failed' }
+
+      - name: Upload the window screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacVector-ui-check-${{ matrix.label }}
+          if-no-files-found: warn
+          path: ui-check/
 
   # The deb must also work on newer systems than the one it was built on.
   check-deb:
