@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { api } from '../api/client';
 import type {
   ChannelConfig,
   LogFileMetadata,
   TrafficAnalysisResponse,
 } from '../types';
-import { describeLogAnalysisError, type LogAnalysisErrorInfo } from '../utils/logAnalysisError';
+import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
+import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
+import { AnalysisScopeInfo } from './AnalysisScopeInfo';
 import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
 import {
   buildTimelineSvgPath,
@@ -20,8 +22,26 @@ import {
   type TrafficIdSortField,
 } from '../utils/trafficAnalysis';
 
+/** `bitrate` is the value of the bitrate selector, '' for none. */
+export type TrafficAnalysisSession = LogAnalysisSession<TrafficAnalysisResponse, { bitrate: string }>;
+
+export const createTrafficAnalysisSession = (
+  result: TrafficAnalysisResponse | null = null,
+  error: LogAnalysisErrorInfo | null = null,
+  file = ''
+): TrafficAnalysisSession =>
+  createLogAnalysisSession({
+    file,
+    result,
+    error,
+    analyzed: result && { filename: result.summary.filename, channel: result.summary.channel_filter },
+    bitrate: '',
+  });
+
 interface TrafficAnalysisPanelProps {
   channels?: Record<string, ChannelConfig>;
+  /** Kept by the owner so that a visit to another tab does not discard the analysis. */
+  session?: TrafficAnalysisSession;
   initialFiles?: LogFileMetadata[];
   initialResult?: TrafficAnalysisResponse | null;
   initialError?: LogAnalysisErrorInfo | null;
@@ -37,18 +57,21 @@ const BITRATE_OPTIONS: { label: string; value: string }[] = [
 
 export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
   channels = {},
+  session: ownedSession,
   initialFiles,
   initialResult = null,
   initialError = null,
 }) => {
   const [logFiles, setLogFiles] = useState<LogFileMetadata[]>(initialFiles ?? []);
-  const [selectedFile, setSelectedFile] = useState<string>(initialFiles?.[0]?.filename || '');
-  const [channelFilter, setChannelFilter] = useState<string>('');
-  const [bitrateValue, setBitrateValue] = useState<string>('');
   const [loadingFiles, setLoadingFiles] = useState<boolean>(false);
-  const [analyzing, setAnalyzing] = useState<boolean>(false);
-  const [error, setError] = useState<LogAnalysisErrorInfo | null>(initialError);
-  const [result, setResult] = useState<TrafficAnalysisResponse | null>(initialResult);
+  const [filesError, setFilesError] = useState<LogAnalysisErrorInfo | null>(null);
+  const [localSession] = useState(() =>
+    createTrafficAnalysisSession(initialResult, initialError, initialFiles?.[0]?.filename)
+  );
+  const session = ownedSession ?? localSession;
+  const state = useSyncExternalStore(session.subscribe, session.get, session.get);
+  const { file: selectedFile, channel: channelFilter, result, error, bitrate: bitrateValue } = state;
+  const analyzing = state.running !== null;
 
   // Per-ID table controls
   const [query, setQuery] = useState<string>('');
@@ -62,26 +85,26 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
     for (const ch of result?.summary.channels_seen ?? []) {
       names.add(ch.channel);
     }
+    if (channelFilter) names.add(channelFilter);
     return Array.from(names).sort();
-  }, [channels, result]);
+  }, [channels, result, channelFilter]);
 
   const refreshFiles = useCallback(async () => {
     setLoadingFiles(true);
     try {
       const files = await api.listLogFiles();
       setLogFiles(files);
-      setSelectedFile((prev) =>
-        prev && files.some((f) => f.filename === prev) ? prev : files[0]?.filename || ''
-      );
+      setFilesError(null);
+      session.syncFiles(files.map((f) => f.filename));
     } catch (err) {
-      setError({
+      setFilesError({
         title: 'Could not load the list of recordings.',
         detail: err instanceof Error ? err.message : String(err),
       });
     } finally {
       setLoadingFiles(false);
     }
-  }, []);
+  }, [session]);
 
   useEffect(() => {
     if (!initialFiles) {
@@ -89,28 +112,10 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
     }
   }, [initialFiles, refreshFiles]);
 
-  const handleAnalyze = async () => {
-    if (!selectedFile) {
-      setError({ title: 'Select a recorded log file (.asc, .blf, or .csv) to analyze.' });
-      return;
-    }
-    setAnalyzing(true);
-    setError(null);
-    try {
-      const bitrate = bitrateValue ? Number.parseInt(bitrateValue, 10) : null;
-      const res = await api.analyzeTrafficLog({
-        filename: selectedFile,
-        channel: channelFilter || null,
-        bitrate,
-      });
-      setResult(res);
-    } catch (err) {
-      // Results of another file must not stay on screen below this error.
-      setResult(null);
-      setError(describeLogAnalysisError(err, selectedFile));
-    } finally {
-      setAnalyzing(false);
-    }
+  const handleAnalyze = () => {
+    setFilesError(null);
+    const bitrate = bitrateValue ? Number.parseInt(bitrateValue, 10) : null;
+    void session.run((scope) => api.analyzeTrafficLog({ ...scope, bitrate }));
   };
 
   const filteredIds = useMemo(
@@ -186,6 +191,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
               type="button"
               className="btn btn-xs"
               disabled={!result || filteredIds.length === 0}
+              title={result ? `Export the IDs of “${result.summary.filename}”` : undefined}
               onClick={handleExportCsv}
             >
               Export IDs CSV
@@ -200,9 +206,13 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
               id="sel-traffic-log-file"
               className="select select-xs mono"
               value={selectedFile}
-              onChange={(e) => setSelectedFile(e.target.value)}
+              onChange={(e) => session.update({ file: e.target.value })}
             >
               <option value="">— Select .asc / .blf / .csv —</option>
+              {/* The list is still loading after a return to this tab. */}
+              {selectedFile && !logFiles.some((f) => f.filename === selectedFile) && (
+                <option value={selectedFile}>{selectedFile}</option>
+              )}
               {logFiles.map((f) => (
                 <option key={f.filename} value={f.filename}>
                   {f.filename} ({f.format.toUpperCase()})
@@ -217,7 +227,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
               id="sel-traffic-channel"
               className="select select-xs mono"
               value={channelFilter}
-              onChange={(e) => setChannelFilter(e.target.value)}
+              onChange={(e) => session.update({ channel: e.target.value })}
             >
               <option value="">All channels</option>
               {availableChannels.map((ch) => (
@@ -234,7 +244,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
               id="sel-traffic-bitrate"
               className="select select-xs mono"
               value={bitrateValue}
-              onChange={(e) => setBitrateValue(e.target.value)}
+              onChange={(e) => session.update({ bitrate: e.target.value })}
             >
               {BITRATE_OPTIONS.map((opt) => (
                 <option key={opt.value || 'none'} value={opt.value}>
@@ -251,7 +261,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
               className="btn btn-xs btn-primary"
               style={{ width: '100%' }}
               disabled={analyzing || !selectedFile}
-              onClick={() => void handleAnalyze()}
+              onClick={handleAnalyze}
             >
               {analyzing ? 'Analyzing…' : 'Analyze Traffic'}
             </button>
@@ -260,12 +270,16 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
       </section>
 
       {/* Empty logs notice */}
-      {logFiles.length === 0 && !error && !result && (
+      {logFiles.length === 0 && !loadingFiles && !analyzing && !filesError && !error && !result && (
         <div id="traffic-empty-logs" className="notice-banner notice-banner-warn text-xs">
           No recorded local log files (.asc, .blf, .csv) are available yet. Record a session in
           Transmit &amp; Logging first to run offline traffic profiling.
         </div>
       )}
+
+      {filesError && <LogAnalysisErrorBanner id="traffic-files-error-banner" error={filesError} />}
+
+      <AnalysisScopeInfo idPrefix="traffic" state={state} />
 
       {/* Error banner */}
       {error && (
@@ -275,7 +289,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
       {/* Truncation banner */}
       {result?.summary.truncated && (
         <div id="traffic-truncation-banner" className="notice-banner notice-banner-warn text-xs">
-          Analysis bounded/truncated:{' '}
+          Analysis of “{result.summary.filename}” bounded/truncated:{' '}
           <strong>{result.summary.truncation_reason || 'Resource limit reached.'}</strong>
         </div>
       )}
@@ -315,7 +329,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                 </span>
                 <span className="text-muted-xs mono">
                   {result.summary.bitrate
-                    ? `peak ${formatBusLoadPct(result.summary.peak_bucket_bus_load_pct)}`
+                    ? `peak ${formatBusLoadPct(result.summary.peak_bucket_bus_load_pct)} · at ${result.summary.bitrate / 1000} kbps`
                     : 'bitrate omitted'}
                 </span>
               </div>
@@ -342,11 +356,8 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
 
           {result.summary.total_frames === 0 ? (
             <div id="traffic-empty-frames" className="notice-banner notice-banner-warn text-xs">
-              Selected log matched 0 CAN frames
-              {result.summary.channel_filter
-                ? ` on channel ${result.summary.channel_filter}`
-                : ''}
-              .
+              “{result.summary.filename}” has no CAN frames
+              {result.summary.channel_filter ? ` on ${result.summary.channel_filter}` : ''}.
             </div>
           ) : (
             <>
@@ -597,7 +608,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                       ))}
                     </tbody>
                   </table>
-                  {filteredIds.length === 0 && <p>No CAN IDs match the current filter.</p>}
+                  {filteredIds.length === 0 && <p>No CAN IDs in “{result.summary.filename}” match the current filter.</p>}
                 </div>
               </section>
 
@@ -612,7 +623,10 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                 </div>
                 <div className="stats-scroll" tabIndex={0} role="region" aria-label="Anomalies table">
                   {result.anomalies.length === 0 ? (
-                    <p>No burst windows, error clusters, RX interval gaps, or DLC changes observed.</p>
+                    <p>
+                      No burst windows, error clusters, RX interval gaps, or DLC changes observed in “
+                      {result.summary.filename}”.
+                    </p>
                   ) : (
                     <table aria-label="Observed anomalies and bursts">
                       <thead>

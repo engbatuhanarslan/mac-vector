@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { api } from '../api/client';
 import type { ChannelConfig, J1939DiagnosticsResponse, LogFileMetadata } from '../types';
 import {
@@ -10,27 +10,39 @@ import {
   describeLamps,
   describeTimelineEvent,
   describeUnitDm1,
+  describeUnitDm2,
   describeUnitIdentity,
   formatDtc,
   formatJ1939Time,
   unitKey,
   type J1939Identity,
 } from '../utils/j1939Diagnostics';
-import { describeLogAnalysisError, type LogAnalysisErrorInfo } from '../utils/logAnalysisError';
+import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
+import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
+import { AnalysisScopeInfo } from './AnalysisScopeInfo';
 import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
 import './J1939Diagnostics.css';
 
-/** Kept by the owner so that a visit to Recording Review does not discard the analysis. */
-export interface J1939PanelMemory {
-  result?: J1939DiagnosticsResponse | null;
-  file?: string;
-  channel?: string;
-  unit?: string;
-}
+/** `unit` is the control unit that filters the result, '' for all of them. */
+export type J1939AnalysisSession = LogAnalysisSession<J1939DiagnosticsResponse, { unit: string }>;
+
+export const createJ1939AnalysisSession = (
+  result: J1939DiagnosticsResponse | null = null,
+  error: LogAnalysisErrorInfo | null = null,
+  file = ''
+): J1939AnalysisSession =>
+  createLogAnalysisSession({
+    file,
+    result,
+    error,
+    analyzed: result && { filename: result.summary.filename, channel: result.summary.channel_filter },
+    unit: '',
+  });
 
 interface J1939DiagnosticsPanelProps {
   channels?: Record<string, ChannelConfig>;
-  memory?: J1939PanelMemory;
+  /** Kept by the owner so that a visit to another tab does not discard the analysis. */
+  session?: J1939AnalysisSession;
   /** Opens a recording at an absolute log time. */
   onOpenMoment?: (filename: string, timestamp: number) => void;
   initialFiles?: LogFileMetadata[];
@@ -44,14 +56,14 @@ const IdentityCell: React.FC<{ identity: J1939Identity; children?: React.ReactNo
 }) => (
   <td>
     <span className={identity.known ? undefined : 'j1939-unknown'}>{identity.label}</span>
-    {identity.detail && <div className="j1939-sub">{identity.detail}</div>}
+    {identity.detail && <div className="j1939-sub j1939-identity-detail">{identity.detail}</div>}
     {children}
   </td>
 );
 
 export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
   channels = {},
-  memory,
+  session: ownedSession,
   onOpenMoment,
   initialFiles,
   initialResult = null,
@@ -60,20 +72,15 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
   const [logFiles, setLogFiles] = useState<LogFileMetadata[]>(initialFiles ?? []);
   const [filesLoaded, setFilesLoaded] = useState<boolean>(Boolean(initialFiles));
   const [loadingFiles, setLoadingFiles] = useState<boolean>(false);
-  const [selectedFile, setSelectedFile] = useState<string>(
-    memory?.file ?? initialFiles?.[0]?.filename ?? ''
+  const [filesError, setFilesError] = useState<LogAnalysisErrorInfo | null>(null);
+  const [localSession] = useState(() =>
+    createJ1939AnalysisSession(initialResult, initialError, initialFiles?.[0]?.filename)
   );
-  const [channelFilter, setChannelFilter] = useState<string>(memory?.channel ?? '');
-  const [analyzing, setAnalyzing] = useState<boolean>(false);
-  const [error, setError] = useState<LogAnalysisErrorInfo | null>(initialError);
-  const [result, setResult] = useState<J1939DiagnosticsResponse | null>(
-    memory?.result ?? initialResult
-  );
-  const [selectedUnit, setSelectedUnit] = useState<string>(memory?.unit ?? '');
-
-  useEffect(() => {
-    if (memory) Object.assign(memory, { result, file: selectedFile, channel: channelFilter, unit: selectedUnit });
-  }, [memory, result, selectedFile, channelFilter, selectedUnit]);
+  const session = ownedSession ?? localSession;
+  const state = useSyncExternalStore(session.subscribe, session.get, session.get);
+  const { file: selectedFile, channel: channelFilter, result, error, unit: selectedUnit } = state;
+  const analyzing = state.running !== null;
+  const setSelectedUnit = (unit: string) => session.update({ unit });
 
   const availableChannels = useMemo(() => {
     const names = new Set([...Object.keys(channels), ...(result?.summary.channels_seen ?? [])]);
@@ -87,41 +94,25 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
       const files = await api.listLogFiles();
       setLogFiles(files);
       setFilesLoaded(true);
-      setSelectedFile((prev) =>
-        prev && files.some((f) => f.filename === prev) ? prev : files[0]?.filename ?? ''
-      );
+      setFilesError(null);
+      session.syncFiles(files.map((f) => f.filename));
     } catch (err) {
-      setError({
+      setFilesError({
         title: 'Could not load the list of recordings.',
         detail: err instanceof Error ? err.message : String(err),
       });
     } finally {
       setLoadingFiles(false);
     }
-  }, []);
+  }, [session]);
 
   useEffect(() => {
     if (!initialFiles) void refreshFiles();
   }, [initialFiles, refreshFiles]);
 
-  const handleAnalyze = async () => {
-    setAnalyzing(true);
-    setError(null);
-    setSelectedUnit('');
-    try {
-      const res = await api.analyzeJ1939Log({
-        filename: selectedFile,
-        channel: channelFilter || null,
-      });
-      // The user may have left the tab while a large log was read.
-      if (memory) memory.result = res;
-      setResult(res);
-    } catch (err) {
-      setResult(null);
-      setError(describeLogAnalysisError(err, selectedFile));
-    } finally {
-      setAnalyzing(false);
-    }
+  const handleAnalyze = () => {
+    setFilesError(null);
+    void session.run((scope) => api.analyzeJ1939Log(scope), { unit: '' });
   };
 
   const notices = useMemo(() => (result ? buildJ1939Notices(result) : []), [result]);
@@ -185,9 +176,13 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
               id="sel-j1939-log-file"
               className="select select-xs mono"
               value={selectedFile}
-              onChange={(e) => setSelectedFile(e.target.value)}
+              onChange={(e) => session.update({ file: e.target.value })}
             >
               <option value="">— Select .asc / .blf / .csv —</option>
+              {/* The list is still loading after a return to this tab. */}
+              {selectedFile && !logFiles.some((f) => f.filename === selectedFile) && (
+                <option value={selectedFile}>{selectedFile}</option>
+              )}
               {logFiles.map((f) => (
                 <option key={f.filename} value={f.filename}>
                   {f.filename} ({f.format.toUpperCase()})
@@ -201,7 +196,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
               id="sel-j1939-channel"
               className="select select-xs mono"
               value={channelFilter}
-              onChange={(e) => setChannelFilter(e.target.value)}
+              onChange={(e) => session.update({ channel: e.target.value })}
             >
               <option value="">All channels</option>
               {availableChannels.map((ch) => (
@@ -218,7 +213,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
               className="btn btn-xs btn-primary"
               style={{ width: '100%' }}
               disabled={analyzing || !selectedFile}
-              onClick={() => void handleAnalyze()}
+              onClick={handleAnalyze}
             >
               {analyzing ? 'Analyzing…' : 'Analyze J1939'}
             </button>
@@ -226,25 +221,29 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
         </div>
       </section>
 
-      {filesLoaded && logFiles.length === 0 && !error && !result && (
+      {filesLoaded && logFiles.length === 0 && !filesError && !analyzing && !error && !result && (
         <div id="j1939-empty-logs" className="notice-banner notice-banner-warn text-xs">
           <strong>No recordings yet.</strong> Record a session in Transmit &amp; Logging, or import a
           log file (.asc, .blf, .csv) in Recording Review.
         </div>
       )}
 
-      {logFiles.length > 0 && !error && !result && (
+      {logFiles.length > 0 && !error && !result && !analyzing && (
         <div id="j1939-prompt" className="notice-banner text-xs">
           Select a recording and choose Analyze J1939 to list its control units, faults and address
           claims.
         </div>
       )}
 
+      {filesError && <LogAnalysisErrorBanner id="j1939-files-error-banner" error={filesError} />}
+
+      <AnalysisScopeInfo idPrefix="j1939" state={state} />
+
       {error && <LogAnalysisErrorBanner id="j1939-error-banner" error={error} />}
 
       {summary?.truncated && (
         <div id="j1939-truncation-banner" className="notice-banner notice-banner-warn text-xs">
-          <strong>The result is not complete.</strong>{' '}
+          <strong>The result for “{summary.filename}” is not complete.</strong>{' '}
           {summary.truncation_reason || 'A resource limit was reached.'}
         </div>
       )}
@@ -371,7 +370,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                         <td className={u.valid_dm1_count > 0 ? undefined : 'j1939-unknown'}>
                           {describeUnitDm1(u)}
                         </td>
-                        <td className="num">{u.dm2_seen ? u.previously_active_fault_count : '—'}</td>
+                        <td className="num">{describeUnitDm2(u)}</td>
                         <td>
                           {formatJ1939Time(u.first_rel_s)} – {formatJ1939Time(u.last_rel_s)}
                         </td>
@@ -398,7 +397,9 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
             </div>
             <div className="stats-scroll" tabIndex={0} role="region" aria-label="Fault table">
               {faults.length === 0 ? (
-                <p>{selectedUnit ? 'No faults listed for this control unit.' : 'No faults listed.'}</p>
+                <p>
+                  No faults listed{selectedUnit ? ' for this control unit' : ''} in “{summary.filename}”.
+                </p>
               ) : (
                 <table id="j1939-faults" aria-label="Faults">
                   <thead>
@@ -523,7 +524,10 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
             )}
             <div className="stats-scroll" tabIndex={0} role="region" aria-label="Timeline table">
               {timeline.length === 0 ? (
-                <p>No fault or address claim events.</p>
+                <p>
+                  No fault or address claim events{selectedUnit ? ' for this control unit' : ''} in “
+                  {summary.filename}”.
+                </p>
               ) : (
                 <table id="j1939-timeline" aria-label="Timeline">
                   <thead>

@@ -341,6 +341,22 @@
 /* The accent colours are too weak for small text on their own tinted background. */
 .traffic-analysis .notice-banner {
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.analysis-scope-status:empty {
+  display: none;
+}
+
+.analysis-result-scope {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.analysis-result-scope strong {
+  color: var(--text-primary);
 }
 
 .traffic-analysis .badge-amber {

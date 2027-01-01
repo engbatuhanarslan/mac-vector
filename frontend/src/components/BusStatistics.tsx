@@ -3,8 +3,16 @@ import { getApiBase } from '../api/client';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
 import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
 import { describeRxTimingReason } from '../utils/hardwareStatusUi';
-import { J1939DiagnosticsPanel, type J1939PanelMemory } from './J1939DiagnosticsPanel';
-import { TrafficAnalysisPanel } from './TrafficAnalysisPanel';
+import {
+  J1939DiagnosticsPanel,
+  createJ1939AnalysisSession,
+  type J1939AnalysisSession,
+} from './J1939DiagnosticsPanel';
+import {
+  TrafficAnalysisPanel,
+  createTrafficAnalysisSession,
+  type TrafficAnalysisSession,
+} from './TrafficAnalysisPanel';
 import './BusStatistics.css';
 
 export interface MessageStat {
@@ -29,8 +37,14 @@ export type BusStatisticsTab = 'live' | 'traffic' | 'j1939';
 /** View state that outlives a visit to another workspace tab. */
 export interface BusStatisticsMemory {
   tab?: BusStatisticsTab;
-  j1939: J1939PanelMemory;
+  j1939: J1939AnalysisSession;
+  traffic: TrafficAnalysisSession;
 }
+
+export const createBusStatisticsMemory = (): BusStatisticsMemory => ({
+  j1939: createJ1939AnalysisSession(),
+  traffic: createTrafficAnalysisSession(),
+});
 
 const empty: BusStatisticsData = {messages: [], errors: []};
 const HISTORY_LEN = 30;
@@ -136,7 +150,7 @@ interface TrendPoint {
   loads: Record<string, number>;
 }
 
-export function BusStatistics({channels, status, snapshot, error, uniqueIds, initialTab = 'live', memory, onOpenRecordingMoment}: {
+export function BusStatistics({channels, status, snapshot, error, uniqueIds, initialTab = 'live', memory: ownedMemory, onOpenRecordingMoment}: {
   channels: Record<string, ChannelConfig>;
   status: EngineStatusSnapshot;
   snapshot: BusStatisticsData;
@@ -146,9 +160,11 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
   memory?: BusStatisticsMemory;
   onOpenRecordingMoment?: (filename: string, timestamp: number) => void;
 }) {
-  const [activeTab, setActiveTab] = useState<BusStatisticsTab>(memory?.tab ?? initialTab);
+  const [localMemory] = useState(createBusStatisticsMemory);
+  const memory = ownedMemory ?? localMemory;
+  const [activeTab, setActiveTab] = useState<BusStatisticsTab>(memory.tab ?? initialTab);
   useEffect(() => {
-    if (memory) memory.tab = activeTab;
+    memory.tab = activeTab;
   }, [memory, activeTab]);
   const [channel, setChannel] = useState('');
   const [query, setQuery] = useState('');
@@ -247,11 +263,11 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
       </div>
 
       {activeTab === 'traffic' ? (
-        <TrafficAnalysisPanel channels={channels} />
+        <TrafficAnalysisPanel channels={channels} session={memory.traffic} />
       ) : activeTab === 'j1939' ? (
         <J1939DiagnosticsPanel
           channels={channels}
-          memory={memory?.j1939}
+          session={memory.j1939}
           onOpenMoment={onOpenRecordingMoment}
         />
       ) : (

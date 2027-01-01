@@ -55,6 +55,11 @@ const render = (props) =>
   renderToStaticMarkup(
     React.createElement(J1939DiagnosticsPanel, { initialFiles: [FILE], onOpenMoment: () => {}, ...props })
   );
+const notice = (r) => {
+  const list = utils.buildJ1939Notices(r);
+  assert.equal(list.length, 1);
+  return list[0];
+};
 const ids = (r) => utils.buildJ1939Notices(r).map((n) => n.id);
 
 test('state: no recording', () => {
@@ -83,12 +88,12 @@ test('state: control units without faults', () => {
 test('state: no DM1 seen never reads as "no faults"', () => {
   const r = result({
     summary: { dm1_message_count: 0, valid_dm1_message_count: 0, incomplete_transfer_count: 1 },
-    units: [unit({ dm1_seen: false, dm1_count: 0, valid_dm1_count: 0 })],
+    units: [unit({ dm1_seen: false, dm1_count: 0, valid_dm1_count: 0, incomplete_transfers: 1 })],
   });
   const html = render({ initialResult: r });
   assert.match(html, /id="j1939-no-dm1"/);
   assert.match(html, /Whether there were active faults is unknown/);
-  assert.match(html, /did not arrive completely, so a DM1 may be missing/);
+  assert.match(html, /multi-packet message is incomplete \(CAN1 0x00\)\. If it was a DM1, a fault may be missing/);
   assert.match(html, />No DM1 seen</);
   assert.match(html, /DM1 Faults<\/span><div class="pulse-kpi-value-row"><span class="pulse-kpi-value">—</);
   assert.doesNotMatch(html, /id="j1939-no-faults"|No active faults|None reported/);
@@ -98,7 +103,7 @@ test('state: a unit without DM1 stays unknown next to a unit that reports none',
   const quiet = unit({ source_address: 1, sa_hex: '0x01', dm1_seen: false, dm1_count: 0, valid_dm1_count: 0 });
   const notices = utils.buildJ1939Notices(result({ units: [unit(), quiet] }));
   assert.deepEqual(notices.map((n) => [n.id, n.tone]), [['no-faults', 'warn']]);
-  assert.match(notices[0].detail, /1 control unit sent no DM1\. Whether it had active faults is unknown/);
+  assert.match(notices[0].detail, /No DM1 was seen from 1 control unit\. Whether it had active faults is unknown/);
   assert.deepEqual(ids(result({ units: [unit(), quiet], faults: [fault()] })), ['some-without-dm1']);
 });
 
@@ -112,6 +117,73 @@ test('state: DM1 that cannot be read is not "no faults"', () => {
   const html = render({ initialResult: r });
   assert.match(html, /First reason: Payload too short\./);
   assert.match(html, /DM1 not readable/);
+});
+
+const UNREADABLE = { source_address: 0x20, sa_hex: '0x20', dm1_count: 1, valid_dm1_count: 0, malformed_messages: 1 };
+
+test('an unreadable unit is named next to a unit that reports no faults', () => {
+  const n = notice(result({ units: [unit(), unit(UNREADABLE)] }));
+  assert.deepEqual([n.id, n.tone], ['no-faults', 'warn']);
+  assert.match(n.title, /that could be read/);
+  assert.match(n.detail, /1 control unit sent only unreadable DM1 \(CAN1 0x20\)\. Whether it had active faults is unknown/);
+});
+
+test('a unit with a lost transfer is named, and the lost message is not called a DM1', () => {
+  const n = notice(result({ summary: { incomplete_transfer_count: 1 }, units: [unit({ incomplete_transfers: 1 })] }));
+  assert.deepEqual([n.id, n.tone], ['no-faults', 'warn']);
+  assert.match(n.detail, /1 multi-packet message is incomplete \(CAN1 0x00\)\. If it was a DM1, a fault may be missing/);
+  assert.doesNotMatch(n.title + n.detail, /lost DM1|incomplete DM1/);
+});
+
+test('unreadable, lost and missing DM1 are also reported when another unit has faults', () => {
+  const faulty = unit({ active_fault_count: 1 });
+  const silent = unit({ source_address: 3, sa_hex: '0x03', dm1_seen: false, dm1_count: 0, valid_dm1_count: 0 });
+  const lost = unit({ source_address: 0x10, sa_hex: '0x10', incomplete_transfers: 2 });
+  const n = notice(result({ units: [faulty, unit(UNREADABLE), lost, silent], faults: [fault()] }));
+  assert.deepEqual([n.id, n.tone], ['faults-may-be-missing', 'warn']);
+  assert.match(n.detail, /only unreadable DM1 \(CAN1 0x20\)/);
+  assert.match(n.detail, /2 multi-packet messages are incomplete \(CAN1 0x10\)\. If one of them was a DM1/);
+  assert.match(n.detail, /No DM1 was seen from 1 control unit/);
+  assert.deepEqual(ids(result({ units: [faulty], faults: [fault()] })), []);
+});
+
+test('a unit with readable and unreadable DM1 is not called silent or fully unknown', () => {
+  const n = notice(result({ units: [unit({ dm1_count: 9, valid_dm1_count: 7 })] }));
+  assert.match(n.detail, /2 DM1 messages could not be read completely \(CAN1 0x00\), so a fault may be missing/);
+  // Trailing bytes make a DM1 malformed, but its first faults are still listed.
+  const damaged = notice(result({
+    units: [unit(), unit({ ...UNREADABLE, active_fault_count: 1 })], faults: [fault({ source_address: 0x20, sa_hex: '0x20' })],
+  }));
+  assert.match(damaged.detail, /1 DM1 message could not be read completely \(CAN1 0x20\)/);
+  assert.doesNotMatch(damaged.detail, /only unreadable|unknown/);
+});
+
+test('when no DM1 is readable, units without DM1 and lost transfers are still mentioned', () => {
+  const silent = unit({ source_address: 3, sa_hex: '0x03', dm1_seen: false, dm1_count: 0, valid_dm1_count: 0, incomplete_transfers: 1 });
+  const n = notice(result({
+    summary: { dm1_message_count: 1, valid_dm1_message_count: 0 }, units: [unit(UNREADABLE), silent],
+  }));
+  assert.equal(n.id, 'dm1-unreadable');
+  assert.match(n.detail, /^The only DM1 message in “synthetic\.asc” has a wrong format/);
+  assert.match(n.detail, /No DM1 was seen from 1 control unit.*1 multi-packet message is incomplete \(CAN1 0x03\)/);
+});
+
+test('DM2 faults are unknown without a valid DM2', () => {
+  const cell = (over) =>
+    render({ initialResult: result({ units: [unit({ dm2_seen: true, dm2_count: 1, ...over })] }) })
+      .match(/None reported<\/td><td class="num">([^<]*)</)[1];
+  assert.equal(cell({ valid_dm2_count: 0 }), '—');
+  assert.equal(cell({ valid_dm2_count: 1 }), '0');
+  assert.equal(cell({ valid_dm2_count: 1, previously_active_fault_count: 2 }), '2');
+  assert.equal(cell({ valid_dm2_count: 0, previously_active_fault_count: 1 }), 'at least 1');
+});
+
+test('a fault after the address was released does not read as "never claimed"', () => {
+  const released = unit({ current_name: null });
+  const identity = utils.describeFaultIdentity(fault({ first_seen_name: null, device_name_hex: null }), [released]);
+  assert.deepEqual(identity, {
+    label: 'Identity unknown', known: false, detail: 'No valid address claim in this log at the time of this fault',
+  });
 });
 
 test('state: unknown identity, and an identity that was claimed only later', () => {
@@ -134,7 +206,7 @@ test('state: truncated result says why, also when no fault was found', () => {
   });
   assert.match(html, /id="j1939-truncation-banner"/);
   assert.match(html, /Scan limited to 500000 CAN frames\./);
-  assert.match(html, /empty fault list in the part that was read/);
+  assert.match(html, /empty fault list in the part of “synthetic\.asc” that was read/);
 });
 
 test('a fault whose DM1 stopped is "last seen at", only a proven one is "cleared"', () => {
@@ -195,9 +267,11 @@ test('timeline events, lanes and the channel filter note', () => {
 });
 
 test('the analysis is still there after a visit to another tab', async () => {
-  const { BusStatistics } = await loadTsModule('src/components/BusStatistics.tsx');
+  const { BusStatistics, createBusStatisticsMemory } = await loadTsModule('src/components/BusStatistics.tsx');
   const props = { channels: {}, status: { running: false, channels: {} }, snapshot: { messages: [], errors: [] }, error: '' };
-  const memory = { tab: 'j1939', j1939: { result: result({ faults: [fault()] }), file: FILE.filename } };
+  const memory = { ...createBusStatisticsMemory(), tab: 'j1939' };
+  memory.j1939.update({ file: FILE.filename });
+  await memory.j1939.run(async () => result({ faults: [fault()] }));
   const html = renderToStaticMarkup(React.createElement(BusStatistics, { ...props, memory }));
   assert.match(html, /id="tab-stats-j1939"[^>]*aria-selected="true"/);
   assert.match(html, /SPN 100 · FMI 3/);

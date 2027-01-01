@@ -156,3 +156,10 @@
 .j1939-mark-problem {
   background: var(--accent-coral);
 }
+
+/* Wraps, so that a long explanation does not push the last columns out of view. */
+.j1939-identity-detail {
+  width: max-content;
+  max-width: 13rem;
+  white-space: normal;
+}

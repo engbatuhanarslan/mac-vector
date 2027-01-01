@@ -38,7 +38,14 @@ export function describeDtc(
 }
 
 export interface J1939Notice {
-  id: 'no-frames' | 'no-j1939' | 'no-dm1' | 'dm1-unreadable' | 'no-faults' | 'some-without-dm1';
+  id:
+    | 'no-frames'
+    | 'no-j1939'
+    | 'no-dm1'
+    | 'dm1-unreadable'
+    | 'no-faults'
+    | 'some-without-dm1'
+    | 'faults-may-be-missing';
   tone: 'warn' | 'info';
   title: string;
   detail: string;
@@ -47,18 +54,60 @@ export interface J1939Notice {
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 
+function listUnits(units: readonly J1939ControlUnit[]): string {
+  const names = units.slice(0, 4).map((u) => `${u.channel} ${u.sa_hex}`);
+  if (units.length > names.length) names.push(`${units.length - names.length} more`);
+  return names.join(', ');
+}
+
+const unknownFaults = (n: number) => `Whether ${n === 1 ? 'it' : 'they'} had active faults is unknown.`;
+
+/** Why the DM1 messages of the log may not show every fault. One sentence group for each reason. */
+function describeDm1Gaps(units: readonly J1939ControlUnit[]) {
+  const silent = units.filter((u) => !u.dm1_seen);
+  const damaged = units.filter((u) => u.valid_dm1_count < u.dm1_count);
+  // A damaged DM1 can still show some faults, so its unit is not simply unknown.
+  const hasDm1Data = (u: J1939ControlUnit) =>
+    u.valid_dm1_count > 0 || u.active_fault_count > 0 || u.cleared_fault_count > 0;
+  const unreadable = damaged.filter((u) => !hasDm1Data(u));
+  const partly = damaged.filter(hasDm1Data);
+  const partlyCount = partly.reduce((sum, u) => sum + u.dm1_count - u.valid_dm1_count, 0);
+  const cut = units.filter((u) => u.incomplete_transfers > 0);
+  const cutCount = cut.reduce((sum, u) => sum + u.incomplete_transfers, 0);
+  return {
+    silent: silent.length
+      ? `No DM1 was seen from ${plural(silent.length, 'control unit')}. ${unknownFaults(silent.length)}`
+      : '',
+    unreadable: unreadable.length
+      ? `${plural(unreadable.length, 'control unit')} sent only unreadable DM1 (${listUnits(unreadable)}). ` +
+        unknownFaults(unreadable.length)
+      : '',
+    partly: partlyCount
+      ? `${plural(partlyCount, 'DM1 message')} could not be read completely (${listUnits(partly)}), so a fault may be missing.`
+      : '',
+    // The log does not say that a lost message was a DM1.
+    incomplete: cutCount
+      ? `${plural(cutCount, 'multi-packet message')} ${cutCount === 1 ? 'is' : 'are'} incomplete (${listUnits(cut)}). ` +
+        `If ${cutCount === 1 ? 'it' : 'one of them'} was a DM1, a fault may be missing.`
+      : '',
+  };
+}
+
+const sentences = (...parts: string[]) => parts.filter(Boolean).join(' ');
+
 /** Says what the result does and does not prove about faults. */
 export function buildJ1939Notices(result: J1939DiagnosticsResponse): J1939Notice[] {
   const { summary, control_units: units, faults } = result;
-  const where = summary.channel_filter ? ` on ${summary.channel_filter}` : '';
-  const part = summary.truncated ? ' in the part that was read' : '';
+  const file = `“${summary.filename}”`;
+  const on = summary.channel_filter ? ` on ${summary.channel_filter}` : '';
+  const where = (summary.truncated ? ` in the part of ${file} that was read` : ` in ${file}`) + on;
 
   if (summary.total_frames === 0) {
     return [{
       id: 'no-frames',
       tone: 'warn',
       title: 'No CAN frames.',
-      detail: `${summary.filename} has no CAN frames${where}${part}.`,
+      detail: `There are no CAN frames${where}.`,
     }];
   }
   if (summary.j1939_frames === 0) {
@@ -67,62 +116,74 @@ export function buildJ1939Notices(result: J1939DiagnosticsResponse): J1939Notice
       tone: 'warn',
       title: 'No J1939 traffic.',
       detail:
-        `None of the ${plural(summary.total_frames, 'frame')}${where}${part} uses a 29-bit J1939 ID. ` +
+        `None of the ${plural(summary.total_frames, 'frame')}${where} uses a 29-bit J1939 ID. ` +
         'This says nothing about faults.',
     }];
   }
 
-  const incomplete = summary.incomplete_transfer_count;
-  const incompleteText = incomplete
-    ? ` ${plural(incomplete, 'multi-packet message')} did not arrive completely, so a DM1 may be missing.`
-    : '';
+  const gaps = describeDm1Gaps(units);
 
   if (summary.dm1_message_count === 0) {
     return [{
       id: 'no-dm1',
       tone: 'warn',
       title: 'No DM1 seen.',
-      detail:
-        `No control unit sent its active fault list (DM1)${where}${part}. ` +
-        `Whether there were active faults is unknown.${incompleteText}`,
+      detail: sentences(
+        `No active fault list (DM1) was seen from any control unit${where}.`,
+        'Whether there were active faults is unknown.',
+        gaps.incomplete
+      ),
     }];
   }
   if (summary.valid_dm1_message_count === 0) {
+    const count = summary.dm1_message_count;
     const reason = result.malformed_messages.find((m) => m.message_type === 'DM1')?.reason;
     return [{
       id: 'dm1-unreadable',
       tone: 'warn',
       title: 'DM1 seen, but not readable.',
-      detail:
-        `All ${plural(summary.dm1_message_count, 'DM1 message')} have a wrong format, so the fault list is not reliable.` +
-        (reason ? ` First reason: ${reason}` : ''),
+      detail: sentences(
+        count === 1
+          ? `The only DM1 message${where} has a wrong format, so the fault list is not reliable.`
+          : `All ${plural(count, 'DM1 message')}${where} have a wrong format, so the fault list is not reliable.`,
+        reason ? `First reason: ${reason}` : '',
+        gaps.silent,
+        gaps.incomplete
+      ),
     }];
   }
 
-  const notices: J1939Notice[] = [];
-  const silent = units.filter((u) => !u.dm1_seen).length;
-  const silentText = silent
-    ? `${plural(silent, 'control unit')} sent no DM1. Whether ${silent === 1 ? 'it' : 'they'} had active faults is unknown.`
-    : '';
+  const unread = sentences(gaps.unreadable, gaps.partly, gaps.incomplete);
   if (!faults.some((f) => f.dm_type === 'DM1')) {
-    notices.push({
+    const empty = units.filter((u) => u.valid_dm1_count > 0).length;
+    return [{
       id: 'no-faults',
-      tone: silent || incomplete || summary.truncated ? 'warn' : 'info',
-      title: 'No active faults reported.',
-      detail:
-        `${plural(units.filter((u) => u.valid_dm1_count > 0).length, 'control unit')} sent DM1 with an empty fault list${where}${part}.` +
-        (silentText ? ` ${silentText}` : '') +
-        incompleteText,
-    });
-  } else if (silentText) {
-    notices.push({
+      tone: unread || gaps.silent || summary.truncated ? 'warn' : 'info',
+      title: unread ? 'No active faults in the DM1 messages that could be read.' : 'No active faults reported.',
+      detail: sentences(
+        `${plural(empty, 'control unit')} sent DM1 with an empty fault list${where}.`,
+        unread,
+        gaps.silent
+      ),
+    }];
+  }
+  if (unread) {
+    return [{
+      id: 'faults-may-be-missing',
+      tone: 'warn',
+      title: 'The fault list may not be complete.',
+      detail: sentences(unread, gaps.silent),
+    }];
+  }
+  if (gaps.silent) {
+    return [{
       id: 'some-without-dm1',
       tone: 'info',
-      title: 'Not every control unit sent DM1.',
-      detail: silentText,
-    });
+      title: 'DM1 was not seen from every control unit.',
+      detail: gaps.silent,
+    }];
   }
-  return notices;
+  return [];
 }
 
 export function describeUnitDm1(unit: J1939ControlUnit): string {
@@ -134,6 +195,13 @@ export function describeUnitDm1(unit: J1939ControlUnit): string {
     return parts.join(' · ');
   }
   return unit.valid_dm1_count > 0 ? 'None reported' : 'DM1 not readable';
+}
+
+/** Without a valid DM2 the number of faults is not known. A damaged DM2 may still show some of them. */
+export function describeUnitDm2(unit: J1939ControlUnit): string {
+  const count = unit.previously_active_fault_count;
+  if (unit.valid_dm2_count > 0) return String(count);
+  return count > 0 ? `at least ${count}` : '—';
 }
 
 export function formatNameFields(name: J1939NameFields): string {
@@ -173,7 +241,11 @@ export function describeFaultIdentity(
 ): J1939Identity {
   const nameHex = fault.device_name_hex ?? fault.first_seen_name?.name_hex ?? null;
   if (!nameHex) {
-    return { label: 'Identity unknown', known: false, detail: 'No address claim before this fault' };
+    return {
+      label: 'Identity unknown',
+      known: false,
+      detail: 'No valid address claim in this log at the time of this fault',
+    };
   }
   let fields: J1939NameFields | null =
     fault.first_seen_name?.name_hex === nameHex ? fault.first_seen_name : null;

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiBase, getWsUrl } from './api/client';
-import { BusStatistics, timingAlerts, useBusStatistics, type BusStatisticsMemory } from './components/BusStatistics';
+import { BusStatistics, timingAlerts, useBusStatistics, createBusStatisticsMemory } from './components/BusStatistics';
 import { vssPlot } from './components/vssPlot';
 import { dbcSources, mappingError, type DbcVssMapping } from './components/vssMapping';
 import { VssSignalTree } from './components/VssSignalTree';
@@ -155,7 +155,7 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(
     () => initialAutosave?.activeTab ?? 'trace'
   );
-  const busStatisticsMemoryRef = useRef<BusStatisticsMemory>({ j1939: {} });
+  const [busStatisticsMemory] = useState(createBusStatisticsMemory);
   const [reviewOpenRequest, setReviewOpenRequest] = useState<RecordingReviewOpenRequest | null>(null);
   const [hasVisitedRecordingReview, setHasVisitedRecordingReview] = useState(false);
   useEffect(() => {
@@ -2503,7 +2503,7 @@ export const App: React.FC = () => {
             status={effectiveStatus}
             {...statistics}
             uniqueIds={overwriteMap.size}
-            memory={busStatisticsMemoryRef.current}
+            memory={busStatisticsMemory}
             onOpenRecordingMoment={(filename, timestamp) => {
               setReviewOpenRequest({ filename, timestamp });
               setActiveTab('recording_review');
