@@ -87,9 +87,10 @@ async def test_cyclic_tx_does_not_burst_on_coarse_clock(
                 )
             )
             try:
-                # Wait long enough for at least ~15 intervals without relying on asyncio.sleep
-                deadline = time.perf_counter() + max(0.18, period_ms * 0.025)
-                while time.perf_counter() < deadline:
+                # Wait for enough frames to verify pacing without relying on asyncio.sleep
+                # or a short fixed wall-clock window that can expire on a slow runner.
+                deadline = time.perf_counter() + 5.0
+                while len(send_times) < 10 and time.perf_counter() < deadline:
                     await asyncio.to_thread(time.sleep, 0.01)
             finally:
                 await coordinator.stop_transmit_job(job.job_id)
@@ -137,7 +138,7 @@ async def test_cyclic_tx_does_not_catch_up_with_burst_after_late_frame(
                 TransmitRequest(channel="CAN1", arbitration_id=TEST_ID, periodic=True, period_ms=10)
             )
             try:
-                deadline = time.perf_counter() + 0.25
+                deadline = time.perf_counter() + 5.0
                 while len(send_times) < 8 and time.perf_counter() < deadline:
                     await asyncio.to_thread(time.sleep, 0.01)
             finally:
@@ -178,7 +179,7 @@ async def test_replay_does_not_burst_on_coarse_clock(
 
     async with _LoopWaker():
         await replayer.start(stopped.filepath, speed=speed)
-        deadline = time.perf_counter() + 1.5
+        deadline = time.perf_counter() + 5.0
         while replayer.status.active and time.perf_counter() < deadline:
             await asyncio.to_thread(time.sleep, 0.01)
         await replayer.stop()
@@ -247,7 +248,7 @@ async def test_replay_does_not_catch_up_after_late_frame(
     replayer = OfflineLogReplayer(emit_callback=emit_with_stall)
     async with _LoopWaker():
         await replayer.start(stopped.filepath, speed=1.0)
-        deadline = time.perf_counter() + 1.5
+        deadline = time.perf_counter() + 5.0
         while replayer.status.active and time.perf_counter() < deadline:
             await asyncio.to_thread(time.sleep, 0.01)
         await replayer.stop()
