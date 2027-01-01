@@ -882,3 +882,24 @@ def test_review_4_remaining_claimant_holds_address_after_conflict(tmp_path: Path
     (fault,) = res["faults"]
     assert fault["device_name_hex"] == NAME_A_HEX
     assert res["control_units"][0]["current_name"]["name_hex"] == NAME_A_HEX
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_j1939_analysis_closes_the_recording(tmp_path: Path, fmt: str) -> None:
+    """The file can be removed after an early stop (Windows refuses if it is open)."""
+    dm1_id = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    path = _write_can_log(tmp_path / f"close.{fmt}", [_msg(float(i), dm1_id, _F) for i in range(20)])
+    assert analyze_j1939_log(path, filename=path.name, max_frames=1)["summary"]["truncated"] is True
+    path.unlink()
+
+
+def test_j1939_analysis_closes_an_unreadable_recording(tmp_path: Path) -> None:
+    path = tmp_path / "broken.blf"
+    path.write_bytes(b"not a CAN log")
+    failed = False
+    try:
+        analyze_j1939_log(path, filename=path.name)
+    except Exception:  # noqa: BLE001 - only the file handle matters here
+        failed = True
+    assert failed
+    path.unlink()
