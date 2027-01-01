@@ -450,6 +450,185 @@ export interface TrafficAnalysisResponse {
   anomalies: TrafficAnomaly[];
 }
 
+export interface J1939DiagnosticsRequest {
+  filename: string;
+  channel?: string | null;
+  max_frames?: number;
+  max_timeline_events?: number;
+  max_faults?: number;
+}
+
+export interface J1939NameFields {
+  identity_number: number;
+  manufacturer_code: number;
+  ecu_instance: number;
+  function_instance: number;
+  function: number;
+  reserved: number;
+  vehicle_system: number;
+  vehicle_system_instance: number;
+  industry_group: number;
+  arbitrary_address_capable: boolean;
+}
+
+export interface J1939Name extends J1939NameFields {
+  name_hex: string;
+  raw_hex: string;
+}
+
+export interface J1939NameHistoryEntry {
+  name_hex: string;
+  raw_hex: string;
+  first_seen: number;
+  last_seen: number;
+  first_rel_s: number;
+  last_rel_s: number;
+  claim_count: number;
+  cannot_claim: boolean;
+  fields: J1939NameFields;
+}
+
+export type J1939LampState = 'off' | 'on' | 'reserved' | 'not_available';
+export type J1939LampFlash = 'slow' | 'fast' | 'reserved' | 'not_available';
+export type J1939LampName = 'protect' | 'amber_warning' | 'red_stop' | 'malfunction_indicator';
+export type J1939Lamps = Record<J1939LampName, J1939LampState> &
+  Record<`${J1939LampName}_flash`, J1939LampFlash>;
+
+export interface J1939ControlUnit {
+  channel: string;
+  source_address: number;
+  sa_hex: string;
+  first_seen: number;
+  last_seen: number;
+  first_rel_s: number;
+  last_rel_s: number;
+  frame_count: number;
+  dm1_seen: boolean;
+  dm1_count: number;
+  valid_dm1_count: number;
+  dm2_seen: boolean;
+  dm2_count: number;
+  valid_dm2_count: number;
+  /** DM1 faults not seen to clear. They are not proven to be active at the end of the log. */
+  active_fault_count: number;
+  cleared_fault_count: number;
+  previously_active_fault_count: number;
+  incomplete_transfers: number;
+  malformed_messages: number;
+  identity_known: boolean;
+  cannot_claim: boolean;
+  has_address_conflict: boolean;
+  current_name: J1939Name | null;
+  name_history: J1939NameHistoryEntry[];
+}
+
+export interface J1939Fault {
+  channel: string;
+  source_address: number;
+  sa_hex: string;
+  dm_type: 'DM1' | 'DM2';
+  spn: number | null;
+  spn_name: string | null;
+  spn_ambiguous: boolean;
+  conversion_method: number;
+  fmi: number;
+  raw_dtc_hex: string;
+  first_seen: number;
+  last_seen: number;
+  first_rel_s: number;
+  last_rel_s: number;
+  message_count: number;
+  occurrence_count: number | null;
+  occurrence_changes: { timestamp: number; rel_s: number; occurrence_count: number }[];
+  state: 'last_seen' | 'cleared' | 'snapshot';
+  cleared_at: number | null;
+  cleared_rel_s: number | null;
+  lamps: J1939Lamps;
+  first_seen_name: J1939Name | null;
+  device_name_hex: string | null;
+}
+
+interface J1939TimelineEventBase {
+  channel: string;
+  source_address: number;
+  sa_hex: string;
+  start_time: number;
+  end_time: number | null;
+  last_seen: number;
+  start_rel_s: number;
+  end_rel_s: number | null;
+  last_seen_rel_s: number;
+}
+
+export interface J1939FaultTimelineEvent extends J1939TimelineEventBase {
+  kind: 'fault_interval' | 'dm2_snapshot';
+  state: 'last_seen' | 'cleared' | 'snapshot';
+  dm_type: 'DM1' | 'DM2';
+  spn: number | null;
+  spn_name: string | null;
+  spn_ambiguous: boolean;
+  fmi: number;
+  raw_dtc_hex: string;
+  message_count: number;
+  occurrence_count: number | null;
+  first_seen_name_hex: string | null;
+}
+
+export interface J1939AddressTimelineEvent extends J1939TimelineEventBase {
+  kind: 'address_claimed' | 'address_changed' | 'address_conflict' | 'cannot_claim';
+  state: 'claimed' | 'changed' | 'conflict' | 'cannot_claim';
+  name_hex: string;
+  previous_source_address: number | null;
+}
+
+export type J1939TimelineEvent = J1939FaultTimelineEvent | J1939AddressTimelineEvent;
+
+export interface J1939MalformedMessage {
+  channel: string;
+  source_address: number;
+  sa_hex: string;
+  timestamp: number;
+  rel_s: number;
+  pgn: number;
+  message_type: string;
+  length: number;
+  raw_hex: string;
+  reason: string;
+}
+
+export interface J1939DiagnosticsSummary {
+  filename: string;
+  channel_filter: string | null;
+  duration_s: number;
+  first_timestamp: number | null;
+  last_timestamp: number | null;
+  total_frames: number;
+  j1939_frames: number;
+  ignored_standard_frames: number;
+  error_frames: number;
+  remote_frames: number;
+  control_unit_count: number;
+  dm1_message_count: number;
+  valid_dm1_message_count: number;
+  dm2_message_count: number;
+  valid_dm2_message_count: number;
+  acl_message_count: number;
+  fault_count: number;
+  incomplete_transfer_count: number;
+  malformed_message_count: number;
+  channels_seen: string[];
+  truncated: boolean;
+  truncation_reason: string | null;
+}
+
+export interface J1939DiagnosticsResponse {
+  summary: J1939DiagnosticsSummary;
+  control_units: J1939ControlUnit[];
+  faults: J1939Fault[];
+  timeline: J1939TimelineEvent[];
+  malformed_messages: J1939MalformedMessage[];
+}
+
 export type UdsRecordStatus =
   | 'decoded'
   | 'negative_response'

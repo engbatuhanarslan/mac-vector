@@ -32,6 +32,24 @@ export function clampCursorTime(timeS: number, durationS: number): number {
   return Math.max(0, Math.min(durationS, timeS));
 }
 
+/**
+ * Cursor position for an absolute log time. `inRange` is false when the review did not read that
+ * moment, so the cursor can only go to the nearest end.
+ */
+export function cursorForTimestamp(
+  timestamp: number,
+  startTime: number | null,
+  durationS: number
+): { cursorS: number; inRange: boolean } {
+  if (startTime === null || !Number.isFinite(timestamp)) return { cursorS: 0, inRange: false };
+  // Frame times are rounded to 1 µs, and the cursor selects the last frame at or before it.
+  const relS = Math.round((timestamp - startTime) * 1e6) / 1e6;
+  return {
+    cursorS: clampCursorTime(relS, durationS),
+    inRange: relS >= 0 && relS <= durationS + 1e-6,
+  };
+}
+
 export function formatReviewTime(seconds: number | null | undefined, precision = 3): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
     return '—';

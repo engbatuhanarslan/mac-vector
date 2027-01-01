@@ -12,6 +12,8 @@ import type {
   EngineStatusSnapshot,
   Ets2TelemetryStatus,
   HardwareInterfaceInfo,
+  J1939DiagnosticsRequest,
+  J1939DiagnosticsResponse,
   LogCompareResponse,
   LogFileMetadata,
   PdfReportRequest,
@@ -72,7 +74,7 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(errBody.detail || `HTTP ${res.status}`);
+    throw Object.assign(new Error(errBody.detail || `HTTP ${res.status}`), { status: res.status });
   }
   return res.json() as Promise<T>;
 }
@@ -216,6 +218,11 @@ export const api = {
     }),
   analyzeTrafficLog: (payload: TrafficAnalysisRequest) =>
     apiJson<TrafficAnalysisResponse>('/api/logging/traffic/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  analyzeJ1939Log: (payload: J1939DiagnosticsRequest) =>
+    apiJson<J1939DiagnosticsResponse>('/api/logging/j1939/analyze', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

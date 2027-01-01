@@ -12,6 +12,7 @@ import {
   extractFreshDerivedAlarmValues,
   type DerivedSignalDefinition,
 } from './derivedSignals';
+import { isUnidentifiedErrorFrame } from './frameId';
 import type { SignalLimitRule, SignalLimitState } from './signalLimits';
 
 export const MAX_SCROLL_BUFFER = 3000;
@@ -353,7 +354,12 @@ export function updateOverwriteMapBatch(
 
   for (let i = 0; i < incoming.length; i++) {
     const f = incoming[i];
-    const groupId = f.j1939 ? `PGN_${f.j1939.pgn}_SA_${f.j1939.sa}` : f.id_hex;
+    // An error frame without an ID must not share a row with a real message 0x0.
+    const groupId = f.j1939
+      ? `PGN_${f.j1939.pgn}_SA_${f.j1939.sa}`
+      : isUnidentifiedErrorFrame(f)
+        ? 'ERR'
+        : f.id_hex;
     const key = `${f.channel}:${f.direction}:${groupId}`;
 
     if (prevFrameByKey.has(key)) {

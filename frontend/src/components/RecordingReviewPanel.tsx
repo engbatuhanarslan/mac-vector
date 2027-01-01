@@ -17,6 +17,7 @@ import {
   computeTimelineKeyboardTime,
   createRequestGate,
   createSingleFlightFrameScheduler,
+  cursorForTimestamp,
   cursorTimeToRatio,
   findCursorFrameIndex,
   formatCursorReadout,
@@ -25,11 +26,19 @@ import {
   formatReviewValue,
   ratioToCursorTime,
 } from '../utils/recordingReview';
+import { describeFrameId, formatFrameId } from '../utils/frameId';
 import './RecordingReview.css';
+
+/** Asks the panel to open a recording at an absolute log time. Each object is handled once. */
+export interface RecordingReviewOpenRequest {
+  filename: string;
+  timestamp: number;
+}
 
 interface RecordingReviewPanelProps {
   isActive?: boolean;
   dbcSignature?: string;
+  openRequest?: RecordingReviewOpenRequest | null;
 }
 
 const PLOT_PAD_LEFT = 48;
@@ -40,6 +49,7 @@ const PLOT_PAD_BOTTOM = 20;
 export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   isActive = true,
   dbcSignature = '',
+  openRequest = null,
 }) => {
   const [files, setFiles] = useState<LogFileMetadata[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>('');
@@ -63,6 +73,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   const [loadingFrames, setLoadingFrames] = useState<boolean>(false);
   const [loadingSignals, setLoadingSignals] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [jumpNotice, setJumpNotice] = useState<string | null>(null);
   const [framesError, setFramesError] = useState<string | null>(null);
   const [signalsError, setSignalsError] = useState<string | null>(null);
 
@@ -181,7 +192,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   }, []);
 
   const handleOpenRecording = useCallback(
-    async (filename: string, options?: { preserveCursor?: boolean }) => {
+    async (filename: string, options?: { preserveCursor?: boolean; timestamp?: number }) => {
       if (!filename) return;
       const token = openGateRef.current.next();
       frameSchedulerRef.current.cancel();
@@ -189,6 +200,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
       needsRefetchOnActiveRef.current = false;
       setOpening(true);
       setError(null);
+      setJumpNotice(null);
       setFramesError(null);
       setSignalsError(null);
       setSelectedFile(filename);
@@ -196,9 +208,20 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
         const res = await api.openRecordingReview(filename);
         if (!openGateRef.current.isLatest(token)) return;
         const keepCursor = Boolean(options?.preserveCursor);
-        const nextCursor = keepCursor ? clampCursorTime(cursorTimeRef.current, res.duration_s) : 0;
+        let nextCursor = keepCursor ? clampCursorTime(cursorTimeRef.current, res.duration_s) : 0;
+        if (options?.timestamp !== undefined) {
+          const target = cursorForTimestamp(options.timestamp, res.start_time, res.duration_s);
+          nextCursor = target.cursorS;
+          if (!target.inRange) {
+            setJumpNotice(
+              'The requested moment is outside the part of the recording that was read. The cursor is at the nearest position.'
+            );
+          }
+        }
         const availableKeys = new Set(res.signals.map((s) => s.key));
-        const keptKeys = keepCursor
+        const jumpInSameFile =
+          options?.timestamp !== undefined && summaryRef.current?.filename === res.filename;
+        const keptKeys = keepCursor || jumpInSameFile
           ? selectedKeysRef.current.filter((k) => availableKeys.has(k))
           : [];
         const nextKeys =
@@ -268,6 +291,14 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
       setLoadingFrames(false);
     }
   }, [isActive, refreshFiles, handleOpenRecording]);
+
+  // Declared after the activation effect, so a requested moment wins over a restored cursor.
+  const handledOpenRequestRef = useRef<RecordingReviewOpenRequest | null>(null);
+  useEffect(() => {
+    if (!isActive || !openRequest || handledOpenRequestRef.current === openRequest) return;
+    handledOpenRequestRef.current = openRequest;
+    void handleOpenRecording(openRequest.filename, { timestamp: openRequest.timestamp });
+  }, [isActive, openRequest, handleOpenRecording]);
 
   // Refresh the signal catalog when DBCs are added/removed/edited/rebound while a recording is open.
   // If the tab is hidden (the normal flow when uploading/editing DBCs), defer the refresh until active.
@@ -601,6 +632,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
       </div>
 
       {(error ||
+        jumpNotice ||
         framesError ||
         signalsError ||
         anyTruncation ||
@@ -610,6 +642,11 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
           {error && (
             <div id="rr-error-banner" className="rr-notice rr-notice-error" role="alert">
               {error}
+            </div>
+          )}
+          {jumpNotice && (
+            <div id="rr-jump-notice" className="rr-notice rr-notice-warn" role="status">
+              {jumpNotice}
             </div>
           )}
           {framesError && (
@@ -899,7 +936,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
                           <td>{formatReviewTime(frame.rel_time)}</td>
                           <td>{frame.channel}</td>
                           <td>{frame.direction}</td>
-                          <td>{frame.id_hex}</td>
+                          <td title={describeFrameId(frame)}>{formatFrameId(frame)}</td>
                           <td>{frame.message_name || '—'}</td>
                           <td>{frame.dlc}</td>
                           <td>{frame.data_hex || '—'}</td>

@@ -5,6 +5,8 @@ import type {
   LogFileMetadata,
   TrafficAnalysisResponse,
 } from '../types';
+import { describeLogAnalysisError, type LogAnalysisErrorInfo } from '../utils/logAnalysisError';
+import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
 import {
   buildTimelineSvgPath,
   buildTrafficIdsCsv,
@@ -22,6 +24,7 @@ interface TrafficAnalysisPanelProps {
   channels?: Record<string, ChannelConfig>;
   initialFiles?: LogFileMetadata[];
   initialResult?: TrafficAnalysisResponse | null;
+  initialError?: LogAnalysisErrorInfo | null;
 }
 
 const BITRATE_OPTIONS: { label: string; value: string }[] = [
@@ -36,6 +39,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
   channels = {},
   initialFiles,
   initialResult = null,
+  initialError = null,
 }) => {
   const [logFiles, setLogFiles] = useState<LogFileMetadata[]>(initialFiles ?? []);
   const [selectedFile, setSelectedFile] = useState<string>(initialFiles?.[0]?.filename || '');
@@ -43,7 +47,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
   const [bitrateValue, setBitrateValue] = useState<string>('');
   const [loadingFiles, setLoadingFiles] = useState<boolean>(false);
   const [analyzing, setAnalyzing] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<LogAnalysisErrorInfo | null>(initialError);
   const [result, setResult] = useState<TrafficAnalysisResponse | null>(initialResult);
 
   // Per-ID table controls
@@ -70,9 +74,10 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
         prev && files.some((f) => f.filename === prev) ? prev : files[0]?.filename || ''
       );
     } catch (err) {
-      setError(
-        `Could not load recorded log files: ${err instanceof Error ? err.message : String(err)}`
-      );
+      setError({
+        title: 'Could not load the list of recordings.',
+        detail: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setLoadingFiles(false);
     }
@@ -86,7 +91,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
 
   const handleAnalyze = async () => {
     if (!selectedFile) {
-      setError('Select a recorded log file (.asc, .blf, or .csv) to analyze.');
+      setError({ title: 'Select a recorded log file (.asc, .blf, or .csv) to analyze.' });
       return;
     }
     setAnalyzing(true);
@@ -100,7 +105,9 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
       });
       setResult(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // Results of another file must not stay on screen below this error.
+      setResult(null);
+      setError(describeLogAnalysisError(err, selectedFile));
     } finally {
       setAnalyzing(false);
     }
@@ -262,9 +269,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
 
       {/* Error banner */}
       {error && (
-        <div id="traffic-error-banner" role="alert" className="notice-banner notice-banner-error text-xs">
-          {error}
-        </div>
+        <LogAnalysisErrorBanner id="traffic-error-banner" error={error} />
       )}
 
       {/* Truncation banner */}

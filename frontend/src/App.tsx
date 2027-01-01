@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiBase, getWsUrl } from './api/client';
-import { BusStatistics, timingAlerts, useBusStatistics } from './components/BusStatistics';
+import { BusStatistics, timingAlerts, useBusStatistics, type BusStatisticsMemory } from './components/BusStatistics';
 import { vssPlot } from './components/vssPlot';
 import { dbcSources, mappingError, type DbcVssMapping } from './components/vssMapping';
 import { VssSignalTree } from './components/VssSignalTree';
@@ -79,7 +79,7 @@ import {
   type ViewCollectionState,
 } from './utils/workspaceViews';
 import { type WorkspaceTab } from './components/TopToolbar';
-import { RecordingReviewPanel } from './components/RecordingReviewPanel';
+import { RecordingReviewPanel, type RecordingReviewOpenRequest } from './components/RecordingReviewPanel';
 import { computeRecordingReviewDbcSignature } from './utils/recordingReview';
 import { PulseSidebar } from './components/PulseSidebar';
 import { PulseHeader } from './components/PulseHeader';
@@ -155,6 +155,8 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(
     () => initialAutosave?.activeTab ?? 'trace'
   );
+  const busStatisticsMemoryRef = useRef<BusStatisticsMemory>({ j1939: {} });
+  const [reviewOpenRequest, setReviewOpenRequest] = useState<RecordingReviewOpenRequest | null>(null);
   const [hasVisitedRecordingReview, setHasVisitedRecordingReview] = useState(false);
   useEffect(() => {
     if (activeTab === 'recording_review') {
@@ -2501,6 +2503,11 @@ export const App: React.FC = () => {
             status={effectiveStatus}
             {...statistics}
             uniqueIds={overwriteMap.size}
+            memory={busStatisticsMemoryRef.current}
+            onOpenRecordingMoment={(filename, timestamp) => {
+              setReviewOpenRequest({ filename, timestamp });
+              setActiveTab('recording_review');
+            }}
           />
         )}
 
@@ -2523,6 +2530,7 @@ export const App: React.FC = () => {
             <RecordingReviewPanel
               isActive={activeTab === 'recording_review'}
               dbcSignature={recordingReviewDbcSignature}
+              openRequest={reviewOpenRequest}
             />
           </div>
         )}

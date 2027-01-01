@@ -339,6 +339,11 @@
   background: var(--bg-row-hover);
 }
 
+/* Keeps the active row clear of the sticky header when the cursor moves back. */
+.rr-trace-table tbody tr {
+  scroll-margin-top: 30px;
+}
+
 .rr-trace-table tbody tr.is-active {
   background: var(--bg-row-selected);
   outline: 1px solid var(--accent-sky-border);

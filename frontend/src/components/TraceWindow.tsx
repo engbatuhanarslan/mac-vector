@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CanFrameRecord } from '../types';
 import { timingKey, type MessageStat } from './BusStatistics';
+import { describeFrameId, formatFrameId } from '../utils/frameId';
 import { TraceColumnsSidebar } from './TraceColumnsSidebar';
 import {
   TRACE_COLUMN_DEFINITIONS,
@@ -756,13 +757,13 @@ export const TraceWindow: React.FC<TraceWindowProps> = ({
         );
 
       case 'can_id': {
-        const idText = idFormat === 'hex' ? frame.id_hex : String(frame.arbitration_id);
+        const idText = formatFrameId(frame, idFormat);
         return (
           <td
             key="can_id"
             className="mono"
             style={{ color: 'var(--accent-sky)', fontWeight: 600 }}
-            title={`${frame.id_hex} (${frame.arbitration_id})`}
+            title={describeFrameId(frame)}
           >
             {idText}
           </td>

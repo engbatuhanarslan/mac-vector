@@ -3,6 +3,7 @@ import { getApiBase } from '../api/client';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
 import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
 import { describeRxTimingReason } from '../utils/hardwareStatusUi';
+import { J1939DiagnosticsPanel, type J1939PanelMemory } from './J1939DiagnosticsPanel';
 import { TrafficAnalysisPanel } from './TrafficAnalysisPanel';
 import './BusStatistics.css';
 
@@ -23,6 +24,14 @@ interface BusStatisticsData {
   messages: MessageStat[];
   errors: {timestamp: number; channel: string; message: string}[];
 }
+export type BusStatisticsTab = 'live' | 'traffic' | 'j1939';
+
+/** View state that outlives a visit to another workspace tab. */
+export interface BusStatisticsMemory {
+  tab?: BusStatisticsTab;
+  j1939: J1939PanelMemory;
+}
+
 const empty: BusStatisticsData = {messages: [], errors: []};
 const HISTORY_LEN = 30;
 const SERIES_COLORS = ['#0b74de', '#16a34a', '#f59e0b', '#ef4444'];
@@ -127,15 +136,20 @@ interface TrendPoint {
   loads: Record<string, number>;
 }
 
-export function BusStatistics({channels, status, snapshot, error, uniqueIds, initialTab = 'live'}: {
+export function BusStatistics({channels, status, snapshot, error, uniqueIds, initialTab = 'live', memory, onOpenRecordingMoment}: {
   channels: Record<string, ChannelConfig>;
   status: EngineStatusSnapshot;
   snapshot: BusStatisticsData;
   error: string;
   uniqueIds?: number;
-  initialTab?: 'live' | 'traffic';
+  initialTab?: BusStatisticsTab;
+  memory?: BusStatisticsMemory;
+  onOpenRecordingMoment?: (filename: string, timestamp: number) => void;
 }) {
-  const [activeTab, setActiveTab] = useState<'live' | 'traffic'>(initialTab);
+  const [activeTab, setActiveTab] = useState<BusStatisticsTab>(memory?.tab ?? initialTab);
+  useEffect(() => {
+    if (memory) memory.tab = activeTab;
+  }, [memory, activeTab]);
   const [channel, setChannel] = useState('');
   const [query, setQuery] = useState('');
   const [onlyAlerts, setOnlyAlerts] = useState(false);
@@ -219,11 +233,27 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
           >
             Log Traffic Analysis
           </button>
+          <button
+            id="tab-stats-j1939"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'j1939'}
+            className={`segmented-btn ${activeTab === 'j1939' ? 'active' : ''}`}
+            onClick={() => setActiveTab('j1939')}
+          >
+            J1939 Faults
+          </button>
         </div>
       </div>
 
       {activeTab === 'traffic' ? (
         <TrafficAnalysisPanel channels={channels} />
+      ) : activeTab === 'j1939' ? (
+        <J1939DiagnosticsPanel
+          channels={channels}
+          memory={memory?.j1939}
+          onOpenMoment={onOpenRecordingMoment}
+        />
       ) : (
         <>
       {error && <div role="alert" className="notice-banner notice-banner-error">{error}</div>}

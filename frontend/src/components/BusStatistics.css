@@ -332,3 +332,21 @@
 .traffic-sort-btn:hover {
   color: var(--text-primary);
 }
+
+.log-analysis-error-detail {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+/* The accent colours are too weak for small text on their own tinted background. */
+.traffic-analysis .notice-banner {
+  color: var(--text-primary);
+}
+
+.traffic-analysis .badge-amber {
+  color: color-mix(in srgb, var(--accent-amber) 70%, var(--text-primary));
+}
+
+.traffic-analysis .badge-coral {
+  color: color-mix(in srgb, var(--accent-coral) 65%, var(--text-primary));
+}
