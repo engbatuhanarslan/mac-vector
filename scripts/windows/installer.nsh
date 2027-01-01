@@ -1,8 +1,9 @@
 # Included in the electron-builder NSIS script (package.json, build.nsis.include).
 #
 # electron-builder deletes the program folder without looking at the result. When another program
-# holds a file, for example a virus scanner just after the installation, the files stay, the entry in
-# "Installed apps" disappears and the uninstaller still reports success. Version 26.18 does the same.
+# holds a file, the file stays, the entry in "Installed apps" disappears and the uninstaller still
+# reports success. Version 26.18 does the same. Windows Explorer alone can cause it: it reads the icon
+# from MacVector.exe for about 0.1 s after the installation, and nobody can delete the file meanwhile.
 
 !macro customRemoveFiles
   # A folder cannot be removed while it is the working directory of this process.
@@ -37,7 +38,7 @@
       ${if} $R3 <= $R1
         ${exitdo}
       ${endif}
-      # Scanners let go of a file within moments, so wait up to 10 seconds.
+      # Explorer or a virus scanner lets go within moments, so wait up to 10 seconds.
       IntOp $R0 $R0 + 1
       Sleep 500
     ${loopuntil} $R0 >= 20

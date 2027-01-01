@@ -116,7 +116,7 @@ function Test-UninstallWithHeldFile([string]$Setup, [string]$App) {
   Uninstall-MacVector $App
   Write-Host 'ok: a held file stops the uninstall with an error, and the next try removes everything'
 
-  # A scanner lets go after a moment: the uninstaller must wait and then remove everything.
+  # Explorer or a scanner lets go after a moment: the uninstaller must wait and then remove everything.
   Install-MacVector $Setup $App
   $held = [IO.File]::Open("$App\MacVector.exe", 'Open', 'Read', 'Read')
   $release = Start-ThreadJob { Start-Sleep 3; ($using:held).Dispose() }

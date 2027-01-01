@@ -164,6 +164,8 @@ jobs:
           }
           Test-UninstallWithHeldFile $setup $app
           Install-MacVector $setup $app
+          # Installing over an existing version runs the uninstaller in its update mode.
+          Install-MacVector $setup $app
           python scripts/check_app_start.py "$app\MacVector.exe"
           if ($LASTEXITCODE -ne 0) { throw 'The installed app did not start and quit cleanly' }
           node scripts/check_app_ui.mjs ui-check "$app\MacVector.exe"
