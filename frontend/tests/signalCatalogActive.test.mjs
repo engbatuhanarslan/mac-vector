@@ -403,7 +403,7 @@ test('GraphicsWindow SSR render: bound DBC without active traffic renders 0 cata
     },
   ];
 
-  // 1) DBC loaded & bound, 0 active signals -> Signal Catalog (0), empty state shown, Active Plots (1) preserved
+  // 1) DBC loaded & bound, 0 active signals -> Add signals (0), empty state shown, Plotted signals (1) preserved
   const idleHtml = renderToStaticMarkup(
     React.createElement(GraphicsWindow, {
       signalBuffersRef: { current: new Map() },
@@ -421,9 +421,9 @@ test('GraphicsWindow SSR render: bound DBC without active traffic renders 0 cata
     })
   );
 
-  assert.match(idleHtml, /Signal Catalog \(0\)/);
+  assert.match(idleHtml, /Add signals \(0\)/);
   assert.match(idleHtml, /id="graphics-catalog-empty-state"/);
-  assert.match(idleHtml, /Active Plots \(1\)/);
+  assert.match(idleHtml, /Plotted signals \(1\)/);
   assert.match(idleHtml, /CAN1 · MotorRPM/);
   assert.doesNotMatch(idleHtml, /btn-toggle-plot-/);
 
@@ -460,7 +460,7 @@ test('GraphicsWindow SSR render: bound DBC without active traffic renders 0 cata
     })
   );
 
-  assert.match(activeHtml, /Signal Catalog \(2\)/);
+  assert.match(activeHtml, /Add signals \(2\)/);
   assert.match(activeHtml, /id="btn-toggle-plot-CAN1-Inverter_Status-MotorRPM"[^>]*>Plotted</);
   assert.match(activeHtml, /id="btn-toggle-plot-CAN2-Inverter_Status-MotorRPM"[^>]*>\+ Plot</);
 });

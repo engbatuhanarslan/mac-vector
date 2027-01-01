@@ -103,14 +103,15 @@ To look for signals that the DBC does not describe, select a message and choose 
 
 ### 3. Measure the change over time
 
-Open **Graphics Plotter** (⌘2). The default plots show **MotorRPM** in blue and **EngineSpeed** in green. Add another signal with **+ Plot** in Trace Monitor or the active signal catalog.
+Open **Graphics Plotter** (⌘2). The default plots show **MotorRPM** in blue and **EngineSpeed** in green. Add another signal with **+ Plot** in Trace Monitor or under **Add signals** on the left.
 
 ![Separate motor and engine speed plots with two draggable time cursors and the Signal Watch table](docs/screenshots/graphics.png)
 
-- **Cursors A/B** measure elapsed time and the change in each signal between two points.
+- **Plot size** sets the height of all plots at once. **Y scale** gives each plot its own range, one common range, or a minimum and maximum that you set for all plots.
+- Click the chart to place one **cursor** and read every signal at that time. **Shift+click** adds a second one and shows the elapsed time and the change in each signal. **Esc** removes them.
 - **Signal Watch** reports current, minimum, maximum and mean values for the selected sample range.
 - **Derived Math** combines signals, for example voltage × current for power. **Limits & Alarms** highlights values outside your chosen range.
-- **PNG** saves a chart image. **CSV** exports samples for analysis.
+- **More** in the toolbar saves the chart as an image (PNG) or the samples as **CSV**.
 
 ### 4. Check message timing
 

@@ -1,0 +1,310 @@
+/* Toolbar: its groups wrap together with the title, so that no row stays half empty. */
+.graphics-toolbar {
+  display: contents;
+}
+.graphics-toolbar .toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.graphics-window-header {
+  justify-content: flex-start;
+  column-gap: 16px;
+}
+.toolbar-label {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.toolbar-more {
+  position: relative;
+  margin-left: auto;
+}
+.menu-button {
+  position: relative;
+}
+.menu-button-list {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  padding: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-elevated);
+}
+.menu-button-list[hidden] {
+  display: none;
+}
+.menu-item {
+  appearance: none;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.menu-item:hover,
+.menu-item:focus-visible {
+  background: var(--bg-hover);
+}
+
+/* Y range */
+.plot-scale-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
+  flex-shrink: 0;
+}
+.plot-scale-exceptions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.y-range-editor {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.y-range-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.y-range-field .input {
+  width: 72px;
+}
+.y-range-message {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.y-range-message:empty {
+  display: none;
+}
+.y-range-message.is-error {
+  color: var(--accent-coral);
+  font-weight: 600;
+}
+.y-range-field .input[aria-invalid='true'] {
+  border-color: var(--accent-coral);
+}
+
+/* Plotted signals */
+.active-trace-card.is-hidden .active-trace-name,
+.active-trace-card.is-hidden .active-trace-value {
+  opacity: 0.55;
+}
+.active-trace-card.is-drop-target {
+  box-shadow: 0 0 0 2px var(--accent-blue);
+}
+.active-trace-name {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.active-trace-value {
+  flex: 1 0 auto;
+  max-width: 100%;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.active-trace-buttons {
+  display: inline-flex;
+  gap: 4px;
+}
+.active-trace-card .badge {
+  align-self: flex-start;
+  white-space: normal;
+}
+.active-trace-more {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.active-trace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.active-trace-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.active-trace-range {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.active-trace-range .y-range-field .input {
+  width: 58px;
+}
+
+/* Add signals */
+.plot-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.plot-presets .btn {
+  white-space: normal;
+  text-align: left;
+}
+.catalog-search {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.catalog-search .input {
+  flex: 1;
+  min-width: 0;
+}
+.catalog-options {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.catalog-options summary {
+  cursor: pointer;
+}
+.catalog-option {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 6px;
+}
+.catalog-option-seconds {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.catalog-option-seconds .input {
+  width: 54px;
+}
+.catalog-list,
+.catalog-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.catalog-list {
+  flex: 1 0 auto;
+}
+.catalog-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+}
+.catalog-row.is-plotted {
+  background: var(--bg-row-selected);
+}
+.catalog-star {
+  appearance: none;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-md);
+  cursor: pointer;
+}
+.catalog-star.is-favorite {
+  color: var(--accent-amber);
+}
+.catalog-text {
+  flex: 1;
+  min-width: 0;
+}
+.catalog-name {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.catalog-source {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 6px;
+  overflow-wrap: anywhere;
+}
+.catalog-group-title {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+  color: var(--accent-sky);
+  font-size: var(--text-xs);
+  font-weight: 700;
+}
+.catalog-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px 10px;
+  text-align: left;
+  line-height: 1.45;
+}
+
+/* Dock */
+.graphics-dock-tabs {
+  flex-wrap: wrap;
+}
+.graphics-dock-tabs .segmented-btn {
+  flex: 0 0 auto;
+}
+.cursor-help,
+.cursor-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+.cursor-help > div,
+.cursor-readout-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.cursor-help .btn {
+  min-width: 96px;
+}
+.cursor-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.cursor-field .input {
+  width: 64px;
+}

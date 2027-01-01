@@ -29,6 +29,7 @@ import {
 import type { SignalLimitRule } from './signalLimits';
 import {
   createInitialGraphicsViewCollection,
+  restoreGraphicsView,
   createInitialTraceViewCollection,
   getActiveView,
   type GraphicsViewState,
@@ -370,11 +371,7 @@ function cloneGraphicsCollection(
   return {
     activeId: collection.activeId,
     nextSequence: Math.max(collection.nextSequence, collection.views.length + 1),
-    views: collection.views.map((view) => ({
-      ...view,
-      selectedSignals: view.selectedSignals.map((sig) => ({ ...sig })),
-      settings: { ...view.settings },
-    })),
+    views: collection.views.map(restoreGraphicsView),
   };
 }
 
@@ -639,11 +636,7 @@ export function parseWorkspaceAutosave(raw: string | null): WorkspaceAutosaveSna
     const graphicsViews = sanitizePartialViewCollection(
       parsed.graphicsViews,
       isValidGraphicsView,
-      (view) => ({
-        ...view,
-        selectedSignals: view.selectedSignals.map((sig) => ({ ...sig })),
-        settings: { ...view.settings },
-      })
+      restoreGraphicsView
     );
     if (graphicsViews) {
       snapshot.graphicsViews = graphicsViews;

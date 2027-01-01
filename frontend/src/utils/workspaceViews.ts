@@ -4,6 +4,15 @@ import {
   DEFAULT_GRAPHICS_SETTINGS,
   type GraphicsDisplaySettings,
 } from '../components/graphicsConfig';
+import { normalizeCursorMode, type CursorMode } from './cursorMode';
+import {
+  normalizePlotSize,
+  normalizeYRange,
+  normalizeYScaleMode,
+  type PlotSize,
+  type YRange,
+  type YScaleMode,
+} from './plotScale';
 import {
   getDefaultTraceColumns,
   type TraceColumnState,
@@ -37,9 +46,16 @@ export interface GraphicsViewState {
   selectedSignals: PlottedSignalConfig[];
   timeWindowSec: number;
   panOffsetSec: number;
+  /** False keeps the current Y scale instead of following the data. */
   autoScale: boolean;
+  plotSize: PlotSize;
+  yScaleMode: YScaleMode;
+  /** Range of all plots in the 'range' mode. */
+  yRange: YRange | null;
   paused: boolean;
+  /** Always `cursorMode !== 'off'`. Older versions read only this field. */
   cursorsEnabled: boolean;
+  cursorMode: CursorMode;
   cursorAPct: number;
   cursorBPct: number;
   settings: GraphicsDisplaySettings;
@@ -166,8 +182,12 @@ export function createInitialGraphicsViewCollection(options?: {
     timeWindowSec: options?.timeWindowSec ?? DEFAULT_GRAPHICS_TIME_WINDOW_SEC,
     panOffsetSec: 0,
     autoScale: true,
+    plotSize: 'fit',
+    yScaleMode: 'auto',
+    yRange: null,
     paused: false,
-    cursorsEnabled: true,
+    cursorsEnabled: false,
+    cursorMode: 'off',
     cursorAPct: 30,
     cursorBPct: 75,
     settings: { ...(options?.settings ?? DEFAULT_GRAPHICS_SETTINGS) },
@@ -176,6 +196,24 @@ export function createInitialGraphicsViewCollection(options?: {
     views: [initial],
     activeId: initial.id,
     nextSequence: 2,
+  };
+}
+
+/**
+ * Copies a stored view. Files of older versions lack the newer fields, and a damaged value in one
+ * of them must not cost the user the whole workspace, so each falls back to its default.
+ */
+export function restoreGraphicsView(view: GraphicsViewState): GraphicsViewState {
+  const cursorMode = normalizeCursorMode(view.cursorMode, view.cursorsEnabled);
+  return {
+    ...view,
+    selectedSignals: cloneSignals(view.selectedSignals),
+    settings: { ...view.settings },
+    plotSize: normalizePlotSize(view.plotSize),
+    yScaleMode: normalizeYScaleMode(view.yScaleMode),
+    yRange: normalizeYRange(view.yRange),
+    cursorMode,
+    cursorsEnabled: cursorMode !== 'off',
   };
 }
 
@@ -195,8 +233,12 @@ export function createGraphicsView(
     timeWindowSec: options?.timeWindowSec ?? DEFAULT_GRAPHICS_TIME_WINDOW_SEC,
     panOffsetSec: 0,
     autoScale: true,
+    plotSize: 'fit',
+    yScaleMode: 'auto',
+    yRange: null,
     paused: false,
-    cursorsEnabled: true,
+    cursorsEnabled: false,
+    cursorMode: 'off',
     cursorAPct: 30,
     cursorBPct: 75,
     settings: { ...(options?.settings ?? DEFAULT_GRAPHICS_SETTINGS) },

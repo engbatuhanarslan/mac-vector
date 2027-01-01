@@ -14,7 +14,8 @@ export const BENCHMARK_DT_SEC = 1 / BENCHMARK_SAMPLE_RATE_HZ;
 export const BENCHMARK_WINDOW_SEC = 15;
 export const BENCHMARK_VIEWPORT = { width: 1280, height: 720 };
 
-// Matches GraphicsWindow.tsx layout constants
+// Matches src/utils/plotScale.ts. MIN_LANE_HEIGHT is the 'medium' plot size, which the mounted
+// window uses unless a test passes another one.
 export const PLOT_CONSTANTS = {
   PAD_TOP: 26,
   PAD_BOTTOM: 26,
@@ -862,6 +863,7 @@ export async function mountRealGraphicsWindow({
   layoutMode = 'separate',
   dataset = generateDeterministicDataset(),
   viewport = BENCHMARK_VIEWPORT,
+  props = {},
 } = {}) {
   const {
     React,
@@ -905,6 +907,9 @@ export async function mountRealGraphicsWindow({
         onChangeColor: noop,
         onToggleVisible: noop,
         onChangeYBounds: noop,
+        plotSize: 'medium',
+        cursorMode: 'two',
+        ...props,
       })
     );
     await flushReactWork();

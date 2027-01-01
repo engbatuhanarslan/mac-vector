@@ -832,8 +832,8 @@ test('Features 7–13 Component SSR Integration: GraphicsWindow, RecordingTrigge
   assert.match(graphicsHtml, /2200\.000/);
   assert.match(graphicsHtml, /id="btn-watch-reset-all"/);
 
-  // Feature 12: Active 5s window badge, configurable window input, favorites star & filter, channel group toggle, and last-seen indicator
-  assert.match(graphicsHtml, /Active · 5s window/);
+  // Feature 12: received-in-the-last-N-seconds option, favorites star & filter, channel group toggle, and last-seen indicator
+  assert.match(graphicsHtml, /Show signals received in the last/);
   assert.match(graphicsHtml, /id="inp-active-window-sec"/);
   assert.match(graphicsHtml, /id="btn-catalog-favorites-only"/);
   assert.match(graphicsHtml, /id="btn-catalog-group-channel"/);

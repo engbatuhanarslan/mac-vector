@@ -2403,7 +2403,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 270px;
+  max-height: 344px;
   overflow-y: auto;
 }
 
@@ -2447,7 +2447,7 @@ body,
 .subplot-action-btn {
   padding: 1px 6px;
   height: 20px;
-  font-size: 10.5px;
+  font-size: var(--text-xs);
 }
 
 .canvas-stage {
@@ -2528,14 +2528,6 @@ body,
 .color-swatch-input::-webkit-color-swatch {
   border: none;
   border-radius: 2px;
-}
-
-.signal-manual-bounds {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding-top: 2px;
-  border-top: 1px dashed var(--border-subtle);
 }
 
 /* Graphics Display, Grid & Colors Settings Popover */
