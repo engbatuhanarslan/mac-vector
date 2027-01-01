@@ -513,8 +513,30 @@ export interface J1939ControlUnit {
   active_fault_count: number;
   cleared_fault_count: number;
   previously_active_fault_count: number;
+  /**
+   * Multi-packet messages announced by this unit that never completed in the log. The same RTS
+   * repeated before any data packet counts as one message.
+   */
   incomplete_transfers: number;
+  /**
+   * Transfers still open when reading stopped at the frame limit. The rest may be in the unread
+   * part, so they are not in incomplete_transfers. Always 0 when the whole log was read.
+   */
+  transfers_open_at_frame_limit: number;
+  /**
+   * TP.DT packets sent by this unit that belong to no open transfer: the announcement is missing
+   * or too short, or the transfer had already completed, timed out or been aborted. They are never
+   * decoded, and their message type is unknown. A harmless repeat is counted too. Packets that
+   * follow a rejected announcement are not counted here, that transfer is in incomplete_transfers.
+   */
+  data_packets_without_transfer: number;
   malformed_messages: number;
+  /** Address claims shorter than 8 bytes. They are also in malformed_messages. */
+  unreadable_address_claims: number;
+  /** At least once, a DM1 fault of this unit was not listed in `faults` because the fault limit was reached. */
+  dm1_faults_left_out: boolean;
+  /** The same for DM2. */
+  dm2_faults_left_out: boolean;
   identity_known: boolean;
   cannot_claim: boolean;
   has_address_conflict: boolean;

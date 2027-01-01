@@ -686,12 +686,18 @@ def run_j1939_tp_workload() -> dict[str, Any]:
     for seq in (1, 2, 3):
         feed_step(f"rts_pdu1_dt{seq}", "CAN2", 35.0 + seq * 0.01, dt_pdu1_id, _dt_bytes(seq, pdu1_payload[(seq - 1) * 7 : seq * 7]))
 
-    # 6. BAM fallback when DT arrives with non-0xFF DA for an SA that only has a BAM session
-    bam_fb_cm = build_j1939_id(pgn=PGN_TP_CM, sa=0x33, priority=7, da=0xFF)
-    bam_fb_dt_peer = build_j1939_id(pgn=PGN_TP_DT, sa=0x33, priority=7, da=0x44)
-    feed_step("bam_fb_cm", "CAN1", 40.0, bam_fb_cm, _cm_bytes(TP_CTRL_BAM, 10, 2, 65260))
-    feed_step("bam_fb_dt1", "CAN1", 40.05, bam_fb_dt_peer, _dt_bytes(1, b"1234567"))
-    feed_step("bam_fb_dt2", "CAN1", 40.10, bam_fb_dt_peer, _dt_bytes(2, b"890"))
+    # 6. DT addressed to one unit never enters the sender's open BAM: BAM data is always global
+    stray_bam_cm = build_j1939_id(pgn=PGN_TP_CM, sa=0x33, priority=7, da=0xFF)
+    stray_bam_dt = build_j1939_id(pgn=PGN_TP_DT, sa=0x33, priority=7, da=0xFF)
+    stray_dt_peer = build_j1939_id(pgn=PGN_TP_DT, sa=0x33, priority=7, da=0x44)
+    feed_step("bam_stray_cm", "CAN1", 40.0, stray_bam_cm, _cm_bytes(TP_CTRL_BAM, 10, 2, 65260))
+    for seq, chunk in ((1, b"STRAY_1"), (2, b"STRAY_2")):
+        res = feed_step(f"bam_stray_peer_dt{seq}", "CAN1", 40.0 + seq * 0.01, stray_dt_peer, _dt_bytes(seq, chunk))
+        assert res is None, "an addressed packet completed a BAM"
+    feed_step("bam_stray_dt1", "CAN1", 40.05, stray_bam_dt, _dt_bytes(1, b"1234567"))
+    feed_step("bam_stray_peer_dt1_again", "CAN1", 40.06, stray_dt_peer, _dt_bytes(1, b"STRAY_1"))
+    res = feed_step("bam_stray_dt2", "CAN1", 40.10, stray_bam_dt, _dt_bytes(2, b"890"))
+    assert res is not None and res.payload == b"1234567890"
 
     # 7. Abort: sender abort (sa -> da) and receiver abort (da -> sa)
     feed_step("abort_sender_cm", "CAN1", 50.0, rts_id, _cm_bytes(TP_CTRL_RTS, 14, 2, 65251, b4=2))

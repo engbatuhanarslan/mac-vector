@@ -307,12 +307,9 @@ class J1939TransportReassembler:
 
         if info.pgn == PGN_TP_DT and len(data) >= 2:
             key = (channel, info.sa, info.da)
+            # BAM data always goes to the global address. A packet addressed to one unit never
+            # belongs to the sender's open BAM, so without its own session it is ignored.
             sess = self._sessions.get(key)
-            if sess is None and info.da != 0xFF:
-                # Fallback check if broadcast session exists for this SA
-                sess = self._sessions.get((channel, info.sa, 0xFF))
-                if sess is not None:
-                    key = (channel, info.sa, 0xFF)
             if sess is None:
                 return info, None
 

@@ -214,7 +214,12 @@ class _UnitState:
     dm2_count: int = 0
     valid_dm2_count: int = 0
     incomplete_transfers: int = 0
+    transfers_open_at_frame_limit: int = 0
+    data_packets_without_transfer: int = 0
     malformed_messages: int = 0
+    unreadable_address_claims: int = 0
+    dm1_faults_left_out: bool = False
+    dm2_faults_left_out: bool = False
     cannot_claim: bool = False
     has_address_conflict: bool = False
     current_name: dict[str, Any] | None = None
@@ -234,6 +239,18 @@ class _UnitState:
             self.first_seen = ts
         if ts > self.last_seen:
             self.last_seen = ts
+
+
+@dataclass
+class _OpenTransfer:
+    """Mirror of one transport session of the reassembler."""
+
+    last_activity_at: float
+    announcement: bytes
+    total_bytes: int
+    total_packets: int  # 0 for a rejected announcement, which never completes
+    # A data packet or the receiver's end-of-message acknowledgement was seen.
+    data_sent: bool = False
 
 
 @dataclass
@@ -300,9 +317,8 @@ def analyze_j1939_log(
     spn_names_by_channel = _build_dbc_spn_name_map(dbc_engine, channel_dbc_ids)
     tp_timeout_s = 5.0
     reassembler = j1939.J1939TransportReassembler(session_timeout_s=tp_timeout_s)
-    # Shadow map mirroring active TP sessions:
-    # (channel, sa, da) -> (last_activity_at, total_bytes, total_packets)
-    active_tp: dict[tuple[str, int, int], tuple[float, int, int]] = {}
+    # Shadow map mirroring active TP sessions, keyed by (channel, sa, da).
+    active_tp: dict[tuple[str, int, int], _OpenTransfer] = {}
 
     units: dict[tuple[str, int], _UnitState] = {}
     # Each NAME's latest claimed SA per channel (None after cannot-claim).
@@ -339,6 +355,7 @@ def analyze_j1939_log(
     max_ts: float | None = None
     channels_seen_set: set[str] = set()
     truncated = False
+    frame_limit_hit = False
     truncation_reasons: list[str] = []
 
     def get_unit(ch: str, sa: int, ts: float) -> _UnitState:
@@ -499,7 +516,7 @@ def analyze_j1939_log(
             name_history_cap_hit = True
 
     def evict_shadow_tp(now: float) -> None:
-        expired = [k for k, session in active_tp.items() if (now - session[0]) > tp_timeout_s]
+        expired = [k for k, session in active_tp.items() if (now - session.last_activity_at) > tp_timeout_s]
         for k in expired:
             active_tp.pop(k, None)
             ch_e, sa_e, _da_e = k
@@ -513,6 +530,7 @@ def analyze_j1939_log(
         unit = get_unit(ch, sa, ts)
         decoded = decode_j1939_name(payload)
         if decoded is None:
+            unit.unreadable_address_claims += 1
             add_malformed(
                 ch, sa, ts, PGN_ACL, "ACL", payload,
                 f"Address Claimed payload too short ({len(payload)} bytes; expected 8).",
@@ -666,6 +684,10 @@ def analyze_j1939_log(
             if agg is None:
                 if len(faults) >= bounded_faults:
                     fault_cap_hit = True
+                    if dm_type == "DM1":
+                        unit.dm1_faults_left_out = True
+                    else:
+                        unit.dm2_faults_left_out = True
                     continue
                 occ_changes = (
                     [{"timestamp": ts, "occurrence_count": dtc.occurrence_count}]
@@ -770,7 +792,7 @@ def analyze_j1939_log(
     try:
         for frame in rows:
             if scanned_frames >= bounded_frames:
-                truncated = True
+                truncated = frame_limit_hit = True
                 truncation_reasons.append(f"Scan limited to {bounded_frames} CAN frames.")
                 break
             scanned_frames += 1
@@ -818,10 +840,26 @@ def analyze_j1939_log(
                 ctrl = data[0]
                 if ctrl in (j1939.TP_CTRL_BAM, j1939.TP_CTRL_RTS):
                     tp_key = (ch, info.sa, 0xFF if ctrl == j1939.TP_CTRL_BAM else info.da)
-                    if tp_key in active_tp:
+                    announcement = bytes(data[:8])
+                    replaced = active_tp.get(tp_key)
+                    # The same RTS again before any data is a retry of one message. After data
+                    # it can be the next message, with the rest of the first one not logged.
+                    is_retry = (
+                        replaced is not None
+                        and ctrl == j1939.TP_CTRL_RTS
+                        and replaced.announcement == announcement
+                        and not replaced.data_sent
+                    )
+                    if replaced is not None and not is_retry:
                         unit.incomplete_transfers += 1
                     # A rejected announcement never completes, so it ends as incomplete too.
-                    active_tp[tp_key] = (ts, *j1939.tp_announcement(data))
+                    active_tp[tp_key] = _OpenTransfer(
+                        ts, announcement, *j1939.tp_announcement(data)
+                    )
+                elif ctrl == j1939.TP_CTRL_EOM_ACK:
+                    confirmed = active_tp.get((ch, info.da, info.sa))
+                    if confirmed is not None:
+                        confirmed.data_sent = True
                 elif ctrl == j1939.TP_CTRL_ABORT:
                     if (ch, info.sa, info.da) in active_tp:
                         active_tp.pop((ch, info.sa, info.da), None)
@@ -831,17 +869,19 @@ def analyze_j1939_log(
                         peer_unit = units.get((ch, info.da))
                         if peer_unit is not None:
                             peer_unit.incomplete_transfers += 1
-            elif info.pgn == j1939.PGN_TP_DT and len(data) >= 2:
+            elif info.pgn == j1939.PGN_TP_DT:
                 tp_key = (ch, info.sa, info.da)
-                if tp_key not in active_tp and info.da != 0xFF and (ch, info.sa, 0xFF) in active_tp:
-                    tp_key = (ch, info.sa, 0xFF)
-                if tp_key in active_tp:
-                    if reassembled is not None:
-                        active_tp.pop(tp_key, None)
-                    else:
-                        _prev_ts, *announced = active_tp[tp_key]
-                        if j1939.tp_packet_is_activity(data, *announced):
-                            active_tp[tp_key] = (ts, *announced)
+                transfer = active_tp.get(tp_key)
+                if transfer is None:
+                    unit.data_packets_without_transfer += 1
+                elif reassembled is not None:
+                    active_tp.pop(tp_key)
+                else:
+                    transfer.data_sent = True
+                    if len(data) >= 2 and j1939.tp_packet_is_activity(
+                        data, transfer.total_bytes, transfer.total_packets
+                    ):
+                        transfer.last_activity_at = ts
 
             if info.pgn == PGN_ACL:
                 handle_acl(ch, info.sa, ts, data)
@@ -857,10 +897,17 @@ def analyze_j1939_log(
     finally:
         rows.close()
 
-    # Remaining active TP sessions at EOF are incomplete transfers.
-    for (ch_rem, sa_rem, _da_rem) in list(active_tp.keys()):
+    # Transfers still open at the end of the log are incomplete. At the frame limit the rest may
+    # follow in the unread part, unless the transfer timed out or its announcement was rejected.
+    if frame_limit_hit and max_ts is not None:
+        evict_shadow_tp(max_ts)
+    for (ch_rem, sa_rem, _da_rem), transfer in active_tp.items():
         unit = units.get((ch_rem, sa_rem))
-        if unit is not None:
+        if unit is None:
+            continue
+        if frame_limit_hit and transfer.total_packets > 0:
+            unit.transfers_open_at_frame_limit += 1
+        else:
             unit.incomplete_transfers += 1
     active_tp.clear()
 
@@ -985,7 +1032,12 @@ def analyze_j1939_log(
             "cleared_fault_count": unit_cleared_dm1.get((u.channel, u.sa), 0),
             "previously_active_fault_count": unit_dm2_faults.get((u.channel, u.sa), 0),
             "incomplete_transfers": u.incomplete_transfers,
+            "transfers_open_at_frame_limit": u.transfers_open_at_frame_limit,
+            "data_packets_without_transfer": u.data_packets_without_transfer,
             "malformed_messages": u.malformed_messages,
+            "unreadable_address_claims": u.unreadable_address_claims,
+            "dm1_faults_left_out": u.dm1_faults_left_out,
+            "dm2_faults_left_out": u.dm2_faults_left_out,
             "identity_known": len(u.name_history) > 0,
             "cannot_claim": u.cannot_claim,
             "has_address_conflict": u.has_address_conflict,

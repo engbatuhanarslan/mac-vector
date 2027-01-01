@@ -102,10 +102,9 @@ impl TransportReassembler {
         if pgn != DT || data.len() < 2 {
             return None;
         }
-        let mut key = (channel.to_owned(), sa, da);
-        if da != 255 && !self.sessions.contains_key(&key) {
-            key.2 = 255;
-        }
+        // BAM data always goes to the global address. A packet addressed to one unit never
+        // belongs to the sender's open BAM, so without its own session it is ignored.
+        let key = (channel.to_owned(), sa, da);
         let session = self.sessions.get_mut(&key)?;
         if session.packets.is_empty() {
             session.last_activity = timestamp;
@@ -152,7 +151,7 @@ mod tests {
     fn broadcast_duplicate_and_timeout_boundary() {
         let mut tp = TransportReassembler::new(5.);
         tp.feed("a", 0., 0xecff01, &ANNOUNCE);
-        tp.feed("a", 1., 0xeb0201, &[2, 0, 0]);
+        tp.feed("a", 1., 0xebff01, &[2, 0, 0]);
         tp.feed("a", 2., 0xebff01, &[2, 8, 9, 10]);
         assert!(tp.feed("b", 3., 0xebff01, &[1, 1]).is_none());
         assert_eq!(
@@ -192,6 +191,36 @@ mod tests {
         assert!(tp.feed("a", 0.2, 0xeb0201, &[2; 8]).is_none());
         let done = tp.feed("a", 0.3, 0xebff01, &[2, 8, 9]).expect("BAM");
         assert_eq!(done.5, (1..=9).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn packets_addressed_to_one_unit_never_enter_a_broadcast() {
+        let mut tp = TransportReassembler::new(5.);
+        tp.feed("a", 0., 0xecff01, &ANNOUNCE);
+        for seq in [1, 2] {
+            assert!(tp.feed("a", 0.1, 0xeb0201, &[seq; 8]).is_none());
+        }
+        tp.feed("a", 0.2, 0xebff01, &[1, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(tp.feed("a", 0.3, 0xeb0201, &[2; 8]).is_none());
+        let done = tp.feed("a", 0.4, 0xebff01, &[2, 8, 9]).expect("BAM");
+        assert_eq!(done.5, (1..=9).collect::<Vec<u8>>());
+
+        // They do not keep the broadcast alive either.
+        tp.feed("a", 1., 0xecff01, &ANNOUNCE);
+        tp.feed("a", 5., 0xeb0201, &[1; 8]);
+        tp.feed("a", 6.01, 0, &[]);
+        assert_eq!(tp.pending(), 0);
+    }
+
+    #[test]
+    fn packets_after_an_aborted_rts_do_not_enter_a_broadcast() {
+        let mut tp = TransportReassembler::new(5.);
+        tp.feed("a", 0., 0xecff01, &ANNOUNCE);
+        tp.feed("a", 0.1, 0xec0201, &[RTS, 14, 0, 2, 255, 4, 240, 0]);
+        tp.feed("a", 0.2, 0xec0102, &[ABORT; 8]);
+        tp.feed("a", 0.3, 0xebff01, &[1, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(tp.feed("a", 0.4, 0xeb0201, &[2; 8]).is_none());
+        assert_eq!(tp.pending(), 1);
     }
 
     #[test]

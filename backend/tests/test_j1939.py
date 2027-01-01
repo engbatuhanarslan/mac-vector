@@ -251,6 +251,24 @@ def test_packets_of_an_invalid_rts_do_not_enter_a_broadcast_of_the_same_unit() -
     assert done == [b"BAM_ONEBAM_TWO"]
 
 
+def test_packets_addressed_to_one_unit_never_enter_a_broadcast() -> None:
+    """BAM data is always global, so an addressed packet without a session is ignored."""
+    bam_cm = build_j1939_id(pgn=0x0EC00, sa=0x21, da=0xFF)
+    bam_dt = build_j1939_id(pgn=0x0EB00, sa=0x21, da=0xFF)
+    peer_dt = build_j1939_id(pgn=0x0EB00, sa=0x21, da=0x30)
+    strays = [(peer_dt, b"\x01STRAY_1"), (peer_dt, b"\x02STRAY_2")]
+    done, reassembler = _feed_all([(bam_cm, _tp_cm(0x20, 14, 2)), *strays])
+    assert done == [] and reassembler.pending_count == 1
+    done, _ = _feed_all([
+        (bam_cm, _tp_cm(0x20, 14, 2)),
+        *strays,
+        (bam_dt, b"\x01BAM_ONE"),
+        *strays,
+        (bam_dt, b"\x02BAM_TWO"),
+    ])
+    assert done == [b"BAM_ONEBAM_TWO"]
+
+
 @pytest.mark.parametrize(("ctrl", "da"), _TP_PEERS)
 def test_short_tp_data_packet_is_not_stored(ctrl: int, da: int) -> None:
     """A short packet never shifts later bytes; a full repeat still completes the transfer."""

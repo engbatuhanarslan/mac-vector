@@ -1024,3 +1024,243 @@ def test_short_data_packet_does_not_extend_the_session(tmp_path: Path, fmt: str)
     ])
     assert [(f["spn"], f["state"]) for f in res["faults"]] == [(110, "last_seen")]
     assert res["control_units"][0]["incomplete_transfers"] == 1
+
+
+# ---------------------------------------------------------------------------
+# What the log does not prove: stray packets, limits, retries, unreadable claims
+# ---------------------------------------------------------------------------
+
+_BAM = (0xFF, PGN_TP_CM, "20 0A 00 02 FF CA FE 00")
+_RTS = (0x30, PGN_TP_CM, "10 0A 00 02 FF CA FE 00")
+_P1 = "01 04 FF 64 00 01 05 BE"  # with _P2: SPN 100 FMI 1 and SPN 190 FMI 3
+_P2 = "02 00 03 02 FF FF FF FF"
+_SPN_100 = "04 FF 64 00 01 05 FF FF"
+_EMPTY = "00 FF 00 00 00 00 FF FF"
+_BOTH = [(100, 1, "last_seen"), (190, 3, "last_seen")]
+
+
+def _analyze_steps(
+    tmp_path: Path, fmt: str, steps: list[tuple[float, int, int, str]], **limits: int
+) -> dict:
+    """Analyze (time, DA, PGN, hex payload) frames of unit 0x21. 11-bit frames use PGN 0."""
+    msgs = [
+        _msg(t, 0x123, bytes.fromhex(data), is_extended=False) if pgn == 0
+        else _msg(
+            t, build_j1939_id(pgn=pgn, sa=_TP_SA, priority=7, da=da), bytes.fromhex(data)
+        )
+        for t, da, pgn, data in steps
+    ]
+    path = _write_can_log(tmp_path / f"steps.{fmt}", msgs)
+    return analyze_j1939_log(path, filename=path.name, **limits)
+
+
+def _fault_states(res: dict) -> list[tuple[int, int, str]]:
+    return sorted((f["spn"], f["fmi"], f["state"]) for f in res["faults"])
+
+
+_STRAY_LOGS = [
+    # (steps, faults, incomplete transfers, packets without a transfer)
+    pytest.param([
+        (0.0, *_BAM),
+        (0.01, 0xF9, PGN_TP_DT, "01 11 22 33 44 05 66 77"),
+        (0.05, 0xFF, PGN_TP_DT, _P1),
+        (0.06, 0xF9, PGN_TP_DT, "02 88 09 0A 0B 0C 0D 0E"),
+        (0.10, 0xFF, PGN_TP_DT, _P2),
+    ], _BOTH, 0, 2, id="40-addressed-packets-inside-a-bam"),
+    pytest.param([
+        (0.0, 0xFF, PGN_DM1, _SPN_100),
+        (1.0, *_BAM),
+        (1.01, 0xF9, PGN_TP_DT, "01 00 FF 00 00 00 00 11"),
+        (1.02, 0xF9, PGN_TP_DT, "02 00 00 00 FF FF FF FF"),
+        (1.05, 0xFF, PGN_TP_DT, _P1),
+        (1.10, 0xFF, PGN_TP_DT, _P2),
+    ], _BOTH, 0, 2, id="41-addressed-packets-do-not-clear-a-fault"),
+    pytest.param([
+        (0.0, 0xFF, PGN_DM1, _EMPTY),
+        (1.05, 0xFF, PGN_TP_DT, _P1),
+        (1.10, 0xFF, PGN_TP_DT, _P2),
+    ], [], 0, 2, id="42-lost-announcement"),
+    pytest.param([
+        (0.0, 0xFF, PGN_DM1, _EMPTY),
+        (1.0, 0xFF, PGN_TP_CM, "20 0A 00 02 FF CA FE"),
+        (1.05, 0xFF, PGN_TP_DT, _P1),
+        (1.10, 0xFF, PGN_TP_DT, _P2),
+    ], [], 0, 2, id="43-short-announcement"),
+    pytest.param([
+        (0.0, 0xFF, PGN_DM1, _SPN_100),
+        (1.0, *_BAM),
+        (1.01, 0xF9, PGN_TP_CM, "10 12 00 03 FF EB FE 00"),
+        (1.02, 0xF9, PGN_TP_DT, "01 41 42 43 44 45 46 47"),
+        (1.03, 0xF9, PGN_TP_CM, "FF 02 FF FF FF EB FE 00"),
+        (1.04, 0xF9, PGN_TP_DT, "02 48 49 4A 4B 4C 4D 4E"),
+        (1.05, 0xFF, PGN_TP_DT, _P1),
+        (1.10, 0xFF, PGN_TP_DT, _P2),
+    ], _BOTH, 1, 1, id="57-packet-after-an-abort"),
+    pytest.param([
+        (0.0, *_BAM),
+        (0.01, 0xF9, PGN_TP_CM, "10 0A 00 02 FF EB FE 00"),
+        (0.02, 0xF9, PGN_TP_DT, "01 41 42 43 44 45 46 47"),
+        (0.03, 0xF9, PGN_TP_DT, "02 48 49 4A FF FF FF FF"),
+        (0.06, 0xFF, PGN_TP_DT, _P1),
+        (0.07, 0xF9, PGN_TP_DT, "02 48 49 4A FF FF FF FF"),
+    ], [], 1, 1, id="58-packet-repeated-after-completion"),
+]
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("steps", "faults", "incomplete", "stray"), _STRAY_LOGS)
+def test_packets_without_a_transfer_are_counted_and_never_decoded(
+    tmp_path: Path, fmt: str, steps: list, faults: list, incomplete: int, stray: int
+) -> None:
+    res = _analyze_steps(tmp_path, fmt, steps)
+    (unit,) = res["control_units"]
+    assert _fault_states(res) == faults
+    assert unit["incomplete_transfers"] == incomplete
+    assert unit["data_packets_without_transfer"] == stray
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_packets_of_a_rejected_announcement_are_not_counted_twice(
+    tmp_path: Path, fmt: str
+) -> None:
+    res = _analyze_steps(tmp_path, fmt, [
+        (1.0, 0xFF, PGN_TP_CM, "20 16 00 02 FF CA FE 00"),
+        (1.05, 0xFF, PGN_TP_DT, _P1),
+        (1.10, 0xFF, PGN_TP_DT, _P2),
+    ])
+    (unit,) = res["control_units"]
+    assert (unit["incomplete_transfers"], unit["data_packets_without_transfer"]) == (1, 0)
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("pgn", "left_out"), [
+    pytest.param(PGN_DM1, (True, False), id="47-DM1"),
+    pytest.param(PGN_DM2, (False, True), id="DM2"),
+])
+def test_unit_says_when_its_fault_was_left_out_by_the_fault_limit(
+    tmp_path: Path, fmt: str, pgn: int, left_out: tuple[bool, bool]
+) -> None:
+    dm1_10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    path = _write_can_log(tmp_path / f"cap.{fmt}", [
+        _msg(0.0, dm1_10, bytes.fromhex("04 FF 01 00 01 01 FF FF")),
+        _msg(1.0, dm1_10, bytes.fromhex("04 FF 02 00 01 01 FF FF")),
+        _msg(2.0, build_j1939_id(pgn=pgn, sa=0x20, priority=6), bytes.fromhex(_SPN_100)),
+        _msg(3.0, dm1_10, bytes.fromhex("04 FF 02 00 01 01 FF FF")),  # already listed
+    ])
+    res = analyze_j1939_log(path, filename=path.name, max_faults=2)
+    flags = {
+        u["source_address"]: (u["dm1_faults_left_out"], u["dm2_faults_left_out"])
+        for u in res["control_units"]
+    }
+    assert len(res["faults"]) == 2
+    assert flags == {0x10: (False, False), 0x20: left_out}
+
+
+_SHORT_CLAIM = "45 23 61 24 95 21 AA"
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("steps", "unreadable", "identity_known", "malformed"), [
+    pytest.param([
+        (0.0, 0xFF, PGN_DM1, _SPN_100),
+        (1.0, 0xFF, PGN_DM1, "00 FF BE 00 02 01 12"),
+        (2.0, 0xFF, PGN_DM1, "00"),
+        (3.0, 0xFF, PGN_DM1, "00 FF 64 00 01"),
+        (4.0, 0xFF, PGN_ACL, _SHORT_CLAIM),
+    ], 1, False, 4, id="17-after-unreadable-dm1"),
+    pytest.param([
+        (0.0, 0xFF, PGN_ACL, _SHORT_CLAIM),
+        (1.0, 0xFF, PGN_DM1, _SPN_100),
+    ], 1, False, 1, id="44-only-claim"),
+    pytest.param([
+        (0.0, 0xFF, PGN_ACL, NAME_A_BYTES.hex()),
+        (1.0, 0xFF, PGN_ACL, _SHORT_CLAIM),
+    ], 1, True, 1, id="after-a-readable-claim"),
+    pytest.param([(0.0, 0xFF, PGN_DM1, "00")], 0, False, 1, id="no-claim"),
+])
+def test_unit_says_when_its_address_claim_was_unreadable(
+    tmp_path: Path, fmt: str, steps: list, unreadable: int, identity_known: bool, malformed: int
+) -> None:
+    (unit,) = _analyze_steps(tmp_path, fmt, steps)["control_units"]
+    assert unit["unreadable_address_claims"] == unreadable
+    assert unit["identity_known"] is identity_known
+    assert unit["malformed_messages"] == malformed
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("steps", "max_frames", "incomplete", "open_at_limit"), [
+    pytest.param(
+        [(0.0, *_BAM), (0.1, 0xFF, PGN_TP_DT, _P1), (0.2, 0xFF, PGN_TP_DT, _P2)],
+        2, 0, 1, id="61-last-packet-after-the-limit",
+    ),
+    pytest.param(
+        [(0.0, *_BAM), (0.1, 0xFF, PGN_TP_DT, _P1)],
+        2, 1, 0, id="real-end-exactly-at-the-limit",
+    ),
+    pytest.param(
+        [(0.0, 0xFF, PGN_TP_CM, "20 16 00 02 FF CA FE 00"), (0.1, 0xFF, PGN_TP_DT, _P1),
+         (0.2, 0xFF, PGN_TP_DT, _P2)],
+        2, 1, 0, id="rejected-announcement-can-never-complete",
+    ),
+    pytest.param(
+        [(0.0, *_BAM), (0.1, 0xFF, PGN_TP_DT, _P1), (9.0, 0, 0, "00"), (9.1, 0, 0, "00")],
+        3, 1, 0, id="timed-out-before-the-limit",
+    ),
+])
+def test_transfer_open_at_the_frame_limit_is_not_proven_incomplete(
+    tmp_path: Path, fmt: str, steps: list, max_frames: int, incomplete: int, open_at_limit: int
+) -> None:
+    res = _analyze_steps(tmp_path, fmt, steps, max_frames=max_frames)
+    (unit,) = res["control_units"]
+    assert unit["incomplete_transfers"] == incomplete
+    assert unit["transfers_open_at_frame_limit"] == open_at_limit
+    assert res["summary"]["incomplete_transfer_count"] == incomplete
+
+
+_RTS_DONE = [(0.52, 0x30, PGN_TP_DT, _P1), (0.53, 0x30, PGN_TP_DT, _P2)]
+_LATER = (20.0, 0xFF, 61444, "00 00 00 00 00 00 00 00")
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+@pytest.mark.parametrize(("steps", "incomplete"), [
+    pytest.param([(0.0, *_RTS), (0.5, *_RTS), *_RTS_DONE], 0, id="46-completes"),
+    pytest.param([(0.0, *_RTS), (0.5, *_RTS), (1.0, *_RTS), _LATER], 1, id="times-out"),
+    pytest.param([(0.0, *_RTS), (0.5, *_RTS)], 1, id="open-at-the-end"),
+    pytest.param([(0.0, *_RTS), (6.0, *_RTS)], 2, id="again-after-the-timeout"),
+    pytest.param(
+        [(0.0, 0x30, PGN_TP_CM, "10 0B 00 02 FF CA FE 00"), (0.5, *_RTS), *_RTS_DONE],
+        1, id="different-announcement",
+    ),
+    # Data was already sent, so the log may have lost the rest of that message.
+    pytest.param(
+        [(0.0, *_RTS), (0.1, 0x30, PGN_TP_DT, _P1), (0.5, *_RTS), *_RTS_DONE],
+        1, id="again-after-data",
+    ),
+    pytest.param([(0.0, *_BAM), (0.5, *_BAM)], 2, id="a-broadcast-is-never-a-retry"),
+])
+def test_identical_rts_before_any_data_is_a_retry(
+    tmp_path: Path, fmt: str, steps: list, incomplete: int
+) -> None:
+    (unit,) = _analyze_steps(tmp_path, fmt, steps)["control_units"]
+    assert unit["incomplete_transfers"] == incomplete
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_identical_rts_after_the_receiver_confirmed_is_a_new_message(
+    tmp_path: Path, fmt: str
+) -> None:
+    """The receiver got the first message, but its data packets are missing in the log."""
+    rts_id = build_j1939_id(pgn=PGN_TP_CM, sa=_TP_SA, priority=7, da=0x30)
+    ack_id = build_j1939_id(pgn=PGN_TP_CM, sa=0x30, priority=7, da=_TP_SA)
+    dt_id = build_j1939_id(pgn=PGN_TP_DT, sa=_TP_SA, priority=7, da=0x30)
+    rts = bytes.fromhex(_RTS[2])
+    path = _write_can_log(tmp_path / f"ack.{fmt}", [
+        _msg(0.0, rts_id, rts),
+        _msg(0.1, ack_id, bytes.fromhex("13 0A 00 02 FF CA FE 00")),
+        _msg(1.0, rts_id, rts),
+        _msg(1.1, dt_id, bytes.fromhex(_P1)),
+        _msg(1.2, dt_id, bytes.fromhex(_P2)),
+    ])
+    res = analyze_j1939_log(path, filename=path.name)
+    units = {u["source_address"]: u["incomplete_transfers"] for u in res["control_units"]}
+    assert units == {_TP_SA: 1, 0x30: 0}

@@ -1192,6 +1192,37 @@ def test_damaged_tp_transfers_give_no_values_in_live_decoding_or_compare(tmp_pat
         assert [m.payload for m in live if m is not None] == ([payload] if expected else []), name
 
 
+def test_addressed_tp_data_is_not_part_of_a_bam_in_live_decoding_or_compare(tmp_path: Path) -> None:
+    """Data packets sent to one unit must not complete or corrupt a broadcast transfer."""
+    coord = WorkspaceSessionCoordinator(sample_dbc_dir=SAMPLE_DBC_DIR, recordings_dir=tmp_path)
+    payload, _ = coord.dbc_engine.encode_frame(
+        "dbc_j1939_heavy_duty", 2566843392, {"FleetUnitNumber": 42, "ModelYear": 2026}
+    )
+    good = _make_bam_frames(channel="CAN2", base_ts=100.0, sa=0x33, target_pgn=65260, payload=payload)
+    addressed_id = (good[1][2] & 0xFFFF00FF) | (0x03 << 8)
+
+    # A stray packet with other bytes arrives first, then the real broadcast data.
+    ts, ch, _aid, data = good[1]
+    stray = [good[0], (ts - 0.001, ch, addressed_id, data[:1] + bytes(7)), *good[1:]]
+    # All the data goes to one unit, so the broadcast has none.
+    only_addressed = [good[0]] + [(ts, ch, addressed_id, data) for ts, ch, _aid, data in good[1:]]
+
+    key = "CAN2.VI_FleetIdent.FleetUnitNumber"
+    logger = BusSessionLogger(tmp_path)
+    for name, frames, expected in (("stray", stray, [42.0]), ("only_addressed", only_addressed, [])):
+        logger.start(fmt="csv", filename=f"{name}.csv")
+        for ts, ch, aid, data in frames:
+            logger.record_frame(ts, ch, "Rx", aid, data, is_extended=True)
+        logger.stop()
+        for log in coord.compare_logs([f"{name}.csv", f"{name}.csv"])["logs"]:
+            values = [p["v"] for s in log["series"] if s["key"] == key for p in s["points"]]
+            assert values == expected, name
+
+        coord.tp_reassembler.reset()
+        live = [coord.tp_reassembler.feed(ch, ts, aid, data)[1] for ts, ch, aid, data in frames]
+        assert [m.payload for m in live if m is not None] == ([payload] if expected else []), name
+
+
 def test_compare_point_cap_and_truncation_flag(tmp_path: Path) -> None:
     """Series exceeding 2,000 points must stay <= 2,000 points and set truncated=True."""
     coord = WorkspaceSessionCoordinator(sample_dbc_dir=SAMPLE_DBC_DIR, recordings_dir=tmp_path)
