@@ -4,7 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { loadTsModule } from './loadTsModule.mjs';
 
-const { J1939DiagnosticsPanel } = await loadTsModule('src/components/J1939DiagnosticsPanel.tsx');
+const { J1939DiagnosticsPanel, createJ1939AnalysisSession } = await loadTsModule('src/components/J1939DiagnosticsPanel.tsx');
 const { TrafficAnalysisPanel } = await loadTsModule('src/components/TrafficAnalysisPanel.tsx');
 const utils = await loadTsModule('src/utils/j1939Diagnostics.ts');
 const { describeLogAnalysisError } = await loadTsModule('src/utils/logAnalysisError.ts');
@@ -126,7 +126,7 @@ const UNREADABLE = { source_address: 0x20, sa_hex: '0x20', dm1_count: 1, valid_d
 test('an unreadable unit is named next to a unit that reports no faults', () => {
   const n = notice(result({ units: [unit(), unit(UNREADABLE)] }));
   assert.deepEqual([n.id, n.tone], ['no-faults', 'warn']);
-  assert.match(n.title, /that could be read/);
+  assert.equal(n.title, 'No active faults in the readable DM1 messages.');
   assert.match(n.detail, /1 control unit sent only unreadable DM1 \(CAN1 0x20\)\. Whether it had active faults is unknown/);
 });
 
@@ -173,7 +173,7 @@ test('when no DM1 is readable, units without DM1 and lost transfers are still me
 test('DM2 faults are unknown without a valid DM2', () => {
   const cell = (over) =>
     render({ initialResult: result({ units: [unit({ dm2_seen: true, dm2_count: 1, ...over })] }) })
-      .match(/None reported<\/td><td class="num">([^<]*)</)[1];
+      .match(/None reported<\/div><\/td><td class="num">([^<]*)</)[1];
   assert.equal(cell({ valid_dm2_count: 0 }), '—');
   assert.equal(cell({ valid_dm2_count: 1 }), '0');
   assert.equal(cell({ valid_dm2_count: 1, previously_active_fault_count: 2 }), '2');
@@ -304,8 +304,8 @@ test('item 6: faults left out by the fault limit are never "none reported"', () 
   assert.doesNotMatch(render({ initialResult: onlyDm2 }), /No active faults|empty fault list/);
   assert.match(render({ initialResult: result({ summary: capped, units: [left] }) }), /No faults listed.*Faults were reported, but the fault limit was reached/);
 
-  assert.equal(utils.describeUnitDm1(unit({ active_fault_count: 3, dm1_faults_left_out: true })), '3 last seen · list not complete');
-  assert.equal(utils.describeUnitDm2(unit({ dm2_count: 1, valid_dm2_count: 1, previously_active_fault_count: 3, dm2_faults_left_out: true })), 'at least 3');
+  assert.equal(utils.describeUnitDm1(unit({ active_fault_count: 3, dm1_faults_left_out: true }), WHOLE), '3 last seen · list not complete');
+  assert.equal(utils.describeUnitDm2(unit({ dm2_count: 1, valid_dm2_count: 1, previously_active_fault_count: 3, dm2_faults_left_out: true }), WHOLE), 'at least 3');
   // Left out of a damaged DM1: the unit did report faults, so they are not "unknown".
   assert.doesNotMatch(notice(result({ summary: capped, units: [unit({ ...UNREADABLE, dm1_faults_left_out: true }), full], faults: [fault()] })).detail, /only unreadable/);
 });
@@ -364,7 +364,7 @@ test('item 11: data packets without a transfer and transfers cut by the frame li
   const r = result({ units: [stray(2)] });
   const n = notice(r);
   assert.deepEqual([n.id, n.tone], ['no-faults', 'warn']);
-  assert.match(n.title, /that could be read/);
+  assert.equal(n.title, 'No active faults in the readable DM1 messages.');
   assert.match(n.detail, /2 data packets belong to no open multi-packet message \(CAN1 0x00\)\. What they contain is unknown, so a fault may be missing\./);
   assert.match(notice(result({ units: [stray(1)], faults: [fault()] })).detail, /^1 data packet belongs .* What it contains is unknown/);
   const html = render({ initialResult: r });
@@ -373,7 +373,7 @@ test('item 11: data packets without a transfer and transfers cut by the frame li
   // The unit row does not say more than the notice.
   for (const field of ['data_packets_without_transfer', 'incomplete_transfers', 'transfers_open_at_frame_limit']) {
     const lost = (n) => unit({ [field]: 1, dm2_seen: true, dm2_count: 1, valid_dm2_count: 1, previously_active_fault_count: n });
-    assert.deepEqual([utils.describeUnitDm1(lost(0)), utils.describeUnitDm2(lost(0)), utils.describeUnitDm2(lost(3))],
+    assert.deepEqual([utils.describeUnitDm1(lost(0), WHOLE), utils.describeUnitDm2(lost(0), WHOLE), utils.describeUnitDm2(lost(3), WHOLE)],
       ['None in readable DM1', '—', 'at least 3']);
   }
   const silent = unit({ dm1_seen: false, dm1_count: 0, valid_dm1_count: 0, data_packets_without_transfer: 1 });
@@ -384,12 +384,79 @@ test('item 11: data packets without a transfer and transfers cut by the frame li
 });
 
 test('item 12: an unreadable DM1 or DM2 next to a readable one leaves the count open', () => {
-  const dm2 = (n) => utils.describeUnitDm2(unit({ dm2_seen: true, dm2_count: 2, valid_dm2_count: 1, previously_active_fault_count: n }));
+  const dm2 = (n) => utils.describeUnitDm2(unit({ dm2_seen: true, dm2_count: 2, valid_dm2_count: 1, previously_active_fault_count: n }), WHOLE);
   assert.equal(dm2(0), '—');
   assert.equal(dm2(2), 'at least 2');
   const html = render({ initialResult: result({ units: [unit({ dm1_count: 9, valid_dm1_count: 8 })] }) });
   assert.equal(unitCells(html)[0][2], 'None in readable DM1');
   assert.deepEqual(total(html), ['—', 'not known']);
+});
+
+// Each text at the frame limit next to the text for a log that was read completely.
+const LIMITED = { truncated: true, frame_limit_reached: true, truncation_reason: 'Scan limited to 500000 CAN frames.' };
+const NO_DM1 = { dm1_seen: false, dm1_count: 0, valid_dm1_count: 0 };
+const DM2 = { dm2_seen: true, dm2_count: 1, valid_dm2_count: 1 };
+for (const [name, over, whole, limited] of [
+  ['no DM1', NO_DM1, ['No DM1 seen', '—'], ['No DM1 in the part read', '—']],
+  ['empty DM1 and DM2', DM2, ['None reported', '0'], ['None in the part read', '—']],
+  ['unreadable DM1', UNREADABLE, ['DM1 not readable', '—'], ['No readable DM1 in the part read', '—']],
+  ['partly readable DM1', { valid_dm1_count: 8 }, ['None in readable DM1', '—'], ['None in readable DM1 of the part read', '—']],
+  ['DM1 and DM2 faults', { ...DM2, active_fault_count: 2, cleared_fault_count: 1, previously_active_fault_count: 3 },
+    ['2 last seen · 1 cleared', '3'], ['2 last seen · 1 cleared in the part read', 'at least 3']],
+  ['faults left out', { active_fault_count: 2, dm1_faults_left_out: true },
+    ['2 last seen · list not complete', '—'], ['2 last seen in the part read · list not complete', '—']],
+]) {
+  test(`frame limit, unit row: ${name}`, () => {
+    const cells = (summary) => unitCells(render({ initialResult: result({ summary, units: [unit(over)] }) }))[0].slice(2, 4);
+    assert.deepEqual(cells({}), whole);
+    assert.deepEqual(cells(LIMITED), limited);
+  });
+}
+
+const NO_J1939 = { j1939_frames: 0, dm1_message_count: 0 };
+const SILENT = unit({ ...NO_DM1, source_address: 1, sa_hex: '0x01' });
+for (const [whole, limited, parts] of [
+  ['No CAN frames.', 'No CAN frames in the part that was read.', { summary: { ...NO_J1939, total_frames: 0 }, units: [] }],
+  ['No J1939 traffic.', 'No J1939 traffic in the part that was read.', { summary: NO_J1939, units: [] }],
+  ['No J1939 data frames.', 'No J1939 data frames in the part that was read.', { summary: { ...NO_J1939, remote_frames: 1 }, units: [] }],
+  ['No DM1 seen.', 'No DM1 seen in the part that was read.', { summary: { dm1_message_count: 0, valid_dm1_message_count: 0 }, units: [SILENT] }],
+  ['DM1 seen, but not readable.', 'DM1 seen in the part that was read, but not readable.', { summary: { valid_dm1_message_count: 0 }, units: [unit(UNREADABLE)] }],
+  ['No active faults reported.', 'No active faults reported in the part that was read.', {}],
+  ['No active faults in the readable DM1 messages.', 'No active faults in the readable DM1 messages in the part that was read.', { units: [unit({ valid_dm1_count: 8 })] }],
+  ['DM1 was not seen from every control unit.', 'DM1 was not seen from every control unit in the part that was read.', { units: [unit({ active_fault_count: 1 }), SILENT], faults: [fault()] }],
+]) {
+  test(`frame limit, notice title: ${whole}`, () => {
+    assert.equal(notice(result(parts)).title, whole);
+    assert.equal(notice(result({ ...parts, summary: { ...parts.summary, ...LIMITED } })).title, limited);
+  });
+}
+
+test('frame limit: silent and unreadable units are only described for the part that was read', () => {
+  const units = [unit(), unit(UNREADABLE), SILENT];
+  const whole = notice(result({ units })).detail;
+  assert.match(whole, /1 control unit sent only unreadable DM1 \(CAN1 0x20\)\./);
+  assert.match(whole, /No DM1 was seen from 1 control unit\./);
+  const limited = notice(result({ units, summary: LIMITED })).detail;
+  assert.match(limited, /1 control unit sent only unreadable DM1 in the part that was read \(CAN1 0x20\)\./);
+  assert.match(limited, /No DM1 was seen from 1 control unit in the part that was read\./);
+});
+
+test('the empty timeline of a unit says which limit left its events out', () => {
+  const nameless = { identity_known: false, current_name: null, name_history: [] };
+  const timelineOf = (over) => {
+    const session = createJ1939AnalysisSession(result({ summary: { truncated: true }, units: [unit({ ...nameless, ...over })] }), null, FILE.filename);
+    session.update({ unit: 'CAN1:0' });
+    return render({ session }).match(/<p>(No fault or address claim events[^<]*)<\/p>/)[1];
+  };
+  const none = 'No fault or address claim events listed for this control unit in “synthetic.asc”.';
+  const limit = `${none} Events were left out, because the timeline limit was reached.`;
+  for (const field of ['active_fault_count', 'cleared_fault_count', 'previously_active_fault_count']) {
+    assert.equal(timelineOf({ [field]: 1 }), limit);
+  }
+  assert.equal(timelineOf({ name_history: unit().name_history }), limit);
+  // A left-out fault has no event at all. That does not prove that the timeline limit was reached.
+  assert.equal(timelineOf({ dm1_faults_left_out: true }), `${none} Faults were reported, but the fault limit was reached.`);
+  assert.equal(timelineOf({}), none);
 });
 
 // The same damaged BLF fails differently in the two log readers of the backend.

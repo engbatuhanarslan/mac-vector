@@ -158,7 +158,8 @@
 }
 
 /* Wraps, so that a long explanation does not push the last columns out of view. */
-.j1939-identity-detail {
+.j1939-identity-detail,
+.j1939-unit-dm1 {
   width: max-content;
   max-width: 13rem;
   white-space: normal;

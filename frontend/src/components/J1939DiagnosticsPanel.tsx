@@ -15,6 +15,7 @@ import {
   describeUnitIdentity,
   formatDtc,
   formatJ1939Time,
+  hasTimelineEvents,
   plural,
   unitKey,
   type J1939Identity,
@@ -132,6 +133,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
   const units = result?.control_units ?? [];
   const unitName = units.find((u) => unitKey(u) === selectedUnit);
   const shownUnits = units.filter(inUnit);
+  const faultsLeftOut = shownUnits.some((u) => u.dm1_faults_left_out || u.dm2_faults_left_out);
   const scope = unitName ? ` · ${unitName.channel} ${unitName.sa_hex}` : '';
   const dm1Faults = (result?.faults ?? []).filter((f) => f.dm_type === 'DM1');
   const dm1Total = useMemo(() => (result ? describeDm1Total(result) : null), [result]);
@@ -379,9 +381,9 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                           </div>
                         </IdentityCell>
                         <td className={u.valid_dm1_count > 0 ? undefined : 'j1939-unknown'}>
-                          {describeUnitDm1(u)}
+                          <div className="j1939-unit-dm1">{describeUnitDm1(u, summary)}</div>
                         </td>
-                        <td className="num">{describeUnitDm2(u)}</td>
+                        <td className="num">{describeUnitDm2(u, summary)}</td>
                         <td>
                           {formatJ1939Time(u.first_rel_s)} – {formatJ1939Time(u.last_rel_s)}
                         </td>
@@ -410,8 +412,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
               {faults.length === 0 ? (
                 <p>
                   No faults listed{selectedUnit ? ' for this control unit' : ''} {describeReadScope(summary)}.
-                  {shownUnits.some((u) => u.dm1_faults_left_out || u.dm2_faults_left_out) &&
-                    ' Faults were reported, but the fault limit was reached.'}
+                  {faultsLeftOut && ' Faults were reported, but the fault limit was reached.'}
                 </p>
               ) : (
                 <table id="j1939-faults" aria-label="Faults">
@@ -540,6 +541,9 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                 <p>
                   No fault or address claim events listed{selectedUnit ? ' for this control unit' : ''}{' '}
                   {describeReadScope(summary)}.
+                  {shownUnits.some(hasTimelineEvents) &&
+                    ' Events were left out, because the timeline limit was reached.'}
+                  {faultsLeftOut && ' Faults were reported, but the fault limit was reached.'}
                 </p>
               ) : (
                 <table id="j1939-timeline" aria-label="Timeline">
