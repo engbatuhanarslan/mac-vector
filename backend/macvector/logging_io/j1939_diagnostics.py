@@ -1,6 +1,6 @@
 """Strictly passive, bounded offline SAE J1939 fault and network analyzer.
 
-Reads previously recorded local .asc/.blf/.csv logs via BusSessionLogger.iter_log_frames.
+Reads previously recorded local .asc/.blf/.csv logs via recording_reader.iter_recording.
 Decodes Address Claimed (PGN 60928), DM1 (PGN 65226), and DM2 (PGN 65227) from 29-bit
 frames and completed multi-packet (BAM / RTS-CTS) messages without transmitting on any bus.
 """
@@ -14,7 +14,8 @@ from typing import Any
 
 from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
-from .recorder import BusSessionLogger, is_unidentified_error
+from .recorder import is_unidentified_error
+from .recording_reader import ReadReport, iter_recording
 
 MAX_J1939_LOG_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_FRAMES = 500_000
@@ -788,7 +789,8 @@ def analyze_j1939_log(
                 if interval is not None:
                     add_fault_interval(interval, ts)
 
-    rows = BusSessionLogger.iter_log_frames(path)
+    report = ReadReport()
+    rows = iter_recording(path, report)
     try:
         for frame in rows:
             if scanned_frames >= bounded_frames:
@@ -897,15 +899,21 @@ def analyze_j1939_log(
     finally:
         rows.close()
 
-    # Transfers still open at the end of the log are incomplete. At the frame limit the rest may
-    # follow in the unread part, unless the transfer timed out or its announcement was rejected.
-    if frame_limit_hit and max_ts is not None:
+    if report.messages():
+        truncated = True
+        truncation_reasons.extend(report.messages())
+    rest_unread = frame_limit_hit or report.incomplete_reason is not None
+
+    # Transfers still open at the end of the log are incomplete. At the frame limit, or in a file
+    # that was cut off, the rest may follow in the unread part, unless the transfer timed out or its
+    # announcement was rejected.
+    if rest_unread and max_ts is not None:
         evict_shadow_tp(max_ts)
     for (ch_rem, sa_rem, _da_rem), transfer in active_tp.items():
         unit = units.get((ch_rem, sa_rem))
         if unit is None:
             continue
-        if frame_limit_hit and transfer.total_packets > 0:
+        if rest_unread and transfer.total_packets > 0:
             unit.transfers_open_at_frame_limit += 1
         else:
             unit.incomplete_transfers += 1
@@ -1120,6 +1128,7 @@ def analyze_j1939_log(
             "truncated": truncated,
             "frame_limit_reached": frame_limit_hit,
             "truncation_reason": " ".join(truncation_reasons) if truncation_reasons else None,
+            "reading": report.as_dict(),
         },
         "control_units": control_units_out,
         "faults": faults_out,

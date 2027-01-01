@@ -158,48 +158,192 @@ pub struct Asc {
     file: BufReader<File>,
     line: String,
     base: u32,
+    number: u64,
+    in_header: bool,
+    /// `Some` keeps lines without a frame for the caller. A damaged line is then not an error.
+    skipped: Option<Vec<(u64, String)>>,
 }
+const MAX_LINE: usize = 65536;
+const MAX_KEPT_LINES: usize = 4096;
+const KEPT_CHARS: usize = 512;
 impl Asc {
     pub fn new(file: BufReader<File>) -> Self {
         Self {
             file,
             line: String::new(),
             base: 16,
+            number: 0,
+            in_header: true,
+            skipped: None,
         }
     }
+    pub fn keep_skipped(&mut self) {
+        self.skipped = Some(Vec::new())
+    }
+    pub fn take_skipped(&mut self) -> Vec<(u64, String)> {
+        self.skipped
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+    /// `None` is the end of the file, or a full list of skipped lines.
     pub fn next(&mut self) -> io::Result<Option<Frame>> {
+        if self.skipped.is_some() {
+            return self.next_tolerant();
+        }
         loop {
             self.line.clear();
-            let n = (&mut self.file).take(65537).read_line(&mut self.line)?;
+            let n = (&mut self.file)
+                .take(MAX_LINE as u64 + 1)
+                .read_line(&mut self.line)?;
             if n == 0 {
                 return Ok(None);
             }
-            if n > 65536 {
+            if n > MAX_LINE {
                 return Err(invalid("ASC line too long"));
             }
-            let mut fields = self.line.split_ascii_whitespace();
-            let Some(first) = fields.next() else { continue };
-            if first.eq_ignore_ascii_case("base") {
-                self.base = if fields.next().is_some_and(|s| s.eq_ignore_ascii_case("dec")) {
-                    10
-                } else {
-                    16
-                };
-                continue;
-            }
-            let Ok(time) = first.parse() else { continue };
-            let Some(ch) = fields.next() else { continue };
-            let fd = ch == "CANFD";
-            let Some(channel) =
-                (if fd { fields.next() } else { Some(ch) }).and_then(|s| s.parse::<u16>().ok())
-            else {
-                continue;
-            };
-            if let Some(f) = parse_asc(time, channel, fd, fields, self.base) {
+            if let Some(f) = self.parse_line() {
                 return Ok(Some(f));
             }
         }
     }
+    fn next_tolerant(&mut self) -> io::Result<Option<Frame>> {
+        let mut raw = Vec::new();
+        while self
+            .skipped
+            .as_ref()
+            .is_some_and(|s| s.len() < MAX_KEPT_LINES)
+        {
+            raw.clear();
+            let limit = MAX_LINE as u64 + 1;
+            if (&mut self.file).take(limit).read_until(b'\n', &mut raw)? == 0 {
+                return Ok(None);
+            }
+            self.number += 1;
+            if raw.len() > MAX_LINE {
+                while !raw.is_empty() && !raw.ends_with(b"\n") {
+                    raw.clear();
+                    (&mut self.file).take(limit).read_until(b'\n', &mut raw)?;
+                }
+                self.line = "\0".into();
+            } else {
+                self.line = String::from_utf8_lossy(&raw).into_owned();
+            }
+            if self.in_header {
+                self.in_header = self.read_header_line();
+            }
+            if has_frame_layout(&self.line) {
+                if let Some(mut f) = self.parse_line().filter(|f| f.check().is_ok()) {
+                    if f.remote {
+                        f.data.clear();
+                        (f.brs, f.esi) = (false, false);
+                    }
+                    return Ok(Some(f));
+                }
+            }
+            let text = self.line.chars().take(KEPT_CHARS).collect();
+            if let Some(skipped) = &mut self.skipped {
+                skipped.push((self.number, text))
+            }
+        }
+        Ok(None)
+    }
+    /// Like python-can, which reads the number base only above the first other line.
+    fn read_header_line(&mut self) -> bool {
+        let line = self.line.trim().to_ascii_lowercase();
+        let mut fields = line.split_ascii_whitespace();
+        match fields.next() {
+            Some("base") => {
+                let base = fields.next().unwrap_or("");
+                if base.starts_with("dec") {
+                    self.base = 10
+                } else if base.starts_with("hex") {
+                    self.base = 16
+                } else {
+                    return false;
+                }
+                true
+            }
+            Some("date") => fields.count() >= 2,
+            _ => line.starts_with("//"),
+        }
+    }
+    fn parse_line(&mut self) -> Option<Frame> {
+        let mut fields = self.line.split_ascii_whitespace();
+        let first = fields.next()?;
+        if first.eq_ignore_ascii_case("base") {
+            self.base = if fields.next().is_some_and(|s| s.eq_ignore_ascii_case("dec")) {
+                10
+            } else {
+                16
+            };
+            return None;
+        }
+        let time = first.parse().ok()?;
+        let ch = fields.next()?;
+        let fd = ch == "CANFD";
+        let channel = (if fd { fields.next() } else { Some(ch) })?
+            .parse::<u16>()
+            .ok()?;
+        parse_asc(time, channel, fd, fields, self.base)
+    }
+}
+/// Strict check of the fixed fields, so that a damaged line does not become a frame.
+/// `_ASC_FRAME` in recording_reader.py is the same rule.
+fn has_frame_layout(line: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    let mut next = || fields.next().unwrap_or("");
+    let direction = |s: &str| matches!(s, "Rx" | "Tx" | "TxRq");
+    let marker = |s: &str| matches!(s, "d" | "D" | "r" | "R");
+    let bit = |s: &str| matches!(s, "0" | "1");
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let id = |s: &str| hex(s.strip_suffix(['x', 'X']).unwrap_or(s));
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let channel_number = |s: &str| number(s) && s.len() < 5;
+    let error = |s: &str| {
+        s.get(..10)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ErrorFrame"))
+    };
+    // Python reads "-0" as a number and Rust does not.
+    let signed = line.split_ascii_whitespace().any(|s| s.starts_with("-0"));
+    if signed || !is_asc_time(next()) {
+        return false;
+    }
+    let channel = next();
+    if channel != "CANFD" {
+        let a = next();
+        return channel_number(channel)
+            && (error(a) || id(a) && direction(next()) && marker(next()));
+    }
+    if !channel_number(next()) {
+        return false;
+    }
+    let (a, b) = (next(), next());
+    if !direction(a) {
+        // CANoe 7 order: ID, direction, BRS, ESI, marker.
+        return id(a)
+            && direction(b)
+            && bit(next())
+            && bit(next())
+            && marker(next())
+            && hex(next());
+    }
+    if error(b) {
+        return true;
+    }
+    // A message name can be in front of BRS and ESI.
+    let c = next();
+    id(b)
+        && (bit(c) || !c.bytes().all(|b| b.is_ascii_digit()) && bit(next()))
+        && bit(next())
+        && hex(next())
+        && number(next())
+        && !next().is_empty()
+}
+fn is_asc_time(s: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    s.split_once('.')
+        .is_some_and(|(a, b)| digits(a) && digits(b))
 }
 fn parse_asc<'a>(
     time: f64,
@@ -350,5 +494,31 @@ impl AscWriter {
     pub fn finish(mut self) -> io::Result<()> {
         writeln!(self.file, "End TriggerBlock")?;
         self.file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn skipped_lines_are_kept_only_on_request() {
+        let path = format!("target/asc-skipped-{}.asc", std::process::id());
+        let mut text = b"base hex\n 0.1 1  110 Rx d 1 ZZ\n 0.2 1  110 R9 d 1 01\n\xff\n".to_vec();
+        text.extend(vec![b'x'; 2 * MAX_LINE + 5]);
+        text.extend(b"\n 0.3 1  110 Rx d 1 02\n");
+        std::fs::write(&path, text).unwrap();
+        let open = || Asc::new(BufReader::new(File::open(&path).unwrap()));
+        let mut asc = open();
+        asc.keep_skipped();
+        let frame = asc.next().unwrap().unwrap();
+        assert_eq!((frame.time, frame.data), (0.3, vec![2]));
+        assert!(asc.next().unwrap().is_none());
+        let numbers: Vec<_> = asc.take_skipped().into_iter().map(|s| s.0).collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5]);
+        assert!(asc.take_skipped().is_empty());
+        let mut strict = open();
+        assert_eq!(strict.next().unwrap().unwrap().time, 0.2);
+        assert!(strict.next().is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

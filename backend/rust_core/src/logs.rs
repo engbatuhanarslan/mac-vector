@@ -128,8 +128,21 @@ pub struct LogReader(Reader);
 #[pymethods]
 impl LogReader {
     #[new]
-    fn new(path: &str) -> io::Result<Self> {
-        Reader::open(path).map(Self)
+    #[pyo3(signature = (path, keep_skipped=false))]
+    fn new(path: &str, keep_skipped: bool) -> io::Result<Self> {
+        let mut reader = Reader::open(path)?;
+        if let (Reader::Asc(asc), true) = (&mut reader, keep_skipped) {
+            asc.keep_skipped()
+        }
+        Ok(Self(reader))
+    }
+    /// ASC lines without a frame as (line number, text). With `keep_skipped` the end of the file is
+    /// reached when `read_batch` and this method both return nothing.
+    fn take_skipped(&mut self) -> Vec<(u64, String)> {
+        match &mut self.0 {
+            Reader::Asc(asc) => asc.take_skipped(),
+            _ => Vec::new(),
+        }
     }
     fn read_batch(&mut self, py: Python<'_>, size: usize) -> io::Result<Vec<Row>> {
         py.detach(|| {

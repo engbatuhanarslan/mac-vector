@@ -1,6 +1,6 @@
 """Strictly passive, bounded offline CAN log traffic profiler and anomaly inspector.
 
-Reads previously recorded local .asc/.blf/.csv logs via BusSessionLogger.iter_log_frames.
+Reads previously recorded local .asc/.blf/.csv logs via recording_reader.iter_recording.
 Zero side effects on live measurement, transmit scheduler, hardware, or DBC state.
 """
 
@@ -13,7 +13,8 @@ from typing import Any
 
 from ..dbc.engine import DbcEngine
 from .cycle_checks import DEFAULT_CYCLE_TOLERANCE_PCT, CycleChecker, lookup_dbc_message
-from .recorder import BusSessionLogger, is_unidentified_error
+from .recorder import is_unidentified_error
+from .recording_reader import ReadReport, iter_recording
 
 MAX_TRAFFIC_LOG_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_FRAMES = 500_000
@@ -203,7 +204,8 @@ def analyze_traffic_log(
     id_trackers: dict[tuple[str, int, bool, str], _IdAccumulator] = {}
     id_cap_hit = False
 
-    rows = BusSessionLogger.iter_log_frames(path)
+    report = ReadReport()
+    rows = iter_recording(path, report)
     try:
         for frame in rows:
             if scanned_frames >= bounded_frames:
@@ -276,6 +278,10 @@ def analyze_traffic_log(
     finally:
         rows.close()
 
+    if report.messages():
+        truncated = True
+        truncation_reasons.extend(report.messages())
+
     total_all_channels = sum(channel_counts.values())
     channels_seen = [
         {
@@ -289,7 +295,13 @@ def analyze_traffic_log(
     cycle_check = cycles.result(
         origin=min_ts,
         channels_seen=set(channel_counts),
-        unread_reason="recording_not_fully_read" if frame_limit_hit else None,
+        unread_reason=(
+            "recording_not_fully_read" if frame_limit_hit
+            else "recording_incomplete" if report.incomplete_reason is not None
+            else "lines_skipped" if report.skipped_line_count
+            else None
+        ),
+        lines_skipped=report.skipped_line_count > 0,
     )
 
     if total_frames == 0 or min_ts is None or max_ts is None:
@@ -313,6 +325,7 @@ def analyze_traffic_log(
                 "truncated": truncated,
                 "frame_limit_reached": frame_limit_hit,
                 "truncation_reason": " ".join(truncation_reasons) if truncation_reasons else None,
+                "reading": report.as_dict(),
                 "channels_seen": channels_seen,
             },
             "timeline": [],
@@ -363,7 +376,7 @@ def analyze_traffic_log(
     last_rx_ts: dict[tuple[str, int, bool, str], float] = {}
     last_dlc_seen: dict[tuple[str, int, bool, str], int] = {}
 
-    rows2 = BusSessionLogger.iter_log_frames(path)
+    rows2 = iter_recording(path, ReadReport())
     try:
         for idx, frame in enumerate(rows2):
             if idx >= scanned_frames:
@@ -560,6 +573,7 @@ def analyze_traffic_log(
             "truncated": truncated,
             "frame_limit_reached": frame_limit_hit,
             "truncation_reason": " ".join(truncation_reasons) if truncation_reasons else None,
+            "reading": report.as_dict(),
             "channels_seen": channels_seen,
         },
         "timeline": timeline,

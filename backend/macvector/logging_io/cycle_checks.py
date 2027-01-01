@@ -39,6 +39,8 @@ REASONS = {
     "seen_with_other_id": "Only another CAN ID with the same PGN was received, "
                           "and the DBC does not say that the message is J1939.",
     "channel_not_recorded": "The recording has no frames of this channel.",
+    "recording_incomplete": "The recording is cut off, so the message can be in the lost part.",
+    "lines_skipped": "Damaged lines of the recording were skipped, and the message can be in one of them.",
     "recording_not_fully_read": "Only a part of the recording was read, so the message can be in the rest.",
 }
 
@@ -240,6 +242,7 @@ class CycleChecker:
 
     def result(
         self, *, origin: float | None, channels_seen: set[str], unread_reason: str | None = None,
+        lines_skipped: bool = False,
     ) -> dict[str, Any]:
         """Build the result. ``unread_reason`` says why a message can be in a part that was not read."""
         items = [self._check_stream(s, origin) for s in self._streams.values()]
@@ -282,6 +285,8 @@ class CycleChecker:
             "note": CYCLE_TIME_NOTE,
             "dbc_loaded": bool(self._dbc_ids),
             "stream_limit_reached": self._stream_limit_reached,
+            # A frame in a skipped line leaves a gap that was not on the bus.
+            "late_uncertain": lines_skipped and counts["late"] > 0,
             "counts": counts,
             "channels": channels,
             "messages": items,

@@ -375,6 +375,16 @@ export interface TrafficChannelShare {
   share_pct: number;
 }
 
+/** What could not be read from the file. `truncated` is also true in these cases. */
+export interface RecordingReadReport {
+  /** The file is cut off or still being written. */
+  incomplete: boolean;
+  incomplete_reason: string | null;
+  /** Damaged ASC lines. Comments, headers and events do not count. */
+  skipped_line_count: number;
+  first_skipped_line: number | null;
+}
+
 export interface TrafficSummary {
   filename: string;
   channel_filter: string | null;
@@ -395,6 +405,7 @@ export interface TrafficSummary {
   /** The frame limit stopped the reading. `truncated` is also true for other limits. */
   frame_limit_reached: boolean;
   truncation_reason: string | null;
+  reading: RecordingReadReport;
   channels_seen: TrafficChannelShare[];
 }
 
@@ -458,7 +469,9 @@ export type CycleCheckReason =
   | 'sent_only'
   | 'seen_with_other_id'
   | 'channel_not_recorded'
-  | 'recording_not_fully_read';
+  | 'recording_not_fully_read'
+  | 'recording_incomplete'
+  | 'lines_skipped';
 
 /** The end of a late interval. It started `interval_ms` before `timestamp`. */
 export interface CycleCheckMoment {
@@ -503,6 +516,8 @@ export interface CycleCheck {
   dbc_loaded: boolean;
   /** Some received messages are not in the list. */
   stream_limit_reached: boolean;
+  /** Damaged lines were skipped, so a late interval can be a lost line and not a late message. */
+  late_uncertain: boolean;
   counts: Record<CycleCheckResult, number>;
   channels: { channel: string; dbc_message_count: number; dbc_messages_received: number }[];
   /** Late first (worst first), then missing, not checked and within limits. */
@@ -710,6 +725,7 @@ export interface J1939DiagnosticsSummary {
   /** The frame limit stopped the reading. `truncated` is also true for other limits. */
   frame_limit_reached: boolean;
   truncation_reason: string | null;
+  reading: RecordingReadReport;
 }
 
 export interface J1939DiagnosticsResponse {
