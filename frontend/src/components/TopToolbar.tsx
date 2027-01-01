@@ -5,6 +5,7 @@ import {
   getChannelTxCounters,
   getInterfaceShortBadge,
 } from '../utils/hardwareDiagnostics';
+import { formatShortcut } from '../utils/platformGuidance';
 
 export type WorkspaceTab =
   | 'trace'
@@ -161,9 +162,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className={`btn ${status.running ? 'btn-stop' : 'btn-start'}`}
             onClick={onToggleMeasurement}
-            title="Start or Stop CAN Bus Measurement (Cmd+R / F9)"
+            title={`Start or Stop CAN Bus Measurement (${formatShortcut('R', status.platform_capabilities, 'text')} / F9)`}
           >
-            {status.running ? '■ Stop Measurement (⌘R)' : '▶ Start Measurement (⌘R)'}
+            {status.running
+              ? `■ Stop Measurement (${formatShortcut('R', status.platform_capabilities)})`
+              : `▶ Start Measurement (${formatShortcut('R', status.platform_capabilities)})`}
           </button>
 
           <button
@@ -171,9 +174,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className="btn"
             onClick={handleOpenDbc}
-            title="Load a .dbc Database File (Cmd+O)"
+            title={`Load a .dbc Database File (${formatShortcut('O', status.platform_capabilities, 'text')})`}
           >
-            Load .dbc File (⌘O)
+            Load .dbc File ({formatShortcut('O', status.platform_capabilities)})
           </button>
           <input
             ref={fileInputRef}
@@ -202,9 +205,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className="btn"
             onClick={onClearBuffers}
-            title="Clear Trace and Graphics Signal Buffers (Cmd+K)"
+            title={`Clear Trace and Graphics Signal Buffers (${formatShortcut('K', status.platform_capabilities, 'text')})`}
           >
-            Clear Trace (⌘K)
+            Clear Trace ({formatShortcut('K', status.platform_capabilities)})
           </button>
         </div>
       </header>
@@ -216,63 +219,63 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className={`nav-tab ${activeTab === 'trace' ? 'active' : ''}`}
             onClick={() => onSelectTab('trace')}
-            title="Trace Monitor (Cmd+1)"
+            title={`Trace Monitor (${formatShortcut('1', status.platform_capabilities, 'text')})`}
           >
-            Trace Monitor <span className="kbd-hint">⌘1</span>
+            Trace Monitor <span className="kbd-hint">{formatShortcut('1', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-graphics"
             type="button"
             className={`nav-tab ${activeTab === 'graphics' ? 'active' : ''}`}
             onClick={() => onSelectTab('graphics')}
-            title="Graphics Plotter (Cmd+2)"
+            title={`Graphics Plotter (${formatShortcut('2', status.platform_capabilities, 'text')})`}
           >
-            Graphics Plotter <span className="kbd-hint">⌘2</span>
+            Graphics Plotter <span className="kbd-hint">{formatShortcut('2', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-split-trace-graphics"
             type="button"
             className={`nav-tab ${activeTab === 'split_trace_graphics' ? 'active' : ''}`}
             onClick={() => onSelectTab('split_trace_graphics')}
-            title="Split Trace and Graphics View (Cmd+3)"
+            title={`Split Trace and Graphics View (${formatShortcut('3', status.platform_capabilities, 'text')})`}
           >
-            Split: Trace + Graphics <span className="kbd-hint">⌘3</span>
+            Split: Trace + Graphics <span className="kbd-hint">{formatShortcut('3', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-dashboard"
             type="button"
             className={`nav-tab ${activeTab === 'dashboard' ? 'active' : ''}`}
             onClick={() => onSelectTab('dashboard')}
-            title="Live Signal Dashboard (Cmd+6)"
+            title={`Live Signal Dashboard (${formatShortcut('6', status.platform_capabilities, 'text')})`}
           >
-            Signal Dashboard <span className="kbd-hint">⌘6</span>
+            Signal Dashboard <span className="kbd-hint">{formatShortcut('6', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-candb"
             type="button"
             className={`nav-tab ${activeTab === 'candb' ? 'active' : ''}`}
             onClick={() => onSelectTab('candb')}
-            title="CANdb++ Studio (Cmd+4)"
+            title={`CANdb++ Studio (${formatShortcut('4', status.platform_capabilities, 'text')})`}
           >
-            CANdb++ Studio <span className="kbd-hint">⌘4</span>
+            CANdb++ Studio <span className="kbd-hint">{formatShortcut('4', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-transmit"
             type="button"
             className={`nav-tab ${activeTab === 'transmit' ? 'active' : ''}`}
             onClick={() => onSelectTab('transmit')}
-            title="Transmit and Logging (Cmd+5)"
+            title={`Transmit and Logging (${formatShortcut('5', status.platform_capabilities, 'text')})`}
           >
-            Transmit & Logging <span className="kbd-hint">⌘5</span>
+            Transmit & Logging <span className="kbd-hint">{formatShortcut('5', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-scripts"
             type="button"
             className={`nav-tab ${activeTab === 'scripts' ? 'active' : ''}`}
             onClick={() => onSelectTab('scripts')}
-            title="Python Script Editor (Cmd+7)"
+            title={`Python Script Editor (${formatShortcut('7', status.platform_capabilities, 'text')})`}
           >
-            Scripts <span className="kbd-hint">⌘7</span>
+            Scripts <span className="kbd-hint">{formatShortcut('7', status.platform_capabilities)}</span>
           </button>
           <button type="button" id="tab-vss"
             className={`nav-tab ${activeTab === 'vss' ? 'active' : ''}`}
@@ -285,9 +288,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className={`nav-tab ${activeTab === 'ets2' ? 'active' : ''}`}
             onClick={() => onSelectTab('ets2')}
-            title="ETS2 Live Telemetry (Cmd+8)"
+            title={`ETS2 Live Telemetry (${formatShortcut('8', status.platform_capabilities, 'text')})`}
           >
-            ETS2 Telemetry <span className="kbd-hint">⌘8</span>
+            ETS2 Telemetry <span className="kbd-hint">{formatShortcut('8', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-bus-config"

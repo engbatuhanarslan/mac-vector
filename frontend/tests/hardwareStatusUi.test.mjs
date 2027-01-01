@@ -190,17 +190,47 @@ test('empty hardware callout, macOS badge, placeholders, and help match driver r
   assert.equal(missingAdapter.calloutClass, 'diag-callout-warn');
   assert.equal(missingAdapter.detail, canalyst.notes);
 
-  assert.equal(getMacOsSupportBadge(gsUsb).label, 'macOS Native');
-  assert.equal(getMacOsSupportBadge(socketcan).label, 'Bridge / VM');
-  assert.equal(getMacOsSupportBadge(iscan).label, 'Not on macOS');
+  const macCaps = {
+    platform: 'macos',
+    scripts: { available: true, reason: null },
+    ets2: { available: true, reason: null },
+  };
+  const winCaps = {
+    platform: 'windows',
+    scripts: { available: false, reason: 'Scripts macOS only.' },
+    ets2: { available: false, reason: 'ETS2 macOS only.' },
+  };
+  const linuxCaps = {
+    platform: 'linux',
+    scripts: { available: false, reason: 'Scripts macOS only.' },
+    ets2: { available: false, reason: 'ETS2 macOS only.' },
+  };
 
-  assert.match(getHardwareChannelPlaceholder('gs_usb'), /0.*index/i);
-  assert.match(getHardwareChannelPlaceholder('canalystii'), /0 or 1/i);
-  assert.match(getHardwareChannelPlaceholder('iscan'), /not supported on macos/i);
-  assert.match(getHardwareChannelHelp('gs_usb'), /device index/i);
-  assert.match(getHardwareChannelHelp('canalystii'), /0 or 1/i);
-  assert.match(getHardwareChannelHelp('slcan'), /\/dev\/cu\.usbmodem/i);
-  assert.match(getHardwareChannelHelp('iscan'), /not supported on macos/i);
+  assert.equal(getMacOsSupportBadge(gsUsb, macCaps).label, 'macOS Native');
+  assert.equal(getMacOsSupportBadge(socketcan, macCaps).label, 'Bridge / VM');
+  assert.equal(getMacOsSupportBadge(iscan, macCaps).label, 'Not on macOS');
+
+  assert.equal(getMacOsSupportBadge({ ...socketcan, driver_available: true }, linuxCaps).label, 'Linux Native');
+  assert.equal(getMacOsSupportBadge({ ...socketcan, driver_available: false }, winCaps).label, 'Linux only');
+  assert.equal(getMacOsSupportBadge({ ...gsUsb, driver_available: false }, linuxCaps).label, 'Needs Driver');
+  assert.equal(getMacOsSupportBadge({ ...gsUsb, driver_available: true }, winCaps).label, 'Driver Ready');
+
+  assert.match(getHardwareChannelPlaceholder('gs_usb', macCaps), /0.*index/i);
+  assert.match(getHardwareChannelPlaceholder('canalystii', macCaps), /0 or 1/i);
+  assert.match(getHardwareChannelPlaceholder('iscan', macCaps), /not supported on macos/i);
+  assert.match(getHardwareChannelPlaceholder('pcan', macCaps), /MacCAN PCBUSB/i);
+  assert.match(getHardwareChannelPlaceholder('pcan', winCaps), /PCAN-Basic/i);
+  assert.match(getHardwareChannelPlaceholder('pcan', linuxCaps), /SocketCAN/i);
+  assert.match(getHardwareChannelPlaceholder('slcan', macCaps), /\/dev\/cu\.usbmodem/i);
+  assert.match(getHardwareChannelPlaceholder('slcan', winCaps), /COM3/i);
+  assert.match(getHardwareChannelPlaceholder('slcan', linuxCaps), /\/dev\/ttyACM0/i);
+
+  assert.match(getHardwareChannelHelp('gs_usb', macCaps), /device index/i);
+  assert.match(getHardwareChannelHelp('canalystii', macCaps), /0 or 1/i);
+  assert.match(getHardwareChannelHelp('slcan', macCaps), /\/dev\/cu\.usbmodem/i);
+  assert.match(getHardwareChannelHelp('slcan', winCaps), /COM3/i);
+  assert.match(getHardwareChannelHelp('slcan', linuxCaps), /\/dev\/ttyACM0/i);
+  assert.match(getHardwareChannelHelp('iscan', macCaps), /not supported on macos/i);
 });
 
 test('BusConfigPanel shows stored fd=true on unsupported/unloaded interface, lets user turn it off, locks while running, and avoids duplicate scan notes', async () => {
@@ -247,7 +277,16 @@ test('BusConfigPanel shows stored fd=true on unsupported/unloaded interface, let
           simulator_profile: 'none',
         },
       },
-      status: { ...baseStatus, running: false, channels: {} },
+      status: {
+        ...baseStatus,
+        running: false,
+        channels: {},
+        platform_capabilities: {
+          platform: 'macos',
+          scripts: { available: true, reason: null },
+          ets2: { available: true, reason: null },
+        },
+      },
       interfaces: sampleInterfaces,
       dbcs: [],
       onSaveChannel: noop,
@@ -290,7 +329,16 @@ test('BusConfigPanel shows stored fd=true on unsupported/unloaded interface, let
           simulator_profile: 'none',
         },
       },
-      status: { ...baseStatus, running: false, channels: {} },
+      status: {
+        ...baseStatus,
+        running: false,
+        channels: {},
+        platform_capabilities: {
+          platform: 'macos',
+          scripts: { available: true, reason: null },
+          ets2: { available: true, reason: null },
+        },
+      },
       interfaces: sampleInterfaces,
       dbcs: [],
       onSaveChannel: noop,

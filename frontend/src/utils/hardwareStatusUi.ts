@@ -1,4 +1,5 @@
-import type { HardwareInterfaceInfo } from '../types';
+import type { HardwareInterfaceInfo, PlatformCapabilities } from '../types';
+import { resolvePlatform } from './platformGuidance';
 
 export interface StreamDropNotice {
   count: number;
@@ -166,34 +167,92 @@ export interface MacOsSupportBadge {
 }
 
 /**
- * Labels macOS compatibility accurately: `socketcan` can be reached via a Linux VM/bridge,
- * whereas unsupported drivers such as `iscan` are simply not available on macOS.
+ * Labels platform compatibility accurately for the active OS.
+ * On macOS, preserves the exact "macOS Native" / "Bridge / VM" / "Not on macOS" labels.
+ * When `capabilities` is missing/unknown, returns neutral labels without assuming macOS.
  */
 export function getMacOsSupportBadge(
-  hwInfo: Pick<HardwareInterfaceInfo, 'interface' | 'macos_supported'>,
+  hwInfo: Pick<HardwareInterfaceInfo, 'interface' | 'macos_supported'> & {
+    driver_available?: boolean;
+  },
+  capabilities?: PlatformCapabilities | null,
 ): MacOsSupportBadge {
-  if (hwInfo.macos_supported) {
-    return { label: 'macOS Native', badgeClass: 'badge-emerald' };
+  const platform = resolvePlatform(capabilities);
+  if (platform === 'macos') {
+    if (hwInfo.macos_supported) {
+      return { label: 'macOS Native', badgeClass: 'badge-emerald' };
+    }
+    if (hwInfo.interface === 'socketcan') {
+      return { label: 'Bridge / VM', badgeClass: '' };
+    }
+    return { label: 'Not on macOS', badgeClass: 'badge-coral' };
+  }
+  if (platform === 'linux') {
+    if (hwInfo.interface === 'socketcan') {
+      return { label: 'Linux Native', badgeClass: 'badge-emerald' };
+    }
+    if (hwInfo.interface === 'virtual' || hwInfo.interface === 'udp_multicast') {
+      return { label: 'Supported', badgeClass: 'badge-emerald' };
+    }
+    return hwInfo.driver_available
+      ? { label: 'Driver Ready', badgeClass: 'badge-emerald' }
+      : { label: 'Needs Driver', badgeClass: 'badge-amber' };
+  }
+  if (platform === 'windows') {
+    if (hwInfo.interface === 'socketcan') {
+      return { label: 'Linux only', badgeClass: 'badge-coral' };
+    }
+    if (hwInfo.interface === 'virtual' || hwInfo.interface === 'udp_multicast') {
+      return { label: 'Supported', badgeClass: 'badge-emerald' };
+    }
+    return hwInfo.driver_available
+      ? { label: 'Driver Ready', badgeClass: 'badge-emerald' }
+      : { label: 'Needs Driver', badgeClass: 'badge-amber' };
   }
   if (hwInfo.interface === 'socketcan') {
-    return { label: 'Bridge / VM', badgeClass: '' };
+    return { label: 'Linux / VM', badgeClass: '' };
   }
-  return { label: 'Not on macOS', badgeClass: 'badge-coral' };
+  if (hwInfo.interface === 'virtual' || hwInfo.interface === 'udp_multicast') {
+    return { label: 'Supported', badgeClass: 'badge-emerald' };
+  }
+  if (hwInfo.driver_available === false) {
+    return { label: 'Needs Driver', badgeClass: 'badge-amber' };
+  }
+  return { label: 'Supported', badgeClass: 'badge-emerald' };
 }
 
 /**
  * Short help hint describing the exact identifier format accepted by each driver.
  */
-export function getHardwareChannelHelp(interfaceName: string): string | null {
+export function getHardwareChannelHelp(
+  interfaceName: string,
+  capabilities?: PlatformCapabilities | null,
+): string | null {
+  const platform = resolvePlatform(capabilities);
   switch (interfaceName) {
     case 'gs_usb':
       return 'Enter a USB device index (for example 0 for the first adapter).';
     case 'canalystii':
       return 'Enter CAN channel 0 or 1 (multi-device selection is not supported; device 0 only).';
     case 'slcan':
-      return 'Enter the USB-serial device path (for example /dev/cu.usbmodemCAN0).';
+      if (platform === 'macos') {
+        return 'Enter the USB-serial device path (for example /dev/cu.usbmodemCAN0).';
+      }
+      if (platform === 'windows') {
+        return 'Enter the USB-serial COM port (for example COM3).';
+      }
+      if (platform === 'linux') {
+        return 'Enter the USB-serial device path (for example /dev/ttyACM0 or /dev/ttyUSB0).';
+      }
+      return 'Enter the USB-serial device path or COM port reported by your OS.';
     case 'iscan':
-      return 'Thorsis isCAN (iscandrv) is Windows/Linux only and is not supported on macOS.';
+      if (platform === 'macos') {
+        return 'Thorsis isCAN (iscandrv) is Windows/Linux only and is not supported on macOS.';
+      }
+      if (platform === 'windows' || platform === 'linux') {
+        return 'Requires the vendor iscandrv library for Thorsis isCAN.';
+      }
+      return 'Thorsis isCAN (iscandrv) is available on Windows and Linux only.';
     default:
       return null;
   }

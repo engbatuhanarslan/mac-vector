@@ -22,6 +22,11 @@ import {
   getMacOsSupportBadge,
   normalizeFdForInterfaceSwitch,
 } from '../utils/hardwareStatusUi';
+import {
+  getPlatformDisplayName,
+  getPlatformSupportColumnHeader,
+  resolvePlatform,
+} from '../utils/platformGuidance';
 
 interface BusConfigPanelProps {
   channels: Record<string, ChannelConfig>;
@@ -280,12 +285,18 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
     }
   };
 
+  const caps = status.platform_capabilities;
+  const platform = resolvePlatform(caps);
+  const platformName = getPlatformDisplayName(caps);
+
   const handleRescanHardware = async () => {
     setRescanning(true);
     try {
       await onRefreshHardware();
       setFeedback({
-        text: 'Rescanned macOS python-can drivers and detected adapter channels.',
+        text: platformName
+          ? `Rescanned ${platformName} python-can drivers and detected adapter channels.`
+          : 'Rescanned python-can drivers and detected adapter channels.',
         kind: 'ok',
       });
     } catch (err) {
@@ -331,7 +342,9 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
       <div className="panel-header">
         <div className="panel-title-group">
           <h2 className="panel-title">Bus & Hardware Configuration Manager</h2>
-          <span className="badge badge-sky">macOS python-can Drivers</span>
+          <span className="badge badge-sky">
+            {platformName ? `${platformName} python-can Drivers` : 'python-can Drivers'}
+          </span>
           {activePhysicalChannels.length > 0 ? (
             <span className="badge badge-teal">
               {activePhysicalChannels.length} Physical Bus Configured
@@ -458,7 +471,13 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                 </span>
                 {!!openPcan.length && <span className="badge badge-emerald">Open: {openPcan.join(', ')}</span>}
                 <span className={`badge ${pcanInfo.driver_available ? 'badge-emerald' : 'badge-coral'}`}>
-                  {pcanInfo.driver_available ? 'PCBUSB Driver Library Loaded' : 'PCBUSB Unavailable'}
+                  {platform === 'macos'
+                    ? pcanInfo.driver_available
+                      ? 'PCBUSB Driver Library Loaded'
+                      : 'PCBUSB Unavailable'
+                    : pcanInfo.driver_available
+                    ? 'PCAN Driver Library Loaded'
+                    : 'PCAN Driver Unavailable'}
                 </span>
                 <span
                   className={`badge ${
@@ -472,7 +491,9 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
               </div>
               <div>
                 {!pcanInfo.driver_available
-                  ? 'USB detection alone is insufficient. Install or repair MacCAN PCBUSB, then rescan.'
+                  ? platform === 'macos'
+                    ? 'USB detection alone is insufficient. Install or repair MacCAN PCBUSB, then rescan.'
+                    : pcanInfo.notes || 'PCAN driver library is unavailable. Install the required PCAN driver and rescan.'
                   : !openPcan.length && pcanInfo.detected_channels.length === 0
                   ? pcanInfo.notes
                   : 'Select a channel and verify its bitrate before starting measurement. Check Rx for incoming frames.'}
@@ -614,7 +635,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
               running: status.running,
               isPhysical,
             });
-            const channelHelp = getHardwareChannelHelp(cfg.interface);
+            const channelHelp = getHardwareChannelHelp(cfg.interface, caps);
             const emptyHwCallout =
               selectedHw &&
               selectedHw.driver_available &&
@@ -734,7 +755,12 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                 {selectedHw && !selectedHw.driver_available && st?.status !== 'error' && (
                   <div className="diag-callout diag-callout-error" role="status">
                     <strong>Driver Unavailable for {selectedHw.interface}:</strong>
-                    <span>{selectedHw.notes || 'Required native driver library is not installed on this Mac.'}</span>
+                    <span>
+                      {selectedHw.notes ||
+                        (platform === 'macos'
+                          ? 'Required native driver library is not installed on this Mac.'
+                          : 'Required native driver library is not installed on this system.')}
+                    </span>
                   </div>
                 )}
 
@@ -811,7 +837,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                         style={{ flex: 1 }}
                         disabled={savingId === cfg.id || (status.running && isPhysical)}
                         list={`list-hw-${cfg.id}`}
-                        placeholder={getHardwareChannelPlaceholder(cfg.interface)}
+                        placeholder={getHardwareChannelPlaceholder(cfg.interface, caps)}
                         value={draftValue}
                         onChange={(e) =>
                           setHwDrafts((prev) => ({ ...prev, [cfg.id]: e.target.value }))
@@ -1129,7 +1155,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                 <th>Interface</th>
                 <th>Bus Type</th>
                 <th>Adapter Family</th>
-                <th>macOS Native</th>
+                <th>{getPlatformSupportColumnHeader(caps)}</th>
                 <th>Driver Library</th>
                 <th>Detected Channels</th>
                 <th>Diagnostic Notes</th>
@@ -1140,7 +1166,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                 const isVirtual = hw.interface === 'virtual';
                 const isBridge = hw.interface === 'udp_multicast';
                 const hasDetected = hw.detected_channels.length > 0;
-                const macosBadge = getMacOsSupportBadge(hw);
+                const macosBadge = getMacOsSupportBadge(hw, caps);
 
                 return (
                   <tr key={hw.interface}>

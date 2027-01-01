@@ -2449,7 +2449,11 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === 'scripts' && (
-          <ScriptEditorPanel draft={scriptDraft} onChangeDraft={setScriptDraft} />
+          <ScriptEditorPanel
+            draft={scriptDraft}
+            onChangeDraft={setScriptDraft}
+            platformCapabilities={status.platform_capabilities}
+          />
         )}
 
         {activeTab === 'statistics' && (
@@ -2461,7 +2465,12 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'ets2' && <Ets2TelemetryPanel isVisible />}
+        {activeTab === 'ets2' && (
+          <Ets2TelemetryPanel
+            isVisible
+            platformCapabilities={status.platform_capabilities}
+          />
+        )}
 
         {hasVisitedRecordingReview && (
           <div

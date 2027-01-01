@@ -18,6 +18,7 @@ import {
   isPhysicalHardwareInterface,
   summarizeChannelConnection,
 } from '../utils/hardwareDiagnostics';
+import { formatShortcut } from '../utils/platformGuidance';
 import {
   buildDefaultSignalValuesForMessage,
   buildRowPhysicalConfirmToken,
@@ -1479,7 +1480,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                   <strong>No DBC Database Loaded for Signals Mode:</strong>
                   <span>
                     DBC Signals Mode never falls back to raw frames. Load a <code>.dbc</code> file in{' '}
-                    <strong>Bus &amp; Hardware Config</strong> (or <code>⌘O</code>), or switch to{' '}
+                    <strong>Bus &amp; Hardware Config</strong> (or <code>{formatShortcut('O', status.platform_capabilities)}</code>), or switch to{' '}
                     <strong>Raw Hex Mode</strong> above.
                   </span>
                 </div>

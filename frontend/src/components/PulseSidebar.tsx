@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { EngineStatusSnapshot } from '../types';
+import { formatShortcut } from '../utils/platformGuidance';
 import type { PulseTheme } from '../utils/pulseTheme';
 import {
   DEFAULT_GRAPHICS_VIEW_PREFIX,
@@ -178,12 +179,16 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
     ? 'is-live'
     : '';
 
+  const caps = status.platform_capabilities;
+  const kbd = (key: string) => formatShortcut(key, caps, 'symbol');
+  const kbdText = (key: string) => formatShortcut(key, caps, 'text');
+
   const navItems: NavEntry[] = [
     {
       id: 'trace',
       domId: 'tab-trace',
       label: 'Trace Monitor',
-      shortcut: '⌘1',
+      shortcut: kbd('1'),
       icon: <IconList size={15} />,
       badge: errorFrameCount > 0 ? errorFrameCount : undefined,
       badgeTone: 'alert',
@@ -192,7 +197,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       id: 'graphics',
       domId: 'tab-graphics',
       label: 'Graphics Plotter',
-      shortcut: '⌘2',
+      shortcut: kbd('2'),
       icon: <IconActivity size={15} />,
       badge:
         activeLimitAlertCount > 0
@@ -206,21 +211,21 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       id: 'split_trace_graphics',
       domId: 'tab-split-trace-graphics',
       label: 'Split: Trace + Graphics',
-      shortcut: '⌘3',
+      shortcut: kbd('3'),
       icon: <IconColumns size={15} />,
     },
     {
       id: 'dashboard',
       domId: 'tab-dashboard',
       label: 'Signal Dashboard',
-      shortcut: '⌘6',
+      shortcut: kbd('6'),
       icon: <IconLayoutGrid size={15} />,
     },
     {
       id: 'candb',
       domId: 'tab-candb',
       label: 'CANdb++ Studio',
-      shortcut: '⌘4',
+      shortcut: kbd('4'),
       icon: <IconDatabase size={15} />,
       badge: dbcCount > 0 ? dbcCount : undefined,
     },
@@ -234,21 +239,21 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       id: 'transmit',
       domId: 'tab-transmit',
       label: 'Transmit & Logging',
-      shortcut: '⌘5',
+      shortcut: kbd('5'),
       icon: <IconSend size={15} />,
     },
     {
       id: 'recording_review',
       domId: 'tab-recording-review',
       label: 'Recording Review',
-      shortcut: '⌘9',
+      shortcut: kbd('9'),
       icon: <IconSearch size={15} />,
     },
     {
       id: 'scripts',
       domId: 'tab-scripts',
       label: 'Scripts',
-      shortcut: '⌘7',
+      shortcut: kbd('7'),
       icon: <IconCode size={15} />,
     },
     {
@@ -263,7 +268,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
       id: 'ets2',
       domId: 'tab-ets2',
       label: 'ETS2 Telemetry',
-      shortcut: '⌘8',
+      shortcut: kbd('8'),
       icon: <IconGauge size={15} />,
     },
     {
@@ -540,8 +545,8 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
             onClick={onToggleMeasurement}
             title={
               status.running
-                ? 'Stop Measurement (Cmd+R / F9)'
-                : 'Start Measurement (Cmd+R / F9)'
+                ? `Stop Measurement (${kbdText('R')} / F9)`
+                : `Start Measurement (${kbdText('R')} / F9)`
             }
           >
             <span className="pulse-nav-icon">
@@ -552,7 +557,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
                 <span className="pulse-nav-label">
                   {status.running ? 'Stop Measurement' : 'Start Measurement'}
                 </span>
-                <span className="pulse-nav-kbd">⌘R</span>
+                <span className="pulse-nav-kbd">{kbd('R')}</span>
               </>
             )}
           </button>
@@ -562,7 +567,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
             type="button"
             className="pulse-nav-item"
             onClick={onOpenDbc}
-            title="Load a .dbc Database File (Cmd+O)"
+            title={`Load a .dbc Database File (${kbdText('O')})`}
           >
             <span className="pulse-nav-icon">
               <IconDatabase size={15} />
@@ -570,7 +575,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
             {!collapsed && (
               <>
                 <span className="pulse-nav-label">Load DBC</span>
-                <span className="pulse-nav-kbd">⌘O</span>
+                <span className="pulse-nav-kbd">{kbd('O')}</span>
               </>
             )}
           </button>
@@ -580,7 +585,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
             type="button"
             className="pulse-nav-item"
             onClick={onClearBuffers}
-            title="Clear Trace and Graphics Signal Buffers (Cmd+K)"
+            title={`Clear Trace and Graphics Signal Buffers (${kbdText('K')})`}
           >
             <span className="pulse-nav-icon">
               <IconTrash size={15} />
@@ -588,7 +593,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
             {!collapsed && (
               <>
                 <span className="pulse-nav-label">Clear Trace</span>
-                <span className="pulse-nav-kbd">⌘K</span>
+                <span className="pulse-nav-kbd">{kbd('K')}</span>
               </>
             )}
           </button>

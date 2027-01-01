@@ -1,5 +1,10 @@
 import React from 'react';
 import type { EngineStatusSnapshot } from '../types';
+import {
+  formatShortcut,
+  getFeatureAvailability,
+  resolvePlatform,
+} from '../utils/platformGuidance';
 import { GRAPHICS_TIME_SPAN_OPTIONS } from './graphicsConfig';
 import type { WorkspaceTab } from './TopToolbar';
 import {
@@ -56,7 +61,7 @@ const VIEW_META: Record<WorkspaceTab, { title: string; subtitle: string }> = {
   },
   ets2: {
     title: 'ETS2 Telemetry',
-    subtitle: 'Read-only live speed & engine RPM via local Unix socket',
+    subtitle: 'Read-only live speed & engine RPM telemetry',
   },
   bus_config: {
     title: 'Bus & Hardware Config',
@@ -101,7 +106,21 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
   railCollapsed,
   onToggleRail,
 }) => {
+  const caps = status.platform_capabilities;
+  const platform = resolvePlatform(caps);
+  const scriptsAvail = getFeatureAvailability(caps, 'scripts');
+  const ets2Avail = getFeatureAvailability(caps, 'ets2');
   const meta = VIEW_META[activeTab];
+  const subtitle =
+    activeTab === 'ets2'
+      ? !ets2Avail.available && ets2Avail.reason
+        ? ets2Avail.reason
+        : platform === 'macos'
+        ? 'Read-only live speed & engine RPM via local Unix socket'
+        : meta.subtitle
+      : activeTab === 'scripts' && !scriptsAvail.available && scriptsAvail.reason
+      ? scriptsAvail.reason
+      : meta.subtitle;
   const showTimeSpan =
     activeTab === 'graphics' || activeTab === 'split_trace_graphics';
   const totalAlerts = activeLimitAlertCount + timingAlertCount;
@@ -122,7 +141,7 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
               </span>
             )}
           </div>
-          <p className="pulse-header-subtitle">{meta.subtitle}</p>
+          <p className="pulse-header-subtitle">{subtitle}</p>
         </div>
       </div>
 
@@ -187,7 +206,7 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
             type="button"
             className="btn pulse-header-chip"
             onClick={onClearBuffers}
-            title="Clear Trace and Graphics Signal Buffers (Cmd+K)"
+            title={`Clear Trace and Graphics Signal Buffers (${formatShortcut('K', caps, 'text')})`}
           >
             <IconRefresh size={14} />
             <span>Clear</span>
@@ -235,7 +254,7 @@ export const PulseHeader: React.FC<PulseHeaderProps> = ({
           type="button"
           className={`btn pulse-primary-cta ${status.running ? 'btn-stop' : 'btn-start'}`}
           onClick={onToggleMeasurement}
-          title="Start or Stop CAN Bus Measurement (Cmd+R / F9)"
+          title={`Start or Stop CAN Bus Measurement (${formatShortcut('R', caps, 'text')} / F9)`}
         >
           {status.running ? <IconStop size={13} /> : <IconPlay size={13} />}
           <span>{status.running ? 'Stop' : 'Start'}</span>

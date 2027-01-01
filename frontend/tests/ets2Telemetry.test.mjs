@@ -372,7 +372,17 @@ test('PulseSidebar and PulseHeader render #tab-ets2 and ETS2 Telemetry metadata'
       onToggleCollapsed: () => {},
       theme: 'dark',
       onToggleTheme: () => {},
-      status: { running: false, recording: false, replaying: false, channels: {} },
+      status: {
+        running: false,
+        recording: false,
+        replaying: false,
+        channels: {},
+        platform_capabilities: {
+          platform: 'macos',
+          scripts: { available: true, reason: null },
+          ets2: { available: true, reason: null },
+        },
+      },
       activeTab: 'ets2',
       onSelectTab: () => {},
       onToggleMeasurement: () => {},
@@ -396,7 +406,17 @@ test('PulseSidebar and PulseHeader render #tab-ets2 and ETS2 Telemetry metadata'
   const headerHtml = renderToStaticMarkup(
     React.createElement(PulseHeader, {
       activeTab: 'ets2',
-      status: { running: false, recording: false, replaying: false, channels: {} },
+      status: {
+        running: false,
+        recording: false,
+        replaying: false,
+        channels: {},
+        platform_capabilities: {
+          platform: 'macos',
+          scripts: { available: true, reason: null },
+          ets2: { available: true, reason: null },
+        },
+      },
       onToggleMeasurement: () => {},
       onClearBuffers: () => {},
       graphicsWindowSec: 15,
@@ -412,4 +432,24 @@ test('PulseSidebar and PulseHeader render #tab-ets2 and ETS2 Telemetry metadata'
   );
   assert.match(headerHtml, /ETS2 Telemetry/);
   assert.match(headerHtml, /local Unix socket/);
+});
+
+test('Ets2TelemetryPanel SSR: disables Start Receiver and shows backend reason when unavailable', async () => {
+  const { Ets2TelemetryPanel } = await loadTsModule('src/components/Ets2TelemetryPanel.tsx');
+  const reason = 'ETS2 live telemetry is available on macOS only until a Windows transport is added.';
+  const html = renderToStaticMarkup(
+    React.createElement(Ets2TelemetryPanel, {
+      isVisible: true,
+      platformCapabilities: {
+        platform: 'windows',
+        scripts: { available: false, reason: 'Scripts unavailable.' },
+        ets2: { available: false, reason },
+      },
+    })
+  );
+
+  assert.match(html, /id="ets2-platform-unavailable-notice"/);
+  assert.ok(html.includes(reason));
+  assert.match(html, /id="btn-ets2-start"[^>]*disabled=""/);
+  assert.doesNotMatch(html, /Unix socket/i);
 });
