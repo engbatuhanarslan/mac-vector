@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -275,7 +276,7 @@ test('BusConfigPanel shows per-OS labels and backend notes without Mac-only text
 test('App data path: fetches platform_capabilities from /api/health and preserves it across bare status updates', async () => {
   const appPath = process.env.MACVECTOR_TEST_APP_PATH
     ? path.resolve(process.env.MACVECTOR_TEST_APP_PATH)
-    : path.resolve('src/App.tsx');
+    : fileURLToPath(new URL('../src/App.tsx', import.meta.url));
   const appSource = fs.readFileSync(appPath, 'utf8');
 
   assert.match(appSource, /api\.getHealth\(\)/, 'App.tsx must call api.getHealth() to load platform_capabilities');
