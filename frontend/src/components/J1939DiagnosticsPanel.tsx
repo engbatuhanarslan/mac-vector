@@ -4,6 +4,7 @@ import type { ChannelConfig, J1939DiagnosticsResponse, LogFileMetadata } from '.
 import {
   buildJ1939Notices,
   buildTimelineLanes,
+  describeDm1Total,
   describeDtc,
   describeFaultIdentity,
   describeFaultState,
@@ -14,9 +15,11 @@ import {
   describeUnitIdentity,
   formatDtc,
   formatJ1939Time,
+  plural,
   unitKey,
   type J1939Identity,
 } from '../utils/j1939Diagnostics';
+import { describeReadScope } from '../utils/logReadScope';
 import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
 import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
 import { AnalysisScopeInfo } from './AnalysisScopeInfo';
@@ -128,8 +131,10 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
   const summary = result?.summary;
   const units = result?.control_units ?? [];
   const unitName = units.find((u) => unitKey(u) === selectedUnit);
+  const shownUnits = units.filter(inUnit);
   const scope = unitName ? ` · ${unitName.channel} ${unitName.sa_hex}` : '';
   const dm1Faults = (result?.faults ?? []).filter((f) => f.dm_type === 'DM1');
+  const dm1Total = useMemo(() => (result ? describeDm1Total(result) : null), [result]);
   const clearedCount = dm1Faults.filter((f) => f.state === 'cleared').length;
 
   /** A log time. It opens that moment in Recording Review when the owner supports it. */
@@ -276,12 +281,10 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
               <span className="pulse-kpi-label">DM1 Faults</span>
               <div className="pulse-kpi-value-row">
                 <span className="pulse-kpi-value">
-                  {summary.valid_dm1_message_count || dm1Faults.length ? dm1Faults.length : '—'}
+                  {dm1Total ?? '—'}
                 </span>
                 <span className="text-muted-xs mono">
-                  {summary.valid_dm1_message_count || dm1Faults.length
-                    ? `${clearedCount} seen to clear`
-                    : 'not known'}
+                  {dm1Total === null ? 'not known' : `${clearedCount} seen to clear`}
                 </span>
               </div>
             </div>
@@ -353,7 +356,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                           </button>{' '}
                           <span className="text-muted-xs">{u.channel}</span>
                         </td>
-                        <IdentityCell identity={describeUnitIdentity(u)}>
+                        <IdentityCell identity={describeUnitIdentity(u, summary)}>
                           <div className="j1939-badges">
                             {u.has_address_conflict && (
                               <span className="badge badge-coral">Address conflict</span>
@@ -364,6 +367,14 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                             )}
                             {u.incomplete_transfers > 0 && (
                               <span className="badge badge-amber">{u.incomplete_transfers} incomplete</span>
+                            )}
+                            {u.data_packets_without_transfer > 0 && (
+                              <span
+                                className="badge badge-amber"
+                                title="Data packets that belong to no open multi-packet message"
+                              >
+                                {plural(u.data_packets_without_transfer, 'stray packet')}
+                              </span>
                             )}
                           </div>
                         </IdentityCell>
@@ -398,7 +409,9 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
             <div className="stats-scroll" tabIndex={0} role="region" aria-label="Fault table">
               {faults.length === 0 ? (
                 <p>
-                  No faults listed{selectedUnit ? ' for this control unit' : ''} in “{summary.filename}”.
+                  No faults listed{selectedUnit ? ' for this control unit' : ''} {describeReadScope(summary)}.
+                  {shownUnits.some((u) => u.dm1_faults_left_out || u.dm2_faults_left_out) &&
+                    ' Faults were reported, but the fault limit was reached.'}
                 </p>
               ) : (
                 <table id="j1939-faults" aria-label="Faults">
@@ -442,7 +455,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                           <td>
                             {f.sa_hex} <span className="text-muted-xs">{f.channel}</span>
                           </td>
-                          <IdentityCell identity={describeFaultIdentity(f, units)} />
+                          <IdentityCell identity={describeFaultIdentity(f, units, summary)} />
                           <td>{moment(f.first_rel_s, f.first_seen, `first occurrence of ${label}`)}</td>
                           <td>
                             {state.label}{' '}
@@ -525,8 +538,8 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
             <div className="stats-scroll" tabIndex={0} role="region" aria-label="Timeline table">
               {timeline.length === 0 ? (
                 <p>
-                  No fault or address claim events{selectedUnit ? ' for this control unit' : ''} in “
-                  {summary.filename}”.
+                  No fault or address claim events listed{selectedUnit ? ' for this control unit' : ''}{' '}
+                  {describeReadScope(summary)}.
                 </p>
               ) : (
                 <table id="j1939-timeline" aria-label="Timeline">
