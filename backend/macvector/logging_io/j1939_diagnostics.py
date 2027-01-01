@@ -21,6 +21,8 @@ DEFAULT_MAX_FRAMES = 500_000
 HARD_MAX_FRAMES = 2_000_000
 DEFAULT_MAX_TIMELINE_EVENTS = 1_000
 HARD_MAX_TIMELINE_EVENTS = 5_000
+DEFAULT_MAX_FAULTS = 2_000
+HARD_MAX_FAULTS = 10_000
 MAX_MALFORMED_MESSAGES = 500
 MAX_OCCURRENCE_CHANGES_PER_FAULT = 128
 MAX_NAME_HISTORY_PER_UNIT = 64
@@ -99,7 +101,8 @@ def decode_dm_payload(payload: bytes) -> tuple[dict[str, str] | None, list[Decod
     - Remaining bytes are 4-byte fault entries.
     - All-zero 4-byte entries mean "no fault".
     - Trailing 0xFF bytes are ignored only when all remaining bytes are 0xFF.
-    - Incomplete non-0xFF trailing bytes are reported as malformed without guessing.
+    - Incomplete non-0xFF trailing bytes are reported as malformed without guessing,
+      while complete preceding 4-byte fault entries are preserved.
     """
     if len(payload) < 2:
         return None, [], f"Payload too short ({len(payload)} bytes; expected at least 2 for lamps)."
@@ -202,12 +205,23 @@ class _UnitState:
     last_seen: float
     frame_count: int = 0
     dm1_count: int = 0
+    valid_dm1_count: int = 0
     dm2_count: int = 0
+    valid_dm2_count: int = 0
     incomplete_transfers: int = 0
     malformed_messages: int = 0
+    cannot_claim: bool = False
+    has_address_conflict: bool = False
     current_name: dict[str, Any] | None = None
+    active_holder_name_hex: str | None = None
+    # Separates periods without a known holder, so unknown senders are never mixed.
+    unknown_period: int = 0
     name_history: list[_NameClaimEntry] = field(default_factory=list)
-    seen_names: set[str] = field(default_factory=set)
+
+    @property
+    def device_key(self) -> str:
+        """Identity used to keep faults per device: the holder's NAME or the unknown period."""
+        return self.active_holder_name_hex or f"unknown#{self.unknown_period}"
 
     def record_frame(self, ts: float) -> None:
         self.frame_count += 1
@@ -221,6 +235,7 @@ class _UnitState:
 class _FaultAggregate:
     channel: str
     sa: int
+    device_name_hex: str | None
     dm_type: str  # "DM1" | "DM2"
     spn: int | None
     spn_name: str | None
@@ -262,6 +277,7 @@ def analyze_j1939_log(
     channel: str | None = None,
     max_frames: int = DEFAULT_MAX_FRAMES,
     max_timeline_events: int = DEFAULT_MAX_TIMELINE_EVENTS,
+    max_faults: int = DEFAULT_MAX_FAULTS,
     channel_dbc_ids: dict[str, list[str]] | None = None,
     dbc_engine: DbcEngine | None = None,
 ) -> dict[str, Any]:
@@ -269,6 +285,7 @@ def analyze_j1939_log(
     channel_filter = channel.strip() if isinstance(channel, str) and channel.strip() else None
     bounded_frames = max(1, min(int(max_frames), HARD_MAX_FRAMES))
     bounded_timeline = max(1, min(int(max_timeline_events), HARD_MAX_TIMELINE_EVENTS))
+    bounded_faults = max(1, min(int(max_faults), HARD_MAX_FAULTS))
 
     if path.stat().st_size > MAX_J1939_LOG_FILE_BYTES:
         raise ValueError(
@@ -282,14 +299,24 @@ def analyze_j1939_log(
     active_tp: dict[tuple[str, int, int], tuple[float, int]] = {}
 
     units: dict[tuple[str, int], _UnitState] = {}
-    # Per-channel tracking of last SA claimed by a given NAME hex (for address change detection)
-    name_last_sa: dict[tuple[str, str], int] = {}
-    faults: dict[tuple[str, int, str, tuple[Any, ...]], _FaultAggregate] = {}
-    open_dm1: dict[tuple[str, int, tuple[Any, ...]], _OpenDm1Interval] = {}
+    # Each NAME's latest claimed SA per channel (None after cannot-claim).
+    name_current_sa: dict[tuple[str, str], int | None] = {}
+    # NAMEs whose latest claim is this (channel, SA).
+    claimants: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+    # Faults keyed by (channel, sa, device_key, dm_type, fault_key) so they stay per device.
+    faults: dict[tuple[str, int, str, str, tuple[Any, ...]], _FaultAggregate] = {}
+    # Per (channel, sa, device_key): open DM1 intervals, and DM1 faults not yet cleared.
+    # A closed interval can belong to an uncleared fault (the device lost and regained its SA).
+    open_dm1: dict[tuple[str, int, str], dict[tuple[Any, ...], _OpenDm1Interval]] = {}
+    uncleared_dm1: dict[tuple[str, int, str], dict[tuple[Any, ...], _FaultAggregate]] = {}
     raw_timeline: list[dict[str, Any]] = []
     malformed_messages: list[dict[str, Any]] = []
+
     timeline_cap_hit = False
     malformed_cap_hit = False
+    fault_cap_hit = False
+    name_history_cap_hit = False
+    occurrence_changes_cap_hit = False
 
     scanned_frames = 0
     total_frames = 0
@@ -298,7 +325,9 @@ def analyze_j1939_log(
     error_frames = 0
     remote_frames = 0
     dm1_message_count = 0
+    valid_dm1_message_count = 0
     dm2_message_count = 0
+    valid_dm2_message_count = 0
     acl_message_count = 0
     min_ts: float | None = None
     max_ts: float | None = None
@@ -316,8 +345,6 @@ def analyze_j1939_log(
 
     def add_timeline_event(event: dict[str, Any]) -> None:
         nonlocal timeline_cap_hit
-        # Keep a modest buffer above bounded_timeline so chronological sorting can pick
-        # the earliest events cleanly without unbounded memory growth.
         if len(raw_timeline) >= HARD_MAX_TIMELINE_EVENTS * 2:
             timeline_cap_hit = True
             return
@@ -350,6 +377,121 @@ def analyze_j1939_log(
             "reason": reason,
         })
 
+    def add_fault_interval(interval: _OpenDm1Interval, cleared_at: float | None) -> None:
+        add_timeline_event({
+            "kind": "fault_interval",
+            "channel": interval.channel,
+            "source_address": interval.sa,
+            "sa_hex": f"0x{interval.sa:02X}",
+            "dm_type": "DM1",
+            "spn": interval.spn,
+            "spn_name": interval.spn_name,
+            "spn_ambiguous": interval.spn_ambiguous,
+            "fmi": interval.fmi,
+            "raw_dtc_hex": interval.raw_dtc_hex,
+            "start_time": interval.start_time,
+            "end_time": cleared_at,
+            "last_seen": interval.last_seen,
+            "state": "last_seen" if cleared_at is None else "cleared",
+            "message_count": interval.message_count,
+            "occurrence_count": interval.occurrence_count,
+            "first_seen_name_hex": interval.first_seen_name_hex,
+        })
+
+    def close_open_dm1(ch: str, unit: _UnitState) -> None:
+        """End the current device's DM1 intervals as last_seen (not cleared)."""
+        for interval in open_dm1.pop((ch, unit.sa, unit.device_key), {}).values():
+            add_fault_interval(interval, None)
+
+    def add_occurrence_change(agg: _FaultAggregate, change: dict[str, Any]) -> None:
+        nonlocal occurrence_changes_cap_hit
+        if len(agg.occurrence_changes) < MAX_OCCURRENCE_CHANGES_PER_FAULT:
+            agg.occurrence_changes.append(change)
+        else:
+            occurrence_changes_cap_hit = True
+
+    def bind_unknown_device(ch: str, unit: _UnitState, name_hex: str) -> None:
+        """Give faults of the current unknown sender to the NAME that now claims the SA.
+
+        first_seen_name stays None for faults first seen before the claim.
+        """
+        old_dev = (ch, unit.sa, unit.device_key)
+        new_dev = (ch, unit.sa, name_hex)
+        for old_key in [k for k in faults if k[:3] == old_dev]:
+            agg = faults.pop(old_key)
+            agg.device_name_hex = name_hex
+            new_key = (*new_dev, old_key[3], old_key[4])
+            known = faults.get(new_key)
+            if known is None:
+                faults[new_key] = agg
+            else:
+                # The NAME held this SA before: continue its earlier fault record.
+                known.last_seen = agg.last_seen
+                known.message_count += agg.message_count
+                known.lamps = agg.lamps
+                known.raw_dtc_hex = agg.raw_dtc_hex
+                known.state = agg.state
+                known.cleared_at = agg.cleared_at
+                for change in agg.occurrence_changes:
+                    previous = known.occurrence_changes[-1:]
+                    if (
+                        not previous
+                        or previous[0]["occurrence_count"] != change["occurrence_count"]
+                    ):
+                        add_occurrence_change(known, change)
+                known.occurrence_count = agg.occurrence_count
+                agg = known
+            if agg.dm_type == "DM1":
+                uncleared_dm1.get(old_dev, {}).pop(old_key[4], None)
+                uncleared = uncleared_dm1.setdefault(new_dev, {})
+                if agg.state == "cleared":
+                    uncleared.pop(old_key[4], None)
+                else:
+                    uncleared[old_key[4]] = agg
+        intervals = open_dm1.pop(old_dev, None)
+        if intervals:
+            open_dm1.setdefault(new_dev, {}).update(intervals)
+
+    def release_address(ch: str, name_hex: str) -> None:
+        """Release the SA a NAME claimed before it moved or sent cannot-claim."""
+        prev_sa = name_current_sa.get((ch, name_hex))
+        if prev_sa is None:
+            return
+        remaining = claimants.get((ch, prev_sa), {})
+        remaining.pop(name_hex, None)
+        prev_unit = units.get((ch, prev_sa))
+        if prev_unit is None or prev_unit.active_holder_name_hex != name_hex:
+            return
+        close_open_dm1(ch, prev_unit)
+        if len(remaining) == 1:
+            # The other party of a conflict still claims this SA, so it holds it again.
+            prev_unit.active_holder_name_hex, prev_unit.current_name = next(
+                iter(remaining.items())
+            )
+        else:
+            prev_unit.active_holder_name_hex = None
+            prev_unit.current_name = None
+            prev_unit.unknown_period += 1
+
+    def record_name(unit: _UnitState, decoded: dict[str, Any], ts: float) -> None:
+        nonlocal name_history_cap_hit
+        last = unit.name_history[-1] if unit.name_history else None
+        if last is not None and last.name_info["name_hex"] == decoded["name_hex"]:
+            last.last_seen = ts
+            last.claim_count += 1
+        elif len(unit.name_history) < MAX_NAME_HISTORY_PER_UNIT:
+            unit.name_history.append(
+                _NameClaimEntry(
+                    name_info=decoded,
+                    first_seen=ts,
+                    last_seen=ts,
+                    claim_count=1,
+                    cannot_claim=unit.sa == SA_CANNOT_CLAIM,
+                )
+            )
+        else:
+            name_history_cap_hit = True
+
     def evict_shadow_tp(now: float) -> None:
         expired = [k for k, (last_ts, _pkts) in active_tp.items() if (now - last_ts) > tp_timeout_s]
         for k in expired:
@@ -372,29 +514,15 @@ def analyze_j1939_log(
             return
 
         name_hex = decoded["name_hex"]
-        cannot_claim = sa == SA_CANNOT_CLAIM
+        prev_sa = name_current_sa.get((ch, name_hex))
 
-        if unit.name_history and unit.name_history[-1].name_info["name_hex"] == name_hex:
-            unit.name_history[-1].last_seen = ts
-            unit.name_history[-1].claim_count += 1
+        if sa == SA_CANNOT_CLAIM:
+            unit.cannot_claim = True
+            release_address(ch, name_hex)
+            name_current_sa[(ch, name_hex)] = None
+            record_name(unit, decoded, ts)
             unit.current_name = decoded
-            return
-
-        had_other_name = bool(unit.seen_names) and (name_hex not in unit.seen_names)
-        unit.seen_names.add(name_hex)
-        unit.current_name = decoded
-        if len(unit.name_history) < MAX_NAME_HISTORY_PER_UNIT:
-            unit.name_history.append(
-                _NameClaimEntry(
-                    name_info=decoded,
-                    first_seen=ts,
-                    last_seen=ts,
-                    claim_count=1,
-                    cannot_claim=cannot_claim,
-                )
-            )
-
-        if cannot_claim:
+            unit.active_holder_name_hex = name_hex
             add_timeline_event({
                 "kind": "cannot_claim",
                 "channel": ch,
@@ -404,15 +532,34 @@ def analyze_j1939_log(
                 "end_time": None,
                 "last_seen": ts,
                 "name_hex": name_hex,
-                "previous_source_address": None,
+                "previous_source_address": prev_sa,
                 "state": "cannot_claim",
             })
             return
 
-        prev_sa = name_last_sa.get((ch, name_hex))
-        name_last_sa[(ch, name_hex)] = sa
+        record_name(unit, decoded, ts)
+        # Re-affirming claim by the current holder of this SA.
+        if unit.active_holder_name_hex == name_hex:
+            return
 
-        if had_other_name:
+        if unit.active_holder_name_hex is None:
+            bind_unknown_device(ch, unit, name_hex)
+        else:
+            close_open_dm1(ch, unit)
+        if prev_sa != sa:
+            release_address(ch, name_hex)
+
+        # Conflict only if another NAME's latest claim is still this SA.
+        sa_claimants = claimants.setdefault((ch, sa), {})
+        is_conflict = any(other != name_hex for other in sa_claimants)
+        if is_conflict:
+            unit.has_address_conflict = True
+        sa_claimants[name_hex] = decoded
+        name_current_sa[(ch, name_hex)] = sa
+        unit.current_name = decoded
+        unit.active_holder_name_hex = name_hex
+
+        if is_conflict:
             add_timeline_event({
                 "kind": "address_conflict",
                 "channel": ch,
@@ -453,7 +600,10 @@ def analyze_j1939_log(
             })
 
     def handle_dm(ch: str, sa: int, ts: float, pgn: int, payload: bytes) -> None:
-        nonlocal dm1_message_count, dm2_message_count
+        nonlocal dm1_message_count, valid_dm1_message_count
+        nonlocal dm2_message_count, valid_dm2_message_count
+        nonlocal fault_cap_hit
+
         dm_type = "DM1" if pgn == PGN_DM1 else "DM2"
         unit = get_unit(ch, sa, ts)
         if dm_type == "DM1":
@@ -464,7 +614,8 @@ def analyze_j1939_log(
             unit.dm2_count += 1
 
         lamps, dtcs, malformed_reason = decode_dm_payload(payload)
-        if malformed_reason is not None or lamps is None:
+        is_malformed = malformed_reason is not None or lamps is None
+        if is_malformed:
             add_malformed(
                 ch,
                 sa,
@@ -474,12 +625,24 @@ def analyze_j1939_log(
                 payload,
                 malformed_reason or "Malformed DM payload.",
             )
-            # Do not guess or clear active DM1 faults on a malformed frame.
-            return
+            if lamps is None:
+                return
+        else:
+            if dm_type == "DM1":
+                valid_dm1_message_count += 1
+                unit.valid_dm1_count += 1
+            else:
+                valid_dm2_message_count += 1
+                unit.valid_dm2_count += 1
 
         spn_map = spn_names_by_channel.get(ch)
-        current_name_snapshot = dict(unit.current_name) if unit.current_name is not None else None
-        current_name_hex = current_name_snapshot["name_hex"] if current_name_snapshot else None
+        device_name_hex = unit.active_holder_name_hex
+        device = (ch, sa, unit.device_key)
+        current_name_snapshot = (
+            dict(unit.current_name)
+            if (unit.current_name is not None and device_name_hex is not None)
+            else None
+        )
 
         seen_keys_in_msg: set[tuple[Any, ...]] = set()
         for dtc in dtcs:
@@ -492,9 +655,12 @@ def analyze_j1939_log(
                 else None
             )
 
-            agg_key = (ch, sa, dm_type, dtc.fault_key)
+            agg_key = (*device, dm_type, dtc.fault_key)
             agg = faults.get(agg_key)
             if agg is None:
+                if len(faults) >= bounded_faults:
+                    fault_cap_hit = True
+                    continue
                 occ_changes = (
                     [{"timestamp": ts, "occurrence_count": dtc.occurrence_count}]
                     if dtc.occurrence_count is not None
@@ -503,6 +669,7 @@ def analyze_j1939_log(
                 agg = _FaultAggregate(
                     channel=ch,
                     sa=sa,
+                    device_name_hex=device_name_hex,
                     dm_type=dm_type,
                     spn=dtc.spn,
                     spn_name=spn_name,
@@ -531,19 +698,17 @@ def analyze_j1939_log(
                     agg.cleared_at = None
                 if dtc.occurrence_count != agg.occurrence_count:
                     agg.occurrence_count = dtc.occurrence_count
-                    if (
-                        dtc.occurrence_count is not None
-                        and len(agg.occurrence_changes) < MAX_OCCURRENCE_CHANGES_PER_FAULT
-                    ):
-                        agg.occurrence_changes.append(
-                            {"timestamp": ts, "occurrence_count": dtc.occurrence_count}
+                    if dtc.occurrence_count is not None:
+                        add_occurrence_change(
+                            agg, {"timestamp": ts, "occurrence_count": dtc.occurrence_count}
                         )
 
             if dm_type == "DM1":
-                open_key = (ch, sa, dtc.fault_key)
-                interval = open_dm1.get(open_key)
+                uncleared_dm1.setdefault(device, {})[dtc.fault_key] = agg
+                intervals = open_dm1.setdefault(device, {})
+                interval = intervals.get(dtc.fault_key)
                 if interval is None:
-                    open_dm1[open_key] = _OpenDm1Interval(
+                    intervals[dtc.fault_key] = _OpenDm1Interval(
                         channel=ch,
                         sa=sa,
                         spn=dtc.spn,
@@ -555,7 +720,7 @@ def analyze_j1939_log(
                         last_seen=ts,
                         message_count=1,
                         occurrence_count=dtc.occurrence_count,
-                        first_seen_name_hex=current_name_hex,
+                        first_seen_name_hex=device_name_hex,
                     )
                 else:
                     interval.last_seen = ts
@@ -581,41 +746,19 @@ def analyze_j1939_log(
                     "state": "snapshot",
                     "message_count": 1,
                     "occurrence_count": dtc.occurrence_count,
-                    "first_seen_name_hex": current_name_hex,
+                    "first_seen_name_hex": device_name_hex,
                 })
 
-        if dm_type == "DM1":
-            # Any previously open DM1 fault from this (channel, sa) absent from this valid DM1 is cleared.
-            to_clear = [
-                open_key
-                for open_key in open_dm1
-                if open_key[0] == ch and open_key[1] == sa and open_key[2] not in seen_keys_in_msg
-            ]
-            for open_key in to_clear:
-                interval = open_dm1.pop(open_key)
-                add_timeline_event({
-                    "kind": "fault_interval",
-                    "channel": interval.channel,
-                    "source_address": interval.sa,
-                    "sa_hex": f"0x{interval.sa:02X}",
-                    "dm_type": "DM1",
-                    "spn": interval.spn,
-                    "spn_name": interval.spn_name,
-                    "spn_ambiguous": interval.spn_ambiguous,
-                    "fmi": interval.fmi,
-                    "raw_dtc_hex": interval.raw_dtc_hex,
-                    "start_time": interval.start_time,
-                    "end_time": ts,
-                    "last_seen": interval.last_seen,
-                    "state": "cleared",
-                    "message_count": interval.message_count,
-                    "occurrence_count": interval.occurrence_count,
-                    "first_seen_name_hex": interval.first_seen_name_hex,
-                })
-                agg = faults.get((ch, sa, "DM1", open_key[2]))
-                if agg is not None:
-                    agg.state = "cleared"
-                    agg.cleared_at = ts
+        # Only a valid (non-malformed) DM1 from the SAME device may clear its open faults.
+        if dm_type == "DM1" and not is_malformed:
+            uncleared = uncleared_dm1.get(device, {})
+            for fault_key in [k for k in uncleared if k not in seen_keys_in_msg]:
+                agg = uncleared.pop(fault_key)
+                agg.state = "cleared"
+                agg.cleared_at = ts
+                interval = open_dm1.get(device, {}).pop(fault_key, None)
+                if interval is not None:
+                    add_fault_interval(interval, ts)
 
     rows = BusSessionLogger.iter_log_frames(path)
     try:
@@ -723,26 +866,9 @@ def analyze_j1939_log(
     active_tp.clear()
 
     # Remaining open DM1 intervals at EOF stay "last_seen" (never "cleared").
-    for interval in open_dm1.values():
-        add_timeline_event({
-            "kind": "fault_interval",
-            "channel": interval.channel,
-            "source_address": interval.sa,
-            "sa_hex": f"0x{interval.sa:02X}",
-            "dm_type": "DM1",
-            "spn": interval.spn,
-            "spn_name": interval.spn_name,
-            "spn_ambiguous": interval.spn_ambiguous,
-            "fmi": interval.fmi,
-            "raw_dtc_hex": interval.raw_dtc_hex,
-            "start_time": interval.start_time,
-            "end_time": None,
-            "last_seen": interval.last_seen,
-            "state": "last_seen",
-            "message_count": interval.message_count,
-            "occurrence_count": interval.occurrence_count,
-            "first_seen_name_hex": interval.first_seen_name_hex,
-        })
+    for intervals in open_dm1.values():
+        for interval in intervals.values():
+            add_fault_interval(interval, None)
 
     origin_ts = min_ts if min_ts is not None else 0.0
     duration_s = max(0.0, (max_ts - min_ts)) if (min_ts is not None and max_ts is not None) else 0.0
@@ -768,9 +894,27 @@ def analyze_j1939_log(
         truncation_reasons.append(f"Timeline limited to {bounded_timeline} events.")
         raw_timeline = raw_timeline[:bounded_timeline]
 
+    if fault_cap_hit:
+        truncated = True
+        truncation_reasons.append(f"Fault list limited to {bounded_faults} entries.")
+
+    if name_history_cap_hit:
+        truncated = True
+        truncation_reasons.append(
+            f"NAME history limited to {MAX_NAME_HISTORY_PER_UNIT} entries per unit."
+        )
+
+    if occurrence_changes_cap_hit:
+        truncated = True
+        truncation_reasons.append(
+            f"Occurrence count history limited to {MAX_OCCURRENCE_CHANGES_PER_FAULT} changes per fault."
+        )
+
     if malformed_cap_hit:
         truncated = True
-        truncation_reasons.append(f"Malformed message list limited to {MAX_MALFORMED_MESSAGES} entries.")
+        truncation_reasons.append(
+            f"Malformed message list limited to {MAX_MALFORMED_MESSAGES} entries."
+        )
 
     timeline_out: list[dict[str, Any]] = []
     for ev in raw_timeline:
@@ -780,13 +924,17 @@ def analyze_j1939_log(
         item["last_seen_rel_s"] = rel(item["last_seen"])
         timeline_out.append(item)
 
-    # Count faults per unit for quick UI summaries.
-    unit_dm1_faults: dict[tuple[str, int], int] = {}
+    # Count active (non-cleared) DM1, cleared DM1, and DM2 faults per unit.
+    unit_active_dm1: dict[tuple[str, int], int] = {}
+    unit_cleared_dm1: dict[tuple[str, int], int] = {}
     unit_dm2_faults: dict[tuple[str, int], int] = {}
     for agg in faults.values():
         u_key = (agg.channel, agg.sa)
         if agg.dm_type == "DM1":
-            unit_dm1_faults[u_key] = unit_dm1_faults.get(u_key, 0) + 1
+            if agg.state == "cleared":
+                unit_cleared_dm1[u_key] = unit_cleared_dm1.get(u_key, 0) + 1
+            else:
+                unit_active_dm1[u_key] = unit_active_dm1.get(u_key, 0) + 1
         else:
             unit_dm2_faults[u_key] = unit_dm2_faults.get(u_key, 0) + 1
 
@@ -830,15 +978,18 @@ def analyze_j1939_log(
             "frame_count": u.frame_count,
             "dm1_seen": u.dm1_count > 0,
             "dm1_count": u.dm1_count,
+            "valid_dm1_count": u.valid_dm1_count,
             "dm2_seen": u.dm2_count > 0,
             "dm2_count": u.dm2_count,
-            "active_fault_count": unit_dm1_faults.get((u.channel, u.sa), 0),
+            "valid_dm2_count": u.valid_dm2_count,
+            "active_fault_count": unit_active_dm1.get((u.channel, u.sa), 0),
+            "cleared_fault_count": unit_cleared_dm1.get((u.channel, u.sa), 0),
             "previously_active_fault_count": unit_dm2_faults.get((u.channel, u.sa), 0),
             "incomplete_transfers": u.incomplete_transfers,
             "malformed_messages": u.malformed_messages,
             "identity_known": len(u.name_history) > 0,
-            "cannot_claim": u.sa == SA_CANNOT_CLAIM,
-            "has_address_conflict": (u.sa != SA_CANNOT_CLAIM) and (len(u.seen_names) > 1),
+            "cannot_claim": u.cannot_claim,
+            "has_address_conflict": u.has_address_conflict,
             "current_name": u.current_name,
             "name_history": history_out,
         })
@@ -851,6 +1002,7 @@ def analyze_j1939_log(
             f.sa,
             f.dm_type,
             f.first_seen,
+            f.device_name_hex or "",
             f.spn if f.spn is not None else -1,
             f.fmi,
         ),
@@ -885,6 +1037,7 @@ def analyze_j1939_log(
             "cleared_rel_s": rel(agg.cleared_at),
             "lamps": agg.lamps,
             "first_seen_name": agg.first_seen_name,
+            "device_name_hex": agg.device_name_hex,
         })
 
     malformed_out = [
@@ -905,7 +1058,9 @@ def analyze_j1939_log(
             "remote_frames": remote_frames,
             "control_unit_count": len(control_units_out),
             "dm1_message_count": dm1_message_count,
+            "valid_dm1_message_count": valid_dm1_message_count,
             "dm2_message_count": dm2_message_count,
+            "valid_dm2_message_count": valid_dm2_message_count,
             "acl_message_count": acl_message_count,
             "fault_count": len(faults_out),
             "incomplete_transfer_count": total_incomplete,

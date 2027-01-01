@@ -715,6 +715,7 @@ def create_app(
                 channel=req.channel,
                 max_frames=req.max_frames,
                 max_timeline_events=req.max_timeline_events,
+                max_faults=req.max_faults,
                 channel_dbc_ids=channel_dbc_ids,
                 dbc_engine=dbc_snapshot,
             )

@@ -207,6 +207,7 @@ class J1939DiagnosticsRequest(BaseModel):
     channel: str | None = None
     max_frames: int = Field(default=500_000, ge=1, le=2_000_000)
     max_timeline_events: int = Field(default=1_000, ge=1, le=5_000)
+    max_faults: int = Field(default=2_000, ge=1, le=10_000)
 
 
 class UdsLogInspectRequest(BaseModel):

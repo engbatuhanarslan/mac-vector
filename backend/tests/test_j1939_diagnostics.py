@@ -568,3 +568,317 @@ def test_j1939_analyze_api_endpoint_and_validation(tmp_path: Path, monkeypatch: 
         too_big = client.post("/api/logging/j1939/analyze", json={"filename": "api_j1939.asc"})
         assert too_big.status_code == 400
         assert "512 MiB" in too_big.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Review 1 regression tests (items 1-7; each fails on a72b2a7)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_review_1_cleared_fault_not_counted_as_active(tmp_path: Path, fmt: str) -> None:
+    """Item 1: F then N -> fault is cleared, active_fault_count=0, cleared_fault_count=1."""
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    msgs = [
+        _msg(1.0, dm1_sa10, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),  # F (SPN 110 / FMI 16)
+        _msg(2.0, dm1_sa10, bytes.fromhex("00 FF 00 00 00 00 FF FF")),  # N (no-fault DM1)
+    ]
+    path = _write_can_log(tmp_path / f"r1.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert len(res["faults"]) == 1
+    assert res["faults"][0]["state"] == "cleared"
+    unit = res["control_units"][0]
+    assert unit["active_fault_count"] == 0
+    assert unit["cleared_fault_count"] == 1
+    assert unit["valid_dm1_count"] == 2
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_review_2_faults_separated_by_device_on_sa_handoff(tmp_path: Path, fmt: str) -> None:
+    """Item 2: A claims 0x10, F, B claims 0x10, F -> two separate faults, one per device."""
+    acl_sa10 = build_j1939_id(pgn=PGN_ACL, sa=0x10, priority=6, da=0xFF)
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    msgs = [
+        _msg(1.0, acl_sa10, NAME_A_BYTES),
+        _msg(1.5, dm1_sa10, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),
+        _msg(2.0, acl_sa10, NAME_B_BYTES),
+        _msg(2.5, dm1_sa10, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),
+    ]
+    path = _write_can_log(tmp_path / f"r2.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert len(res["faults"]) == 2
+    by_name = {f["first_seen_name"]["name_hex"]: f for f in res["faults"]}
+    assert set(by_name.keys()) == {NAME_A_HEX, NAME_B_HEX}
+    assert by_name[NAME_A_HEX]["message_count"] == 1
+    assert by_name[NAME_B_HEX]["message_count"] == 1
+    assert by_name[NAME_A_HEX]["state"] == "last_seen"
+    assert by_name[NAME_B_HEX]["state"] == "last_seen"
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_review_3_other_device_cannot_clear_fault_and_unknown_first_claim_rebinds(
+    tmp_path: Path, fmt: str
+) -> None:
+    """Item 3: B's no-fault DM1 cannot clear A's fault; pre-claim unknown fault rebinds to first claim."""
+    acl_sa10 = build_j1939_id(pgn=PGN_ACL, sa=0x10, priority=6, da=0xFF)
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    acl_sa20 = build_j1939_id(pgn=PGN_ACL, sa=0x20, priority=6, da=0xFF)
+    dm1_sa20 = build_j1939_id(pgn=PGN_DM1, sa=0x20, priority=6)
+    msgs = [
+        # SA 0x10: A claims, F, B claims, N -> A's fault stays last_seen (not cleared)
+        _msg(1.0, acl_sa10, NAME_A_BYTES),
+        _msg(1.5, dm1_sa10, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),
+        _msg(2.0, acl_sa10, NAME_B_BYTES),
+        _msg(2.5, dm1_sa10, bytes.fromhex("00 FF 00 00 00 00 FF FF")),
+        # SA 0x20: unknown sends F, then NAME_B claims (first claim), then F again, then N
+        _msg(3.0, dm1_sa20, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),
+        _msg(3.5, acl_sa20, NAME_B_BYTES),
+        _msg(4.0, dm1_sa20, bytes.fromhex("04 FF 6E 00 10 02 FF FF")),
+        _msg(4.5, dm1_sa20, bytes.fromhex("00 FF 00 00 00 00 FF FF")),
+    ]
+    path = _write_can_log(tmp_path / f"r3.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    sa10_faults = [f for f in res["faults"] if f["source_address"] == 0x10]
+    assert len(sa10_faults) == 1
+    assert sa10_faults[0]["first_seen_name"]["name_hex"] == NAME_A_HEX
+    assert sa10_faults[0]["state"] == "last_seen"
+    assert sa10_faults[0]["cleared_at"] is None
+
+    sa10_intervals = [
+        ev for ev in res["timeline"]
+        if ev["kind"] == "fault_interval" and ev["source_address"] == 0x10
+    ]
+    assert len(sa10_intervals) == 1
+    assert sa10_intervals[0]["state"] == "last_seen"
+    assert sa10_intervals[0]["end_time"] is None
+
+    sa20_faults = [f for f in res["faults"] if f["source_address"] == 0x20]
+    assert len(sa20_faults) == 1
+    assert sa20_faults[0]["first_seen_name"] is None  # first seen before claim
+    assert sa20_faults[0]["message_count"] == 2
+    assert sa20_faults[0]["state"] == "cleared"
+    assert sa20_faults[0]["cleared_at"] is not None
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_review_4_address_release_no_false_conflict_and_aba_conflict(
+    tmp_path: Path, fmt: str
+) -> None:
+    """Item 4: Moving or cannot-claim releases SA (no conflict); A-B-A on one SA conflicts twice."""
+    acl_10 = build_j1939_id(pgn=PGN_ACL, sa=0x10, priority=6, da=0xFF)
+    acl_11 = build_j1939_id(pgn=PGN_ACL, sa=0x11, priority=6, da=0xFF)
+    acl_20 = build_j1939_id(pgn=PGN_ACL, sa=0x20, priority=6, da=0xFF)
+    acl_30 = build_j1939_id(pgn=PGN_ACL, sa=0x30, priority=6, da=0xFF)
+    acl_254 = build_j1939_id(pgn=PGN_ACL, sa=254, priority=6, da=0xFF)
+
+    msgs = [
+        # Case A: A claims 0x10, moves to 0x11, B claims 0x10 -> normal claim, no conflict
+        _msg(1.0, acl_10, NAME_A_BYTES),
+        _msg(2.0, acl_11, NAME_A_BYTES),
+        _msg(3.0, acl_10, NAME_B_BYTES),
+        # Case B: A claims 0x20, sends cannot-claim (254), B moves 0x10 -> 0x20, no conflict
+        _msg(4.0, acl_20, NAME_A_BYTES),
+        _msg(5.0, acl_254, NAME_A_BYTES),
+        _msg(6.0, acl_20, NAME_B_BYTES),
+        # Case C: A, B, A on 0x30 -> conflict each time holder changes (2 conflict events)
+        _msg(7.0, acl_30, NAME_A_BYTES),
+        _msg(8.0, acl_30, NAME_B_BYTES),
+        _msg(9.0, acl_30, NAME_A_BYTES),
+    ]
+    path = _write_can_log(tmp_path / f"r4.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    units = {u["source_address"]: u for u in res["control_units"]}
+    assert units[0x10]["has_address_conflict"] is False
+    assert units[0x20]["has_address_conflict"] is False
+    assert units[0x30]["has_address_conflict"] is True
+
+    sa10_events = [ev["kind"] for ev in res["timeline"] if ev["source_address"] == 0x10]
+    assert sa10_events == ["address_claimed", "address_claimed"]
+    sa20_events = [ev["kind"] for ev in res["timeline"] if ev["source_address"] == 0x20]
+    assert sa20_events == ["address_changed", "address_changed"]
+    sa30_events = [ev["kind"] for ev in res["timeline"] if ev["source_address"] == 0x30]
+    assert sa30_events == ["address_claimed", "address_conflict", "address_conflict"]
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_review_5_malformed_tail_preserves_valid_fault_and_does_not_clear(
+    tmp_path: Path, fmt: str
+) -> None:
+    """Item 5: 04 FF 6E 00 10 01 00 00 reports malformed, keeps SPN 110/FMI 16, and clears nothing."""
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    msgs = [
+        _msg(1.0, dm1_sa10, bytes.fromhex("04 FF BE 00 00 01 FF FF")),  # SPN 190 / FMI 0
+        _msg(2.0, dm1_sa10, bytes.fromhex("04 FF 6E 00 10 01 00 00")),  # SPN 110 / FMI 16 + bad 00 00 tail
+    ]
+    path = _write_can_log(tmp_path / f"r5.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert res["summary"]["malformed_message_count"] == 1
+    assert len(res["malformed_messages"]) == 1
+    faults_by_spn = {f["spn"]: f for f in res["faults"]}
+    assert 110 in faults_by_spn
+    assert faults_by_spn[110]["fmi"] == 16
+    assert faults_by_spn[110]["occurrence_count"] == 1
+    # Earlier fault SPN 190 was NOT cleared by the malformed DM1
+    assert faults_by_spn[190]["state"] == "last_seen"
+    assert faults_by_spn[190]["cleared_at"] is None
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_review_6_cannot_claim_only_after_acl_and_valid_dm1_count(
+    tmp_path: Path, fmt: str
+) -> None:
+    """Item 6: SA 254 sending only PGN Request has cannot_claim=False; malformed-only DM1 has valid_dm1_count=0."""
+    rqst_sa254 = build_j1939_id(pgn=59904, sa=254, priority=6, da=0xFF)
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    msgs = [
+        _msg(1.0, rqst_sa254, bytes.fromhex("00 EE 00")),  # Request for ACL from SA 254
+        _msg(1.5, build_j1939_id(pgn=PGN_ACL, sa=254, priority=6, da=0xFF), b"\x01"),  # no NAME
+        _msg(2.0, dm1_sa10, bytes.fromhex("04")),  # 1-byte malformed DM1 only
+    ]
+    path = _write_can_log(tmp_path / f"r6.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    units = {u["source_address"]: u for u in res["control_units"]}
+    assert units[254]["cannot_claim"] is False
+    assert units[0x10]["dm1_count"] == 1
+    assert units[0x10]["valid_dm1_count"] == 0
+    assert res["summary"]["dm1_message_count"] == 1
+    assert res["summary"]["valid_dm1_message_count"] == 0
+
+
+def test_review_7_fault_cap_sets_truncated(tmp_path: Path) -> None:
+    """Item 7: the fault list is capped and says so."""
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    fault_msgs = [
+        _msg(float(i), dm1_sa10, bytes([0x04, 0xFF, i & 0xFF, 0x00, 0x01, 0x01, 0xFF, 0xFF]))
+        for i in range(1, 8)
+    ]
+    p_faults = _write_can_log(tmp_path / "cap_faults.asc", fault_msgs)
+    r_faults = analyze_j1939_log(p_faults, filename=p_faults.name, max_faults=3)
+    assert r_faults["summary"]["truncated"] is True
+    assert len(r_faults["faults"]) == 3
+    assert "Fault list limited to 3" in (r_faults["summary"]["truncation_reason"] or "")
+
+
+def test_review_7_name_history_cap_sets_truncated(tmp_path: Path) -> None:
+    """Item 7: more than 64 different NAMEs on one SA set truncated."""
+    acl_sa10 = build_j1939_id(pgn=PGN_ACL, sa=0x10, priority=6, da=0xFF)
+    acl_msgs = [
+        _msg(i * 0.01, acl_sa10, (i + 1).to_bytes(8, "little"))
+        for i in range(66)
+    ]
+    p_names = _write_can_log(tmp_path / "cap_names.asc", acl_msgs)
+    r_names = analyze_j1939_log(p_names, filename=p_names.name)
+    assert r_names["summary"]["truncated"] is True
+    assert len(r_names["control_units"][0]["name_history"]) == 64
+    assert "NAME history limited to 64" in (r_names["summary"]["truncation_reason"] or "")
+
+
+def test_review_7_occurrence_change_cap_sets_truncated(tmp_path: Path) -> None:
+    """Item 7: more than 128 occurrence count changes of one fault set truncated."""
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+    occ_msgs = [
+        _msg(
+            i * 0.01,
+            dm1_sa10,
+            bytes([0x04, 0xFF, 0x6E, 0x00, 0x10, (i % 120) + 1, 0xFF, 0xFF]),
+        )
+        for i in range(132)
+    ]
+    p_occ = _write_can_log(tmp_path / "cap_occ.asc", occ_msgs)
+    r_occ = analyze_j1939_log(p_occ, filename=p_occ.name)
+    assert r_occ["summary"]["truncated"] is True
+    assert len(r_occ["faults"][0]["occurrence_changes"]) == 128
+    assert "Occurrence count history limited to 128" in (
+        r_occ["summary"]["truncation_reason"] or ""
+    )
+
+
+_F = bytes.fromhex("04 FF 6E 00 10 01 FF FF")
+_N = bytes.fromhex("00 FF 00 00 00 00 FF FF")
+
+
+def _analyze_sa10(tmp_path: Path, steps: list[tuple[int, int, bytes]]) -> dict:
+    """Write one frame per second from (pgn, sa, payload) steps and analyze the log."""
+    msgs = [
+        _msg(
+            float(i),
+            build_j1939_id(pgn=pgn, sa=sa, priority=6, da=0xFF),
+            payload,
+        )
+        for i, (pgn, sa, payload) in enumerate(steps, start=1)
+    ]
+    path = _write_can_log(tmp_path / "steps.asc", msgs)
+    return analyze_j1939_log(path, filename=path.name)
+
+
+def test_review_3_same_device_clears_its_fault_after_regaining_the_address(tmp_path: Path) -> None:
+    """A: F, B takes the SA, A takes it back and sends N: only A's own N clears the fault."""
+    res = _analyze_sa10(tmp_path, [
+        (PGN_ACL, 0x10, NAME_A_BYTES),
+        (PGN_DM1, 0x10, _F),
+        (PGN_ACL, 0x10, NAME_B_BYTES),
+        (PGN_DM1, 0x10, _N),
+        (PGN_ACL, 0x10, NAME_A_BYTES),
+        (PGN_DM1, 0x10, _N),
+    ])
+    (fault,) = res["faults"]
+    assert fault["device_name_hex"] == NAME_A_HEX
+    assert fault["state"] == "cleared"
+    assert fault["cleared_rel_s"] == pytest.approx(5.0)  # A's N at t=6, not B's at t=4
+    (interval,) = [ev for ev in res["timeline"] if ev["kind"] == "fault_interval"]
+    assert interval["state"] == "last_seen"
+    assert interval["end_time"] is None
+
+
+def test_review_3_unknown_senders_from_different_periods_are_not_mixed(tmp_path: Path) -> None:
+    """Faults sent while nobody holds the SA belong to the next claimant, not a later unknown."""
+    res = _analyze_sa10(tmp_path, [
+        (PGN_DM1, 0x10, _F),  # unknown, then bound to A
+        (PGN_ACL, 0x10, NAME_A_BYTES),
+        (PGN_ACL, 0x11, NAME_A_BYTES),  # A leaves 0x10
+        (PGN_DM1, 0x10, _F),  # unknown, then bound to B
+        (PGN_ACL, 0x10, NAME_B_BYTES),
+        (PGN_ACL, 0x12, NAME_B_BYTES),  # B leaves 0x10
+        (PGN_DM1, 0x10, _N),  # a third, unknown sender clears nothing
+    ])
+    assert [(f["device_name_hex"], f["message_count"], f["state"]) for f in res["faults"]] == [
+        (NAME_A_HEX, 1, "last_seen"),
+        (NAME_B_HEX, 1, "last_seen"),
+    ]
+    assert all(f["first_seen_name"] is None for f in res["faults"])
+
+
+def test_review_3_returning_device_continues_its_fault_record(tmp_path: Path) -> None:
+    """A leaves, F is sent before A re-claims: both DM1s join one record that A then clears."""
+    res = _analyze_sa10(tmp_path, [
+        (PGN_ACL, 0x10, NAME_A_BYTES),
+        (PGN_DM1, 0x10, _F),
+        (PGN_ACL, 0x11, NAME_A_BYTES),
+        (PGN_DM1, 0x10, _F),
+        (PGN_ACL, 0x10, NAME_A_BYTES),
+        (PGN_DM1, 0x10, _N),
+    ])
+    (fault,) = res["faults"]
+    assert fault["message_count"] == 2
+    assert fault["first_seen_name"]["name_hex"] == NAME_A_HEX
+    assert len(fault["occurrence_changes"]) == 1
+    assert fault["state"] == "cleared"
+
+
+def test_review_4_remaining_claimant_holds_address_after_conflict(tmp_path: Path) -> None:
+    """A and B conflict on 0x10, B moves away: later faults on 0x10 belong to A."""
+    res = _analyze_sa10(tmp_path, [
+        (PGN_ACL, 0x10, NAME_A_BYTES),
+        (PGN_ACL, 0x10, NAME_B_BYTES),
+        (PGN_ACL, 0x11, NAME_B_BYTES),
+        (PGN_DM1, 0x10, _F),
+    ])
+    (fault,) = res["faults"]
+    assert fault["device_name_hex"] == NAME_A_HEX
+    assert res["control_units"][0]["current_name"]["name_hex"] == NAME_A_HEX

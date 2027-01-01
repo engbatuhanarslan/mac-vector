@@ -31,6 +31,7 @@ from ..logging_io.comparison import compare
 from ..logging_io.pdf_report import generate_pdf_report_from_log
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
 from ..logging_io.j1939_diagnostics import (
+    DEFAULT_MAX_FAULTS as DEFAULT_J1939_MAX_FAULTS,
     DEFAULT_MAX_FRAMES as DEFAULT_J1939_MAX_FRAMES,
     DEFAULT_MAX_TIMELINE_EVENTS,
     analyze_j1939_log,
@@ -1482,6 +1483,7 @@ class WorkspaceSessionCoordinator:
         channel: str | None = None,
         max_frames: int = DEFAULT_J1939_MAX_FRAMES,
         max_timeline_events: int = DEFAULT_MAX_TIMELINE_EVENTS,
+        max_faults: int = DEFAULT_J1939_MAX_FAULTS,
         channel_dbc_ids: dict[str, list[str]] | None = None,
         dbc_engine: DbcEngine | None = None,
     ) -> dict[str, Any]:
@@ -1499,6 +1501,7 @@ class WorkspaceSessionCoordinator:
             channel=channel,
             max_frames=max_frames,
             max_timeline_events=max_timeline_events,
+            max_faults=max_faults,
             channel_dbc_ids=active_bindings,
             dbc_engine=active_dbc,
         )
