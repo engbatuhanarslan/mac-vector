@@ -236,3 +236,29 @@ test('Traffic Analysis SSR integration: renders empty, populated/truncated Traff
   );
   assert.match(trafficTabHtml, /Offline Log Traffic Profiler/);
 });
+
+test('item 8: a channel without frames in a partly read log does not read as "has no CAN frames"', async () => {
+  const { TrafficAnalysisPanel } = await loadTsModule('src/components/TrafficAnalysisPanel.tsx');
+  const html = (over) =>
+    renderToStaticMarkup(
+      React.createElement(TrafficAnalysisPanel, {
+        initialFiles: [{ filename: 'road.blf', format: 'blf', size_bytes: 1, modified_at: 1 }],
+        initialResult: {
+          summary: {
+            filename: 'road.blf', channel_filter: 'CAN2', bitrate: null, duration_s: 0, total_frames: 0, rx_frames: 0,
+            tx_frames: 0, error_frames: 0, remote_frames: 0, fd_frames: 0, unique_ids: 0, avg_fps: 0, peak_1s_fps: 0,
+            estimated_bus_load_pct: null, peak_bucket_bus_load_pct: null, truncated: false, frame_limit_reached: false,
+            truncation_reason: null, channels_seen: [], ...over,
+          },
+          timeline: [], id_stats: [], anomalies: [],
+        },
+      })
+    ).replace(/<!-- -->/g, '');
+  const limited = { truncated: true, frame_limit_reached: true, truncation_reason: 'Scan limited to 500000 CAN frames.' };
+  assert.match(html(limited), /There are no CAN frames on CAN2 in the part of “road\.blf” that was read\./);
+  assert.doesNotMatch(html(limited), /has no CAN frames/);
+  assert.match(html({}), /“road\.blf” has no CAN frames on CAN2\./);
+  // The other negative statements of the panel follow the same rule.
+  assert.match(html({ ...limited, total_frames: 1 }), /DLC changes observed on CAN2 in the part of “road\.blf” that was read\./);
+  assert.match(html({ total_frames: 1, truncated: true }), /DLC changes observed on CAN2 in “road\.blf”\./);
+});

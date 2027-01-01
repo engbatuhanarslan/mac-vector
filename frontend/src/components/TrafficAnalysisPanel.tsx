@@ -6,6 +6,7 @@ import type {
   TrafficAnalysisResponse,
 } from '../types';
 import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
+import { describeReadScope } from '../utils/logReadScope';
 import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
 import { AnalysisScopeInfo } from './AnalysisScopeInfo';
 import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
@@ -72,6 +73,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
   const state = useSyncExternalStore(session.subscribe, session.get, session.get);
   const { file: selectedFile, channel: channelFilter, result, error, bitrate: bitrateValue } = state;
   const analyzing = state.running !== null;
+  const readScope = result ? describeReadScope(result.summary) : '';
 
   // Per-ID table controls
   const [query, setQuery] = useState<string>('');
@@ -356,8 +358,11 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
 
           {result.summary.total_frames === 0 ? (
             <div id="traffic-empty-frames" className="notice-banner notice-banner-warn text-xs">
-              “{result.summary.filename}” has no CAN frames
-              {result.summary.channel_filter ? ` on ${result.summary.channel_filter}` : ''}.
+              {result.summary.frame_limit_reached
+                ? `There are no CAN frames ${readScope}.`
+                : `“${result.summary.filename}” has no CAN frames${
+                    result.summary.channel_filter ? ` on ${result.summary.channel_filter}` : ''
+                  }.`}
             </div>
           ) : (
             <>
@@ -608,7 +613,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                       ))}
                     </tbody>
                   </table>
-                  {filteredIds.length === 0 && <p>No CAN IDs in “{result.summary.filename}” match the current filter.</p>}
+                  {filteredIds.length === 0 && <p>No listed CAN IDs {readScope} match the current filter.</p>}
                 </div>
               </section>
 
@@ -624,8 +629,8 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                 <div className="stats-scroll" tabIndex={0} role="region" aria-label="Anomalies table">
                   {result.anomalies.length === 0 ? (
                     <p>
-                      No burst windows, error clusters, RX interval gaps, or DLC changes observed in “
-                      {result.summary.filename}”.
+                      No burst windows, error clusters, RX interval gaps, or DLC changes observed{' '}
+                      {readScope}.
                     </p>
                   ) : (
                     <table aria-label="Observed anomalies and bursts">
