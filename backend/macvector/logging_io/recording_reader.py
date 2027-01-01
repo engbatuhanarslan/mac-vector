@@ -20,8 +20,11 @@ from can.io.blf import BLFParseError
 
 from ..j1939 import decoder as j1939
 from .recorder import BusSessionLogger
+from .text_formats import TextReport, is_text_recording, iter_text_rows
 
 _BATCH = 1024
+_KEYS = ("timestamp", "channel", "direction", "arbitration_id", "data", "is_extended", "is_fd",
+         "is_remote", "is_error", "bitrate_switch", "error_state_indicator")
 _MAX_LINE = 65_536
 _KEPT_CHARS = 512
 _BLF_HEADER = 72
@@ -51,12 +54,9 @@ _ASC_FRAME = re.compile(
 
 
 @dataclass
-class ReadReport:
+class ReadReport(TextReport):
     """Filled while the recording is read."""
 
-    incomplete_reason: str | None = None
-    skipped_line_count: int = 0
-    first_skipped_line: int | None = None
     # Each time is the time since the previous event. The readers return it as it is, because one
     # damaged line would make every converted time after it wrong.
     relative_times: bool = False
@@ -64,7 +64,7 @@ class ReadReport:
     recording_pause_count: int = 0
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "incomplete": self.incomplete_reason is not None,
             "incomplete_reason": self.incomplete_reason,
             "skipped_line_count": self.skipped_line_count,
@@ -72,20 +72,20 @@ class ReadReport:
             "relative_times": self.relative_times,
             "recording_pause_count": self.recording_pause_count,
         }
+        if self.source is not None:  # Only .trc and .log files.
+            out["source"] = self.source.as_dict()
+        return out
+
+    def source_notes(self) -> list[str]:
+        return self.source.notes() if self.source is not None else []
 
     def messages(self) -> list[str]:
-        out = []
-        if self.incomplete_reason is not None:
-            out.append(f"The recording is incomplete: {self.incomplete_reason}")
+        out = super().messages()
         if self.relative_times:
-            out.append(
+            out.insert(
+                self.incomplete_reason is not None,
                 "The times in this file are relative to the previous event. They are not converted, "
-                "so times, intervals and rates in this result are wrong."
-            )
-        if self.skipped_line_count:
-            lines = "line was" if self.skipped_line_count == 1 else "lines were"
-            out.append(
-                f"{self.skipped_line_count} damaged {lines} skipped, first at line {self.first_skipped_line}."
+                "so times, intervals and rates in this result are wrong.",
             )
         return out
 
@@ -103,8 +103,22 @@ def iter_recording(path: Path, report: ReadReport) -> Iterator[dict[str, Any]]:
         yield from _iter_asc(path, report)
     elif kind == ".blf":
         yield from _iter_blf(path, report)
+    elif is_text_recording(path):
+        for _, row in iter_text_rows(path, report):
+            yield dict(zip(_KEYS, row))
     else:
         yield from BusSessionLogger.iter_log_frames(path)
+
+
+def iter_frames(path: Path) -> tuple[Iterator[dict[str, Any]], ReadReport | None]:
+    """Give the frames for a reader that has no read report for ASC, BLF and CSV.
+
+    The report is only there for .trc and .log files. It is complete after the last frame.
+    """
+    if not is_text_recording(path):
+        return BusSessionLogger.iter_log_frames(path), None
+    report = ReadReport()
+    return iter_recording(path, report), report
 
 
 def _valid(frame: dict[str, Any]) -> bool:
@@ -257,8 +271,6 @@ def _iter_asc(path: Path, report: ReadReport) -> Iterator[dict[str, Any]]:
     notes = _AscNotes(report)
     native = getattr(j1939._rust_core, "LogReader", None)
     if hasattr(native, "take_skipped"):
-        keys = ("timestamp", "channel", "direction", "arbitration_id", "data", "is_extended", "is_fd",
-                "is_remote", "is_error", "bitrate_switch", "error_state_indicator")
         reader = native(str(path), True)
         while True:
             rows = reader.read_batch(_BATCH)
@@ -269,7 +281,7 @@ def _iter_asc(path: Path, report: ReadReport) -> Iterator[dict[str, Any]]:
             for number, line, before in [*skipped, (0, "", len(rows))]:
                 for row in rows[done:before]:
                     notes.frame()
-                    yield dict(zip(keys, row))
+                    yield dict(zip(_KEYS, row))
                 done = before
                 notes.skipped(number, line)
     else:

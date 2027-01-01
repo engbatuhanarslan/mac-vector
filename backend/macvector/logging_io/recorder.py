@@ -1,4 +1,7 @@
-"""Bus Session Logger (.asc, .blf, .csv) and Offline Timed Replayer with optional native codecs."""
+"""Bus Session Logger (.asc, .blf, .csv) and Offline Timed Replayer with optional native codecs.
+
+PEAK .trc and candump .log files can be imported and read, but not recorded.
+"""
 
 from __future__ import annotations
 
@@ -16,12 +19,13 @@ from itertools import islice
 from pathlib import Path
 from queue import Full, Queue
 from threading import Lock, RLock, Thread
-from typing import Any, BinaryIO, Callable, Iterator, Literal
+from typing import Any, BinaryIO, Callable, Collection, Iterator, Literal
 
 import can
 
 from ..j1939 import decoder as j1939
 from ..timing import sleep_for, sleep_until
+from .text_formats import TEXT_FORMATS, TextReport, check_text_recording, is_text_recording, iter_text_rows
 
 _LOG = logging.getLogger(__name__)
 
@@ -47,6 +51,8 @@ class ReplayStatus:
     replayed_frames: int = 0
     total_frames: int = 0
     error: str | None = None
+    # Set for .trc and .log files when a part of the file could not be read.
+    warning: str | None = None
 
 
 _FIELDS = ("timestamp", "channel", "direction", "arbitration_id", "data", "is_extended",
@@ -56,6 +62,7 @@ _Row = tuple[float, str, str, int, bytes, bool, bool, bool, bool, bool, bool]
 
 
 LOG_FORMATS = ("asc", "blf", "csv")
+READABLE_FORMATS = (*LOG_FORMATS, *TEXT_FORMATS)
 
 MAX_FILENAME_BYTES = 255
 _WINDOWS_RESERVED_NAMES = frozenset(
@@ -79,7 +86,7 @@ def _validate_recording_filename(name: str) -> str:
     parsed = Path(name)
     if parsed.name != name:
         raise ValueError(f"Invalid recording filename: {name!r}")
-    if parsed.suffix.lstrip(".").lower() not in LOG_FORMATS:
+    if parsed.suffix.lstrip(".").lower() not in READABLE_FORMATS:
         raise ValueError(f"Invalid recording filename: {name!r}")
     stem = parsed.stem
     if not stem or stem.endswith((" ", ".")):
@@ -204,6 +211,10 @@ def is_unidentified_error(frame: dict[str, Any]) -> bool:
 
 
 def _rows(path: Path, batch: int) -> Iterator[_Row]:
+    if is_text_recording(path):
+        for _, text_row in iter_text_rows(path):
+            yield text_row
+        return
     if path.suffix.lower() not in (".asc", ".blf", ".csv"):
         raise ValueError(f"Unsupported log format: {path.suffix}")
     native = getattr(j1939._rust_core, "LogReader", None)
@@ -309,6 +320,8 @@ class BusSessionLogger:
         try:
             with path.open("wb") as target:
                 shutil.copyfileobj(source, target, 1024 * 1024)
+            if is_text_recording(path):
+                check_text_recording(path)
         except BaseException:
             path.unlink(missing_ok=True)
             raise
@@ -391,7 +404,7 @@ class BusSessionLogger:
     def list_files(self) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
         for p in sorted(self.recordings_dir.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
-            if p.suffix.lower() not in (".asc", ".blf", ".csv"):
+            if p.suffix.lstrip(".").lower() not in READABLE_FORMATS:
                 continue
             stat = p.stat()
             files.append(
@@ -411,7 +424,7 @@ class BusSessionLogger:
         if Path(filename).name != filename:
             raise ValueError(f"Invalid recording filename: {filename!r}")
         ext = Path(filename).suffix.lstrip(".").lower()
-        if ext not in ("asc", "blf", "csv"):
+        if ext not in READABLE_FORMATS:
             raise ValueError(f"Unsupported log format for '{filename}'")
         base_dir = self.recordings_dir.resolve()
         candidate = (self.recordings_dir / filename).resolve()
@@ -444,13 +457,13 @@ class BusSessionLogger:
 
     @staticmethod
     def read_log_frames(path: str | Path) -> list[dict[str, Any]]:
-        """Parse frames from .asc, .blf, or .csv log file into normalized dicts."""
+        """Parse frames from a log file in one of READABLE_FORMATS into normalized dicts."""
         frames, _ = BusSessionLogger.read_log_frames_bounded(path, max_frames=None)
         return frames
 
 
 class OfflineLogReplayer:
-    """Replays recorded .asc, .blf, or .csv logs offline into the live Trace & Graphics pipeline."""
+    """Replays recorded or imported logs offline into the live Trace & Graphics pipeline."""
 
     def __init__(self, emit_callback: Callable[[dict[str, Any]], None]) -> None:
         self._emit = emit_callback
@@ -463,15 +476,30 @@ class OfflineLogReplayer:
         filepath: str | Path,
         speed: float = 1.0,
         channel_override: str | None = None,
+        known_channels: Collection[str] | None = None,
     ) -> ReplayStatus:
+        """Start a replay. ``known_channels`` are the channels that the callback can keep apart.
+
+        An imported .trc or .log file with other channels is refused, unless the override is set.
+        """
         # A stop or newer start can arrive during cancellation or the count pass.
         generation = self._generation + 1
         await self.stop()
         if generation != self._generation:
             return self.status
 
+        text_report = TextReport() if is_text_recording(Path(filepath)) else None
+        channels: set[str] = set()
+
         def count() -> int:
             total = 0
+            if text_report is not None:
+                for _, row in iter_text_rows(Path(filepath), text_report):
+                    if self._generation != generation:
+                        break
+                    channels.add(row[1])
+                    total += 1
+                return total
             for _ in _rows(Path(filepath), 1024):
                 if self._generation != generation:
                     break
@@ -481,6 +509,12 @@ class OfflineLogReplayer:
         total = await asyncio.to_thread(count)
         if generation != self._generation:
             return self.status
+        if known_channels is not None and not channel_override and (missing := channels.difference(known_channels)):
+            names = ", ".join(sorted(missing, key=lambda ch: (len(ch), ch)))
+            raise ValueError(
+                f"The recording uses channels that are not set up: {names}. "
+                "Add them, or choose one channel for the whole replay."
+            )
         frames = BusSessionLogger.iter_log_frames(filepath)
         self.status = ReplayStatus(
             active=True,
@@ -488,6 +522,7 @@ class OfflineLogReplayer:
             speed=speed,
             replayed_frames=0,
             total_frames=total,
+            warning=" ".join(text_report.messages()) or None if text_report is not None else None,
         )
         self._task = asyncio.create_task(self._run_replay(frames, speed, channel_override))
         return self.status

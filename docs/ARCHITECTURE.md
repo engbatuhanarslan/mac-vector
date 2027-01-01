@@ -78,7 +78,8 @@ mac-vector/
 │   │   ├── sim/
 │   │   │   └── traffic.py           # Realistic automotive Standard CAN + Extended CAN + J1939 + Multi-packet BAM/RTS-CTS simulator
 │   │   ├── logging_io/
-│   │   │   └── recorder.py          # python-can .asc, .blf, and .csv session logger and offline timed replayer
+│   │   │   ├── recorder.py          # python-can .asc, .blf, and .csv session logger and offline timed replayer
+│   │   │   └── text_formats.py      # Read-only import of PEAK .trc and candump .log files
 │   │   └── api/
 │   │       └── server.py            # FastAPI REST endpoints + high-throughput batched WebSocket broadcaster
 │   └── tests/
@@ -178,10 +179,10 @@ Sending on a physical interface also needs a `confirmation_token`. Without a mat
 | `DELETE` | `/api/transmit/jobs/{job_id}` | Stop and remove a periodic transmit job |
 | `POST` | `/api/logging/start` | Start recording live frames to `.asc`, `.blf`, or `.csv`. An existing filename returns `409`, and any current recording continues |
 | `POST` | `/api/logging/stop` | Stop recording and return file path & frame count |
-| `POST` | `/api/logging/upload` | Add an `.asc`, `.blf` or `.csv` file of up to 2 GB. An existing filename returns `409` |
-| `GET` | `/api/logging/files` | List recorded session log files (`.asc`, `.blf`, `.csv`) |
+| `POST` | `/api/logging/upload` | Add an `.asc`, `.blf`, `.csv`, PEAK `.trc` (1.0 to 2.1) or candump `.log` file of up to 2 GB. `.trc` and `.log` content is checked and other text returns `400`. An existing filename returns `409` |
+| `GET` | `/api/logging/files` | List recorded and imported log files (`.asc`, `.blf`, `.csv`, `.trc`, `.log`) |
 | `GET` | `/api/logging/download/{filename}` | Download a recorded `.asc`, `.blf`, or `.csv` file |
-| `POST` | `/api/replay/start` | Replay an existing or uploaded `.asc`, `.blf`, or `.csv` log into Trace & Graphics (with speed multiplier) |
+| `POST` | `/api/replay/start` | Replay an existing or uploaded log into Trace & Graphics (with speed multiplier). A `.trc` or `.log` file with a channel that is not set up returns `400`, unless `channel_override` is set |
 | `POST` | `/api/replay/stop` | Stop active offline log replay |
 
 ### Real-Time WebSocket Stream (`WS /ws/stream`)

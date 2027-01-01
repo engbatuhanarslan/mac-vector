@@ -30,6 +30,7 @@ from ..j1939.decoder import J1939TransportReassembler
 from ..logging_io.comparison import compare
 from ..logging_io.pdf_report import generate_pdf_report_from_log
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
+from ..logging_io.recording_reader import iter_frames
 from ..logging_io.j1939_diagnostics import (
     DEFAULT_MAX_FAULTS as DEFAULT_J1939_MAX_FAULTS,
     DEFAULT_MAX_FRAMES as DEFAULT_J1939_MAX_FRAMES,
@@ -1722,7 +1723,8 @@ class WorkspaceSessionCoordinator:
             yielded = 0
             if cap == 0:
                 return
-            for frame in BusSessionLogger.iter_log_frames(path):
+            frames, report = iter_frames(path)
+            for frame in frames:
                 if cancelled.is_set():
                     break
                 frame_ch = str(frame.get("channel") or "CAN1")
@@ -1747,6 +1749,8 @@ class WorkspaceSessionCoordinator:
                 yielded += 1
                 if yielded >= cap:
                     break
+            if report is not None and (messages := report.messages()):
+                script_context.log(f"{path.name}: {' '.join(messages)}")
 
         def _decode_frame(
             channel: str,
@@ -1792,7 +1796,7 @@ class WorkspaceSessionCoordinator:
             }
 
         selected = log_filename.strip() if isinstance(log_filename, str) and log_filename.strip() else None
-        return ReadOnlyScriptContext(
+        script_context = ReadOnlyScriptContext(
             list_channels=_list_channels,
             get_statistics=_get_statistics,
             list_logs=_list_logs,
@@ -1801,6 +1805,7 @@ class WorkspaceSessionCoordinator:
             selected_log=selected,
             cancelled=cancelled,
         )
+        return script_context
 
     def run_automation_script(
         self,

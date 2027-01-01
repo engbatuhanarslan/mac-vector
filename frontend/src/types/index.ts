@@ -348,6 +348,8 @@ export interface LogCompareEntry {
   filename: string;
   series: LogCompareSeries[];
   truncated: boolean;
+  /** Only for .trc and .log files. */
+  reading?: RecordingReadReport;
 }
 
 export interface LogCompareRequest {
@@ -387,6 +389,30 @@ export interface RecordingReadReport {
   relative_times: boolean;
   /** Changes of the ASC trigger block between two frames. Nothing was recorded in between. */
   recording_pause_count: number;
+  /** Only for imported .trc and .log files. */
+  source?: RecordingSource;
+}
+
+/** Facts about an imported PEAK TRC or candump file. */
+export interface RecordingSource {
+  /** For example "TRC 2.1" or "candump log". */
+  layout: string;
+  /** What the times count from: the start of the recording, or 1 January 1970 UTC. */
+  time_base: 'recording_start' | 'epoch';
+  /** Local time in the TRC header. The file does not name the time zone. */
+  recording_start: string | null;
+  /** App channel to the name in the file. null if the file does not name a channel. */
+  channel_names: Record<string, string | null>;
+  /** Frames without Rx or Tx in the file. They are returned as Rx. */
+  undirected_frame_count: number;
+  /** Status and event lines. */
+  other_line_count: number;
+  /** CAN XL and long J1939 frames. `truncated` is also true. */
+  unsupported_frame_count: number;
+  /** Lines that say that frames were lost during the recording. `truncated` is also true. */
+  loss_report_count: number;
+  /** Texts for the user. They do not make the result incomplete. */
+  notes: string[];
 }
 
 export interface TrafficSummary {
@@ -833,6 +859,8 @@ export interface UdsLogInspectResponse {
   is_extended: boolean;
   truncated: boolean;
   truncation_reason: string | null;
+  /** Only for .trc and .log files. */
+  reading?: RecordingReadReport;
   limits: {
     max_frames: number;
     max_records: number;
@@ -1018,7 +1046,9 @@ export interface RecordingReviewCursorValue {
 
 export interface RecordingReviewSummary {
   filename: string;
-  format: 'asc' | 'blf' | 'csv';
+  format: 'asc' | 'blf' | 'csv' | 'trc' | 'log';
+  /** Only for .trc and .log files. */
+  reading?: RecordingReadReport;
   size_bytes: number;
   frame_count: number;
   start_time: number | null;

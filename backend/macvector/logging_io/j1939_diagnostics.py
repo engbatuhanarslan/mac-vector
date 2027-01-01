@@ -1,6 +1,6 @@
 """Strictly passive, bounded offline SAE J1939 fault and network analyzer.
 
-Reads previously recorded local .asc/.blf/.csv logs via recording_reader.iter_recording.
+Reads previously recorded local logs via recording_reader.iter_recording.
 Decodes Address Claimed (PGN 60928), DM1 (PGN 65226), and DM2 (PGN 65227) from 29-bit
 frames and completed multi-packet (BAM / RTS-CTS) messages without transmitting on any bus.
 """

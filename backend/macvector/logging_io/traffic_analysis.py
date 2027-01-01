@@ -1,6 +1,6 @@
 """Strictly passive, bounded offline CAN log traffic profiler and anomaly inspector.
 
-Reads previously recorded local .asc/.blf/.csv logs via recording_reader.iter_recording.
+Reads previously recorded local logs via recording_reader.iter_recording.
 Zero side effects on live measurement, transmit scheduler, hardware, or DBC state.
 """
 
@@ -298,10 +298,10 @@ def analyze_traffic_log(
         unread_reason=(
             "recording_not_fully_read" if frame_limit_hit
             else "recording_incomplete" if report.incomplete_reason is not None
-            else "lines_skipped" if report.skipped_line_count
+            else "lines_skipped" if report.frames_missing
             else None
         ),
-        lines_skipped=report.skipped_line_count > 0,
+        lines_skipped=report.frames_missing,
         relative_times=report.relative_times,
     )
 

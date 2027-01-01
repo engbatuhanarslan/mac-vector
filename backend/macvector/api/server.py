@@ -884,11 +884,15 @@ def create_app(
         target = coordinator.logger.recordings_dir / Path(req.filename).name
         if not target.exists():
             raise HTTPException(status_code=404, detail=f"Recording '{req.filename}' not found")
-        st = await coordinator.replayer.start(
-            filepath=target,
-            speed=req.speed,
-            channel_override=req.channel_override,
-        )
+        try:
+            st = await coordinator.replayer.start(
+                filepath=target,
+                speed=req.speed,
+                channel_override=req.channel_override,
+                known_channels=coordinator.channels,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return st.__dict__
 
     @app.post("/api/replay/stop")

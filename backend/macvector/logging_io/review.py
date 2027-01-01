@@ -2,7 +2,7 @@
 exact cursor lookup, peak-preserving downsampling, and request cancellation.
 
 This module never transmits, never starts replay or measurement, and never mutates live
-coordinator state. It reads validated recording files (.asc, .blf, .csv) directly with
+coordinator state. It reads validated recording files directly with
 fixed memory and response limits.
 """
 
@@ -26,6 +26,8 @@ from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
 from ..models import CanFrameRecord, DecodedSignalValue, J1939FrameInfo
 from .recorder import BusSessionLogger
+from .recording_reader import ReadReport
+from .text_formats import is_text_recording, iter_text_rows
 
 MAX_REVIEW_SCAN_FRAMES = 5_000_000
 DEFAULT_TRACE_WINDOW_FRAMES = 250
@@ -76,6 +78,7 @@ class _RecordingIndex:
     asc_relative: bool = True
     blf_file_header: bytes = b""
     blf_start_timestamp: float = 0.0
+    reading: dict[str, Any] | None = None
     build_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
 
@@ -855,6 +858,59 @@ def _iter_blf_from_checkpoint(
         reader.stop()
 
 
+def _build_text_index(path: Path, size_bytes: int, mtime_ns: int) -> _RecordingIndex:
+    """Index a .trc or .log file. Its reader gives the byte offset of each frame."""
+    report = ReadReport()
+    channels: set[str] = set()
+    unique_keys: set[_FrameKey] = set()
+    checkpoints: list[_Checkpoint] = []
+    count = 0
+    offset = 0
+    truncated = has_out_of_order = False
+    low = high = previous = 0.0
+    for position, row in iter_text_rows(path, report):
+        if count >= MAX_REVIEW_SCAN_FRAMES:
+            truncated = True
+            break
+        ts = row[0]
+        in_chunk = count % INDEX_CHECKPOINT_STRIDE
+        if in_chunk == 0:
+            if count:
+                checkpoints.append(_Checkpoint(offset, count - INDEX_CHECKPOINT_STRIDE, low, high))
+            offset, low, high = position, ts, ts
+        elif ts < low:
+            low = ts
+        elif ts > high:
+            high = ts
+        if count and ts < previous:
+            has_out_of_order = True
+        previous = ts
+        channels.add(row[1])
+        if not row[8]:
+            unique_keys.add((row[1], row[3], row[5]))
+        count += 1
+    if count:
+        checkpoints.append(_Checkpoint(offset, len(checkpoints) * INDEX_CHECKPOINT_STRIDE, low, high))
+    start = min((cp.min_ts for cp in checkpoints), default=None)
+    end = max((cp.max_ts for cp in checkpoints), default=None)
+    return _RecordingIndex(
+        path=path, size_bytes=size_bytes, mtime_ns=mtime_ns, fmt=path.suffix.lstrip(".").lower(),
+        frame_count=count, start_time=start, end_time=end,
+        duration_s=end - start if start is not None and end is not None else 0.0,
+        channels=sorted(channels), has_out_of_order=has_out_of_order, truncated=truncated,
+        unique_frame_keys=unique_keys, checkpoints=checkpoints, reading=report.as_dict(),
+    )
+
+
+def _iter_text_from_checkpoint(
+    path: Path, cp: _Checkpoint, cancel_event: Event | None,
+) -> Iterator[_RawRow]:
+    for idx, (_, row) in enumerate(iter_text_rows(path, offset=cp.byte_offset), cp.frame_index):
+        if cancel_event is not None and (idx & 0xFF) == 0 and cancel_event.is_set():
+            return
+        yield (idx, *row[:9])
+
+
 def _get_or_build_index(path: Path) -> _RecordingIndex:
     stat = path.stat()
     key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
@@ -871,6 +927,8 @@ def _get_or_build_index(path: Path) -> _RecordingIndex:
         index = _build_asc_index(path, stat.st_size, stat.st_mtime_ns)
     elif fmt == "blf":
         index = _build_blf_index(path, stat.st_size, stat.st_mtime_ns)
+    elif is_text_recording(path):
+        index = _build_text_index(path, stat.st_size, stat.st_mtime_ns)
     else:
         raise ValueError(f"Unsupported log format: .{fmt}")
 
@@ -948,7 +1006,7 @@ def open_recording_review(
     """Open and index a validated recording for read-only timeline review."""
     index = _get_or_build_index(path)
     signals, signals_truncated = _build_signal_catalog(index, channel_dbc_ids, dbc_engine)
-    return {
+    result = {
         "filename": filename,
         "format": index.fmt,
         "size_bytes": index.size_bytes,
@@ -972,6 +1030,9 @@ def open_recording_review(
             "max_cursor_backscan": MAX_CURSOR_BACKSCAN_FRAMES,
         },
     }
+    if index.reading is not None:
+        result["reading"] = index.reading
+    return result
 
 
 def _find_seek_checkpoint_index(
@@ -1024,6 +1085,9 @@ def _iter_rows_from_checkpoint(
         )
     elif index.fmt == "blf" and index.checkpoints:
         yield from _iter_blf_from_checkpoint(index, cp_idx, cancel_event)
+    elif is_text_recording(index.path):
+        if index.checkpoints:
+            yield from _iter_text_from_checkpoint(index.path, index.checkpoints[cp_idx], cancel_event)
     else:
         for idx, frame in enumerate(BusSessionLogger.iter_log_frames(index.path)):
             if cancel_event is not None and (idx & 0xFF) == 0 and cancel_event.is_set():

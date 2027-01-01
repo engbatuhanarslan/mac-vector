@@ -1,6 +1,6 @@
 """Zero-dependency passive offline PDF 1.4 analysis report generator for CAN logs.
 
-Strictly read-only: parses local .asc, .blf, or .csv recordings with bounded
+Strictly read-only: parses local recordings with bounded
 scanning and produces multi-page PDF 1.4 bytes using only the Python standard
 library and built-in Type1 PDF fonts (Helvetica, Helvetica-Bold, Courier).
 """
@@ -17,7 +17,8 @@ from typing import Any
 
 from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
-from .recorder import BusSessionLogger, is_unidentified_error
+from .recorder import is_unidentified_error
+from .recording_reader import iter_frames
 
 MAX_PDF_REPORT_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_FRAMES = 500_000
@@ -315,6 +316,7 @@ class LogAnalysisSummary:
     top_ids: list[dict[str, Any]]
     anomalies: list[_AnomalyEvent]
     anomalies_truncated: bool
+    reading_notes: list[str] = field(default_factory=list)
 
 
 def _lookup_dbc_message_name(
@@ -414,7 +416,7 @@ def analyze_log_for_report(
     error_bucket_channels: dict[int, set[str]] = {}
     error_bucket_counts: dict[int, int] = {}
 
-    rows = BusSessionLogger.iter_log_frames(path)
+    rows, report = iter_frames(path)
     try:
         for frame in rows:
             if scanned_frames >= max_frames:
@@ -734,6 +736,7 @@ def analyze_log_for_report(
         top_ids=top_ids,
         anomalies=anomalies,
         anomalies_truncated=anomalies_truncated,
+        reading_notes=[*report.messages(), *report.source_notes()] if report is not None else [],
     )
 
 
@@ -1023,6 +1026,16 @@ def _draw_header_banner(pdf: _PdfBuilder, summary: LogAnalysisSummary) -> None:
             pdf.text(_MARGIN_L + 10.0, ny, line, font="F1", size=8.0, rgb=(0.45, 0.22, 0.06))
             ny -= 11.0
         pdf.move_down(warn_h + 8.0)
+
+    if summary.reading_notes:
+        reading_lines = [line for note in summary.reading_notes for line in _wrap_text(note, 94)]
+        pdf.ensure_space(20.0 + len(reading_lines) * 11.0)
+        pdf.text(_MARGIN_L, pdf.current_y - 9.0, "ABOUT THE IMPORTED FILE", font="F2", size=8.0, rgb=(0.57, 0.25, 0.05))
+        pdf.move_down(20.0)
+        for line in reading_lines:
+            pdf.text(_MARGIN_L, pdf.current_y, line, font="F1", size=8.0, rgb=(0.2, 0.25, 0.32))
+            pdf.move_down(11.0)
+        pdf.move_down(4.0)
 
     if summary.notes:
         note_lines = _wrap_text(summary.notes, 94)

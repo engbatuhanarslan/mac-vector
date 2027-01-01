@@ -1,6 +1,6 @@
 """Strictly passive offline UDS (ISO 14229-1) + Classic CAN ISO-TP (ISO 15765-2) log viewer.
 
-Reads previously recorded local CAN logs (.asc, .blf, .csv) via BusSessionLogger.iter_log_frames.
+Reads previously recorded local CAN logs via recording_reader.iter_frames.
 No active diagnosis, transmission, ECU access, key derivation, or security access operations.
 """
 
@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .recorder import BusSessionLogger
+from .recording_reader import iter_frames
 
 MAX_UDS_LOG_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_FRAMES = 500_000
@@ -527,7 +527,7 @@ def inspect_uds_log(
             ),
         )
 
-    rows = BusSessionLogger.iter_log_frames(path)
+    rows, report = iter_frames(path)
     try:
         for frame in rows:
             if scanned_frames >= bounded_frames:
@@ -839,7 +839,15 @@ def inspect_uds_log(
             if not flush_incomplete(key, reason):
                 break
 
+    extra: dict[str, Any] = {}
+    if report is not None:
+        extra["reading"] = report.as_dict()
+        if messages := report.messages():
+            truncated = True
+            truncation_reason = " ".join([*([truncation_reason] if truncation_reason else []), *messages])
+
     return {
+        **extra,
         "filename": filename,
         "channel": clean_channel,
         "request_id": request_id,

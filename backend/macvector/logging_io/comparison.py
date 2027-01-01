@@ -7,7 +7,8 @@ from typing import Any
 
 from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
-from .recorder import BusSessionLogger
+from .recording_reader import iter_frames
+from .text_formats import is_text_recording
 
 _Point = tuple[float, float]
 _Bucket = tuple[int, _Point, int, _Point]
@@ -111,7 +112,8 @@ def _python_scan(path: Path, engine: DbcEngine, channels: dict[str, list[str]]) 
             graph[key].push((t, float(v)))
             truncated |= graph[key].count > 2000
 
-    for i, frame in enumerate(BusSessionLogger.iter_log_frames(path)):
+    frames, report = iter_frames(path)
+    for i, frame in enumerate(frames):
         if i >= 20_000_000:
             raise ValueError("Comparison exceeds 20 million frames")
         ts = frame["timestamp"]
@@ -133,14 +135,16 @@ def _python_scan(path: Path, engine: DbcEngine, channels: dict[str, list[str]]) 
         if completed:
             collect(channel, ts, completed.synthetic_can_id, completed.payload, True,
                     completed.j1939_info.pgn)
-    return truncated, [(key, s.unit, s.finish()) for key, s in sorted(graph.items())]
+    return (truncated, [(key, s.unit, s.finish()) for key, s in sorted(graph.items())],
+            report.as_dict() if report is not None else None)
 
 
 def compare(paths: list[tuple[str, Path]], engine: DbcEngine,
             channels: dict[str, list[str]]) -> dict[str, Any]:
     native = getattr(j1939._rust_core, "compare_logs", None)
     results = (None, None)
-    if native:
+    # The native scan does not know .trc and .log files.
+    if native and not any(is_text_recording(path) for _, path in paths):
         results = native(tuple(str(path) for _, path in paths), _bindings(engine, channels))
     logs = []
     for (name, path), result in zip(paths, results, strict=True):
@@ -150,9 +154,11 @@ def compare(paths: list[tuple[str, Path]], engine: DbcEngine,
                 result = _python_scan(path, engine, channels)
             except Exception as exc:
                 raise ValueError(f"Failed to read recording '{name}': {exc}") from exc
-        truncated, series = result
+        truncated, series, *reading = result
         logs.append({"filename": name, "truncated": truncated, "series": [
             {"key": key, "unit": unit, "points": [{"t": t, "v": v} for t, v in points]}
             for key, unit, points in series
         ]})
+        if reading and reading[0] is not None:
+            logs[-1]["reading"] = reading[0]
     return {"logs": logs}
