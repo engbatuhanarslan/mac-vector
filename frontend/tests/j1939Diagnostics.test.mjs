@@ -370,6 +370,12 @@ test('item 11: data packets without a transfer and transfers cut by the frame li
   const html = render({ initialResult: r });
   assert.match(html, /2 stray packets</);
   assert.deepEqual(total(html), ['—', 'not known']);
+  // The unit row does not say more than the notice.
+  for (const field of ['data_packets_without_transfer', 'incomplete_transfers', 'transfers_open_at_frame_limit']) {
+    const lost = (n) => unit({ [field]: 1, dm2_seen: true, dm2_count: 1, valid_dm2_count: 1, previously_active_fault_count: n });
+    assert.deepEqual([utils.describeUnitDm1(lost(0)), utils.describeUnitDm2(lost(0)), utils.describeUnitDm2(lost(3))],
+      ['None in readable DM1', '—', 'at least 3']);
+  }
   const silent = unit({ dm1_seen: false, dm1_count: 0, valid_dm1_count: 0, data_packets_without_transfer: 1 });
   assert.match(notice(result({ summary: { dm1_message_count: 0, valid_dm1_message_count: 0 }, units: [silent] })).detail, /1 data packet belongs/);
 

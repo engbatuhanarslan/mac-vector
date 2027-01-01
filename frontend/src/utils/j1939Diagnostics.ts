@@ -230,6 +230,10 @@ export function describeDm1Total({ summary, control_units: units, faults }: J193
   return null;
 }
 
+/** A multi-packet message of this unit was lost. It can be a DM1 or a DM2, so a missing fault proves nothing. */
+const hasLostMessages = (unit: J1939ControlUnit): boolean =>
+  unit.incomplete_transfers + unit.transfers_open_at_frame_limit + unit.data_packets_without_transfer > 0;
+
 export function describeUnitDm1(unit: J1939ControlUnit): string {
   if (!unit.dm1_seen) return 'No DM1 seen';
   if (unit.active_fault_count || unit.cleared_fault_count) {
@@ -241,14 +245,15 @@ export function describeUnitDm1(unit: J1939ControlUnit): string {
   }
   if (unit.dm1_faults_left_out) return 'Reported, not listed';
   if (unit.valid_dm1_count === 0) return 'DM1 not readable';
-  return unit.valid_dm1_count < unit.dm1_count ? 'None in readable DM1' : 'None reported';
+  return unit.valid_dm1_count < unit.dm1_count || hasLostMessages(unit) ? 'None in readable DM1' : 'None reported';
 }
 
-/** The count is exact only when every DM2 was readable and no fault was left out. */
+/** The count is exact only when every DM2 was readable, no message was lost and no fault was left out. */
 export function describeUnitDm2(unit: J1939ControlUnit): string {
   const count = unit.previously_active_fault_count;
   if (unit.dm2_faults_left_out) return `at least ${Math.max(count, 1)}`;
-  if (unit.valid_dm2_count > 0 && unit.valid_dm2_count >= unit.dm2_count) return String(count);
+  const allRead = unit.valid_dm2_count > 0 && unit.valid_dm2_count >= unit.dm2_count;
+  if (allRead && !hasLostMessages(unit)) return String(count);
   return count > 0 ? `at least ${count}` : '—';
 }
 
