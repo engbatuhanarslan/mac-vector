@@ -7,13 +7,13 @@ public static class Probe {
   static extern SafeFileHandle CreateFileW(string n, uint access, uint share, IntPtr s, uint disp, uint flags, IntPtr t);
   static int Try(string p, uint access, uint share) { using (var h = CreateFileW(p, access, share, IntPtr.Zero, 3, 0, IntPtr.Zero)) return h.IsInvalid ? Marshal.GetLastWin32Error() : 0; }
   // D = opening for delete fails (what DeleteFile meets), X = someone has it open at all
-  public static string[] Run(string[] files, int ms) {
+  public static string[] Run(string[] files, int ms, Func<string,string[]> find) {
     var hits = new Dictionary<string,int[]>(); var who = new Dictionary<string,string>(); var t = Stopwatch.StartNew();
     while (t.ElapsedMilliseconds < ms) foreach (var f in files) {
       int d = Try(f, 0x00010000, 7), x = d == 0 ? Try(f, 0x80000000, 0) : d;
       if (d == 0 && x == 0) continue;
       int now = (int)t.ElapsedMilliseconds; string k = f + (d != 0 ? " D" + d : " X" + x);
-      if (!hits.ContainsKey(k)) { hits[k] = new[] { now, now, 0 }; who[k] = string.Join(",", FileHolders.Find(f)); }
+      if (!hits.ContainsKey(k)) { hits[k] = new[] { now, now, 0 }; who[k] = string.Join(",", find(f)); }
       hits[k][1] = now; hits[k][2]++;
     }
     var r = new List<string>(); foreach (var k in hits.Keys) r.Add(k + " first=" + hits[k][0] + "ms last=" + hits[k][1] + "ms n=" + hits[k][2] + " by=[" + who[k] + "]");
@@ -21,6 +21,7 @@ public static class Probe {
   }
 }
 '@
+$find = [Delegate]::CreateDelegate([Func[string, string[]]], [FileHolders].GetMethod('Find'))
 $base = "$env:RUNNER_TEMP\MacVector-stress"
 function Install($app) {
   $p = Start-Process $Setup -ArgumentList '/S', '/currentuser', "/D=$app" -Wait -PassThru
@@ -34,13 +35,14 @@ try { Get-MpPreference | Format-List DisableRealtimeMonitoring, ExclusionPath } 
 Get-Service WinDefend, WSearch, SysMain, PcaSvc, CDPSvc -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType
 Get-Volume | Format-Table DriveLetter, FileSystemType, Size
 "== $Mode"
+if ($Mode -ne 'provoke') {
 $failed = 0
 foreach ($round in 1..$Rounds) {
   $app = if ($Mode -eq 'same') { $base } else { "$base-$round" }
   Install $app
   if ($Mode -eq 'probe') {
     $files = @(Get-ChildItem $app -File | Where-Object Extension -in '.exe', '.dll', '.pak', '.bin' | ForEach-Object FullName) + "$app\resources\app.asar" + "$app\resources\backend\macvector-engine\macvector-engine.exe"
-    [Probe]::Run($files, 6000) | ForEach-Object { "probe round ${round}: $($_.Replace($app, ''))" }
+    [Probe]::Run($files, 3000, $find) | ForEach-Object { "probe round ${round}: $($_.Replace($app, ''))" }
   }
   $clock = [Diagnostics.Stopwatch]::StartNew()
   $p = Start-Process "$app\$UninstallerName" -ArgumentList '/S', '/currentuser', "_?=$app" -Wait -PassThru
@@ -55,6 +57,8 @@ foreach ($round in 1..$Rounds) {
   Remove-Item $app -Recurse -Force -ErrorAction SilentlyContinue
 }
 "SUMMARY mode=$Mode rounds=$Rounds failed=$failed"
+
+exit 0 }
 
 "== provoked"
 function Provoke([string]$name, [string]$file, [string]$share, [bool]$inPlace) {
