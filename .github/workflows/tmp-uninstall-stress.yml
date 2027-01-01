@@ -6,9 +6,19 @@ permissions:
   contents: read
   actions: read
 jobs:
-  new-check-on-old-package:
+  race:
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6, 7, 8]
+        mode: [delay, deletable]
+        exclude:
+          - { mode: deletable, copy: 5 }
+          - { mode: deletable, copy: 6 }
+          - { mode: deletable, copy: 7 }
+          - { mode: deletable, copy: 8 }
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -17,16 +27,5 @@ jobs:
           path: package
           run-id: 53068238781
           github-token: ${{ github.token }}
-      - name: Held file (expected to fail)
-        shell: pwsh
-        run: |
-          . ./scripts/windows/installer_checks.ps1
-          Test-UninstallWithHeldFile (Get-Item package/*.exe).FullName "$env:RUNNER_TEMP\MacVector-installed"
-      - name: Plain round (folder left?)
-        if: always()
-        shell: pwsh
-        run: |
-          . ./scripts/windows/installer_checks.ps1
-          $app = "$env:RUNNER_TEMP\MacVector-plain"
-          Install-MacVector (Get-Item package/*.exe).FullName $app
-          Uninstall-MacVector $app
+      - shell: pwsh
+        run: ./scripts/tmp_stress.ps1 -Setup (Get-Item package/*.exe).FullName -Mode ${{ matrix.mode }} -Rounds ${{ matrix.mode == 'delay' && 20 || 8 }}
