@@ -67,7 +67,8 @@ test('the hardware screen shows a failed scan, also before the first good one', 
   assert.match(failed, /Unknown, the hardware scan failed\./);
   // Without a scan the interface of the channel still shows, and nothing says "none detected".
   assert.match(failed, /<option value="pcan" selected="">pcan \[not scanned\]<\/option>/);
-  assert.doesNotMatch(failed, /none detected/);
+  assert.match(failed, /Hardware channels are not known/);
+  assert.doesNotMatch(failed, /none detected|No hardware channels detected/);
   assert.doesNotMatch(render({}), /hardware-scan-error/);
   const pcan = { interface: 'pcan', title: 'PEAK', driver_available: true, detected_channels: [], supports_fd: false, notes: '' };
   assert.match(render({ hardwareScanError: BUSY, interfaces: [pcan] }), /from the last successful scan/);

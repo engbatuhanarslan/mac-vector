@@ -901,7 +901,9 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       </div>
                     ) : (
                       <span className="text-muted-xs">
-                        {selectedHw && !selectedHw.driver_available
+                        {!selectedHw
+                          ? 'Hardware channels are not known, because there is no scan result.'
+                          : !selectedHw.driver_available
                           ? 'No channels detected (driver library missing).'
                           : emptyHwCallout?.isScanFailure
                           ? 'Scan failed — see error above.'
