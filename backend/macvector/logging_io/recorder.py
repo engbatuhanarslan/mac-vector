@@ -21,6 +21,7 @@ from typing import Any, BinaryIO, Callable, Iterator, Literal
 import can
 
 from ..j1939 import decoder as j1939
+from ..timing import sleep_for, sleep_until
 
 _LOG = logging.getLogger(__name__)
 
@@ -506,14 +507,20 @@ class OfflineLogReplayer:
         speed: float,
         channel_override: str | None,
     ) -> None:
-        prev_ts = None
+        prev_ts: float | None = None
+        last_emit: float | None = None
         try:
             while batch := await asyncio.to_thread(lambda: list(islice(frames, 512))):
                 for item in batch:
                     ts = item["timestamp"]
                     if prev_ts is not None and ts > prev_ts:
-                        await asyncio.sleep(min((ts - prev_ts) / max(speed, 0.1), 0.5))
+                        gap_s = min((ts - prev_ts) / max(speed, 0.1), 0.5)
+                        if last_emit is not None:
+                            await sleep_until(last_emit + gap_s)
+                        else:
+                            await sleep_for(gap_s)
                     prev_ts = ts
+                    last_emit = time.perf_counter()
                     item["timestamp"] = time.time()
                     if channel_override:
                         item["channel"] = channel_override
