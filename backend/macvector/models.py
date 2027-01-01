@@ -211,6 +211,7 @@ class TrafficAnalysisRequest(BaseModel):
     bucket_count: int = Field(default=60, ge=10, le=240)
     max_frames: int = Field(default=500_000, ge=1, le=2_000_000)
     max_anomalies: int = Field(default=200, ge=1, le=500)
+    cycle_tolerance_pct: float = Field(default=20.0, ge=0, le=1_000)
 
 
 class J1939DiagnosticsRequest(BaseModel):

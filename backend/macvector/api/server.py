@@ -750,6 +750,7 @@ def create_app(
                 bucket_count=req.bucket_count,
                 max_frames=req.max_frames,
                 max_anomalies=req.max_anomalies,
+                cycle_tolerance_pct=req.cycle_tolerance_pct,
                 channel_dbc_ids=channel_dbc_ids,
                 dbc_engine=dbc_snapshot,
             )

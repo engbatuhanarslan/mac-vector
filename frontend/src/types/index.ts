@@ -365,6 +365,8 @@ export interface TrafficAnalysisRequest {
   bucket_count?: number;
   max_frames?: number;
   max_anomalies?: number;
+  /** Allowed delay over the DBC cycle time, 0 to 1000 percent. Default 20. */
+  cycle_tolerance_pct?: number;
 }
 
 export interface TrafficChannelShare {
@@ -445,11 +447,74 @@ export interface TrafficAnomaly {
   details: string;
 }
 
+export type CycleCheckResult = 'late' | 'missing' | 'not_checked' | 'within_limits';
+
+export type CycleCheckReason =
+  | 'never_seen'
+  | 'no_cycle_time'
+  | 'event_message'
+  | 'too_few_frames'
+  | 'time_jumps_back'
+  | 'sent_only'
+  | 'seen_with_other_id'
+  | 'channel_not_recorded'
+  | 'recording_not_fully_read';
+
+/** The end of a late interval. It started `interval_ms` before `timestamp`. */
+export interface CycleCheckMoment {
+  timestamp: number;
+  relative_time: number;
+  interval_ms: number;
+}
+
+/** One received DBC message (J1939: one per source address), or one that was not received. */
+export interface CycleCheckMessage {
+  channel: string;
+  message_name: string;
+  dbc_filename: string | null;
+  arbitration_id: number;
+  id_hex: string;
+  is_extended: boolean;
+  /** Only for J1939 messages. */
+  pgn: number | null;
+  source_address: number | null;
+  destination_address: number | null;
+  expected_ms: number | null;
+  /** The message has no value of its own; the DBC file default was used. */
+  expected_is_dbc_default: boolean;
+  limit_ms: number | null;
+  frame_count: number;
+  median_interval_ms: number | null;
+  longest_interval_ms: number | null;
+  /** Null when the message was not checked. */
+  late_interval_count: number | null;
+  first_late: CycleCheckMoment | null;
+  worst_late: CycleCheckMoment | null;
+  /** Set when the message stopped while its channel went on. Counted as one late interval. */
+  silent_at_end_ms: number | null;
+  result: CycleCheckResult;
+  reason: CycleCheckReason | null;
+  reason_text: string | null;
+}
+
+export interface CycleCheck {
+  tolerance_pct: number;
+  note: string;
+  dbc_loaded: boolean;
+  /** Some received messages are not in the list. */
+  stream_limit_reached: boolean;
+  counts: Record<CycleCheckResult, number>;
+  channels: { channel: string; dbc_message_count: number; dbc_messages_received: number }[];
+  /** Late first (worst first), then missing, not checked and within limits. */
+  messages: CycleCheckMessage[];
+}
+
 export interface TrafficAnalysisResponse {
   summary: TrafficSummary;
   timeline: TrafficTimelineBucket[];
   id_stats: TrafficIdStat[];
   anomalies: TrafficAnomaly[];
+  cycle_check: CycleCheck;
 }
 
 export interface J1939DiagnosticsRequest {

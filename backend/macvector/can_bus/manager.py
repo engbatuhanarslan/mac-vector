@@ -36,6 +36,7 @@ from ..logging_io.j1939_diagnostics import (
     DEFAULT_MAX_TIMELINE_EVENTS,
     analyze_j1939_log,
 )
+from ..logging_io.cycle_checks import DEFAULT_CYCLE_TOLERANCE_PCT
 from ..logging_io.traffic_analysis import (
     DEFAULT_BUCKET_COUNT,
     DEFAULT_MAX_ANOMALIES,
@@ -1558,6 +1559,7 @@ class WorkspaceSessionCoordinator:
         bucket_count: int = DEFAULT_BUCKET_COUNT,
         max_frames: int = DEFAULT_TRAFFIC_MAX_FRAMES,
         max_anomalies: int = DEFAULT_MAX_ANOMALIES,
+        cycle_tolerance_pct: float = DEFAULT_CYCLE_TOLERANCE_PCT,
         channel_dbc_ids: dict[str, list[str]] | None = None,
         dbc_engine: DbcEngine | None = None,
     ) -> dict[str, Any]:
@@ -1577,6 +1579,7 @@ class WorkspaceSessionCoordinator:
             bucket_count=bucket_count,
             max_frames=max_frames,
             max_anomalies=max_anomalies,
+            cycle_tolerance_pct=cycle_tolerance_pct,
             channel_dbc_ids=active_bindings,
             dbc_engine=active_dbc,
         )

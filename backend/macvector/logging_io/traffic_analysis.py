@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..dbc.engine import DbcEngine
-from ..j1939 import decoder as j1939
+from .cycle_checks import DEFAULT_CYCLE_TOLERANCE_PCT, CycleChecker, lookup_dbc_message
 from .recorder import BusSessionLogger, is_unidentified_error
 
 MAX_TRAFFIC_LOG_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
@@ -51,24 +51,8 @@ def _lookup_dbc_message_name(
     is_extended: bool,
 ) -> str | None:
     """Read-only lookup of DBC message name for (channel, arbitration_id, is_extended)."""
-    if dbc_engine is None or not channel_dbc_ids:
-        return None
-    ids = channel_dbc_ids.get(channel)
-    if not ids:
-        return None
-    pgn = j1939.extract_pgn_from_dbc_frame_id(arbitration_id) if is_extended else None
-    for dbc_id in ids:
-        loaded = dbc_engine.get_loaded(dbc_id)
-        if loaded is None:
-            continue
-        msg = loaded.frame_index.get(arbitration_id)
-        if msg is not None and bool(msg.is_extended_frame) != is_extended:
-            msg = None
-        if msg is None and is_extended and pgn is not None:
-            msg = loaded.pgn_index.get(pgn)
-        if msg is not None:
-            return msg.name
-    return None
+    found = lookup_dbc_message(dbc_engine, channel_dbc_ids, channel, arbitration_id, is_extended)
+    return found[1].name if found is not None else None
 
 
 @dataclass
@@ -170,6 +154,7 @@ def analyze_traffic_log(
     max_anomalies: int = DEFAULT_MAX_ANOMALIES,
     channel_dbc_ids: dict[str, list[str]] | None = None,
     dbc_engine: DbcEngine | None = None,
+    cycle_tolerance_pct: float = DEFAULT_CYCLE_TOLERANCE_PCT,
 ) -> dict[str, Any]:
     """Passively profile offline CAN log traffic and detect factual anomalies."""
     channel_filter = channel.strip() if isinstance(channel, str) and channel.strip() else None
@@ -190,6 +175,13 @@ def analyze_traffic_log(
         raise ValueError(
             f"Recording '{filename}' exceeds the 512 MiB traffic analysis limit."
         )
+
+    cycles = CycleChecker(
+        channel_dbc_ids=channel_dbc_ids,
+        dbc_engine=dbc_engine,
+        channel_filter=channel_filter,
+        tolerance_pct=cycle_tolerance_pct,
+    )
 
     truncation_reasons: list[str] = []
     truncated = False
@@ -235,6 +227,7 @@ def analyze_traffic_log(
                 max_ts = ts
 
             total_frames += 1
+            cycles.feed(frame)
             direction = "Tx" if frame["direction"] == "Tx" else "Rx"
             if direction == "Tx":
                 tx_frames += 1
@@ -293,6 +286,12 @@ def analyze_traffic_log(
         for ch, cnt in sorted(channel_counts.items(), key=lambda item: (-item[1], item[0]))
     ]
 
+    cycle_check = cycles.result(
+        origin=min_ts,
+        channels_seen=set(channel_counts),
+        unread_reason="recording_not_fully_read" if frame_limit_hit else None,
+    )
+
     if total_frames == 0 or min_ts is None or max_ts is None:
         return {
             "summary": {
@@ -319,6 +318,7 @@ def analyze_traffic_log(
             "timeline": [],
             "id_stats": [],
             "anomalies": [],
+            "cycle_check": cycle_check,
         }
 
     duration_s = max(0.0, max_ts - min_ts)
@@ -565,4 +565,5 @@ def analyze_traffic_log(
         "timeline": timeline,
         "id_stats": id_stats,
         "anomalies": anomalies,
+        "cycle_check": cycle_check,
     }
