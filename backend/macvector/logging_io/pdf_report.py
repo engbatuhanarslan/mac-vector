@@ -17,7 +17,7 @@ from typing import Any
 
 from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
-from .recorder import BusSessionLogger
+from .recorder import BusSessionLogger, is_unidentified_error
 
 MAX_PDF_REPORT_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_FRAMES = 500_000
@@ -506,6 +506,8 @@ def analyze_log_for_report(
             if is_fd:
                 ch_acc.fd += 1
 
+            if is_unidentified_error(frame):
+                continue
             key = (ch, arb_id, is_ext, direction)
             acc = id_map.get(key)
             if acc is None:

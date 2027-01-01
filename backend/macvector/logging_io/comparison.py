@@ -117,16 +117,18 @@ def _python_scan(path: Path, engine: DbcEngine, channels: dict[str, list[str]]) 
         ts = frame["timestamp"]
         if i == 0:
             start = ts
+        if frame["is_error"]:
+            continue
         channel, arb, data = frame["channel"], frame["arbitration_id"], frame["data"]
         extended = frame["is_extended"]
         completed = None
-        if extended and not frame["is_error"]:
+        if extended:
             info, completed = tp.feed(channel, ts, arb, data)
             pgn = info.pgn
             if tp.pending_count > 1024:
                 raise ValueError("Too many concurrent TP sessions")
         else:
-            pgn = j1939.extract_pgn_from_dbc_frame_id(arb) if extended else None
+            pgn = None
         collect(channel, ts, arb, data, extended, pgn)
         if completed:
             collect(channel, ts, completed.synthetic_can_id, completed.payload, True,

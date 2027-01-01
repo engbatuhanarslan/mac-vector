@@ -208,7 +208,29 @@ fn parse_asc<'a>(
     mut fields: impl Iterator<Item = &'a str>,
     base: u32,
 ) -> Option<Frame> {
-    let (a, b) = (fields.next()?, fields.next()?);
+    let a = fields.next()?;
+    let is_error = |s: &str| {
+        s.get(..10)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ErrorFrame"))
+    };
+    // Classic: "<channel> ErrorFrame". FD: "<channel> <direction> ErrorFrame".
+    // The line has no CAN ID. Match the defaults that python-can reports for it.
+    let unidentified_error = |direction: &str| Frame {
+        time,
+        channel: format!("CAN{ch}"),
+        direction: direction.into(),
+        extended: true,
+        fd,
+        error: true,
+        ..Default::default()
+    };
+    if !fd && is_error(a) {
+        return Some(unidentified_error("Rx"));
+    }
+    let b = fields.next()?;
+    if fd && is_error(b) {
+        return Some(unidentified_error(if a == "Rx" { "Rx" } else { "Tx" }));
+    }
     let old = fd && !matches!(a, "Rx" | "Tx" | "TxRq");
     let (id, dir) = if fd && !old { (b, a) } else { (a, b) };
     let extended = id.ends_with(['x', 'X']);

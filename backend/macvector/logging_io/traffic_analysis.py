@@ -13,7 +13,7 @@ from typing import Any
 
 from ..dbc.engine import DbcEngine
 from ..j1939 import decoder as j1939
-from .recorder import BusSessionLogger
+from .recorder import BusSessionLogger, is_unidentified_error
 
 MAX_TRAFFIC_LOG_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_FRAMES = 500_000
@@ -257,6 +257,8 @@ def analyze_traffic_log(
             if bitrate is not None:
                 total_bits += _estimate_frame_bits(is_extended, is_fd, len(data))
 
+            if is_unidentified_error(frame):
+                continue
             key = (ch, arb, is_extended, direction)
             tracker = id_trackers.get(key)
             if tracker is None:
@@ -390,13 +392,16 @@ def analyze_traffic_log(
                 bucket_errors[b_idx] += 1
             if bitrate is not None:
                 bucket_bits[b_idx] += _estimate_frame_bits(is_extended, is_fd, dlc)
-            if len(bucket_ids[b_idx]) < MAX_UNIQUE_ID_KEYS:
+            unidentified = is_unidentified_error(frame)
+            if not unidentified and len(bucket_ids[b_idx]) < MAX_UNIQUE_ID_KEYS:
                 bucket_ids[b_idx].add((ch, arb, is_extended))
 
             sec_key = int(math.floor(rel_s))
             if sec_key in sec_bins or len(sec_bins) < max_sec_bins:
                 sec_bins[sec_key] = sec_bins.get(sec_key, 0) + 1
 
+            if unidentified:
+                continue
             key = (ch, arb, is_extended, direction)
             id_hex = format_can_id_hex(arb, is_extended)
 

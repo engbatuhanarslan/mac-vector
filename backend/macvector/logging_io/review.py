@@ -476,8 +476,6 @@ def _iter_asc_from_offset(
                 rdr = can.ASCReader(io.StringIO(line + "\n"), base=asc_base, relative_timestamp=asc_relative)
                 try:
                     for m in rdr:
-                        if m.is_error_frame and not m.arbitration_id and not m.data:
-                            continue
                         ch = f"CAN{m.channel + 1}" if isinstance(m.channel, int) else "CAN1"
                         yield (
                             idx,
@@ -556,20 +554,19 @@ def _build_asc_index(path: Path, size_bytes: int, mtime_ns: int) -> _RecordingIn
 
             fast = _parse_asc_line_fast(line, base_radix)
             if fast is not None:
-                ts, ch, _dir, arb, _data, ext, _fd, _rem, _err = fast
+                ts, ch, _dir, arb, _data, ext, _fd, _rem, is_error = fast
             else:
                 try:
                     rdr = can.ASCReader(io.StringIO(line + "\n"), base=asc_base, relative_timestamp=asc_relative)
                     try:
                         parsed_any = False
                         for m in rdr:
-                            if m.is_error_frame and not m.arbitration_id and not m.data:
-                                continue
                             parsed_any = True
                             ts = float(m.timestamp)
                             ch = f"CAN{m.channel + 1}" if isinstance(m.channel, int) else "CAN1"
                             arb = int(m.arbitration_id)
                             ext = bool(m.is_extended_id)
+                            is_error = bool(m.is_error_frame)
                             break
                         if not parsed_any:
                             continue
@@ -598,7 +595,8 @@ def _build_asc_index(path: Path, size_bytes: int, mtime_ns: int) -> _RecordingIn
             prev_ts = ts
 
             channels_set.add(ch)
-            unique_keys.add((ch, arb, ext))
+            if not is_error:
+                unique_keys.add((ch, arb, ext))
             frame_count += 1
             chunk_count += 1
 
@@ -740,8 +738,6 @@ def _build_blf_index(path: Path, size_bytes: int, mtime_ns: int) -> _RecordingIn
 
             reader._tail = b""
             for m in reader._parse_container(buf):
-                if m.is_error_frame and not m.arbitration_id and not m.data:
-                    continue
                 if frame_count >= MAX_REVIEW_SCAN_FRAMES:
                     truncated = True
                     break
@@ -761,7 +757,8 @@ def _build_blf_index(path: Path, size_bytes: int, mtime_ns: int) -> _RecordingIn
                     has_out_of_order = True
                 prev_ts = ts
                 channels_set.add(ch)
-                unique_keys.add((ch, arb, ext))
+                if not m.is_error_frame:
+                    unique_keys.add((ch, arb, ext))
                 frame_count += 1
 
             if c_min_ts is not None and c_max_ts is not None:
@@ -838,8 +835,6 @@ def _iter_blf_from_checkpoint(
             for m in reader._parse_container(buf):
                 if cancel_event is not None and (idx & 0xFF) == 0 and cancel_event.is_set():
                     return
-                if m.is_error_frame and not m.arbitration_id and not m.data:
-                    continue
                 ch = f"CAN{m.channel + 1}" if isinstance(m.channel, int) else "CAN1"
                 yield (
                     idx,

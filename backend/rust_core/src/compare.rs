@@ -172,7 +172,10 @@ fn scan(path: &str, bindings: &Bindings) -> io::Result<Output> {
             return Err(io::Error::other("Comparison exceeds 20 million frames"));
         }
         let start = *origin.get_or_insert(f.time);
-        let assembled = if f.extended && !f.error {
+        if f.error {
+            continue;
+        }
+        let assembled = if f.extended {
             tp.feed(&f.channel, f.time, f.id, &f.data)
         } else {
             None

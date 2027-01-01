@@ -184,9 +184,10 @@ else:
 
     for frame in mv.iter_log(target, limit=50000):
         total += 1
-        id_counts[frame["id_hex"]] += 1
         if frame["is_error"]:
             errors += 1
+        else:
+            id_counts[frame["id_hex"]] += 1
         if frame["is_fd"]:
             fd_frames += 1
         if frame["is_extended"]:
