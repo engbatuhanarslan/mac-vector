@@ -207,16 +207,27 @@ async function main() {
   // Nothing below may run on real hardware.
   if (!check(virtual, 'only virtual channels are enabled')) return;
 
-  const start = '#btn-toggle-measurement';
+  // A small screen starts with the sidebar folded. Open it for the shortcut labels, then close it:
+  // while it is open there, the workspace behind it is not drawn.
+  const folded = await exists('#btn-toggle-sidebar[aria-expanded="false"]');
+  if (folded) await click('#btn-toggle-sidebar');
   const label = MAC ? '⌘R' : 'Ctrl+R';
-  // A small screen starts with the sidebar folded; open it so the shortcuts are on the screenshots.
-  if (await exists('#btn-toggle-sidebar[aria-expanded="false"]')) await click('#btn-toggle-sidebar');
   await until(`${label} in the window`, async () => (await text('body')).includes(label));
   check(true, `shortcuts read ${label}`);
-  const size = await evaluate('[window.innerWidth, window.innerHeight, document.getElementById("root").childElementCount]');
-  check(size[0] >= 800 && size[1] >= 500 && size[2] > 0, 'the window renders', `${size[0]}x${size[1]}`);
+  const workspace = () => evaluate('Math.round(document.querySelector(".pulse-center").getBoundingClientRect().width)');
+  await sleep(700);
   await screenshot('start');
   captureDesktop();
+  if (folded) {
+    console.log(`note: with the sidebar open on a small screen the workspace is ${await workspace()} px wide`);
+    await click('#btn-toggle-sidebar');
+    await sleep(700);
+    await screenshot('start-sidebar-closed');
+  }
+  const size = await evaluate('[window.innerWidth, window.innerHeight]');
+  const width = await workspace();
+  check(size[0] >= 800 && size[1] >= 500 && width >= 500, 'the window renders',
+    `${size[0]}x${size[1]}, workspace ${width} px wide`);
 
   for (const tab of [...Object.values(SHORTCUT_TABS), ...CLICK_TABS]) {
     await openTab(tab);
