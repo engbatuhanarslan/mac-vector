@@ -72,6 +72,7 @@ from .pcan_driver import (
     PcanOpen,
     close_pcan_bus,
 )
+from .rx_clock import RxClock
 from .tx_confirmation import CONFIRMATION_TTL_S, UNCONFIRMED_INTERFACES, TxConfirmations
 
 
@@ -381,6 +382,7 @@ class PythonCanChannelTransport(BusTransport):
         self._callback: Callable[[RawBusEvent], None] | None = None
         self._sim: AutomotiveTrafficSimulator | None = None
         self._opening: PcanOpen | None = None
+        self._rx_clock = RxClock()
 
     def set_receive_callback(self, callback: Callable[[RawBusEvent], None]) -> None:
         self._callback = callback
@@ -462,7 +464,7 @@ class PythonCanChannelTransport(BusTransport):
                     RawBusEvent(
                         protocol=self.protocol_family,
                         channel=self.config.id,
-                        timestamp=float(msg.timestamp or time.time()),
+                        timestamp=self._rx_clock.to_wall_time(msg.timestamp, time.time()),
                         direction="Rx",
                         identifier=int(msg.arbitration_id),
                         payload=bytes(msg.data),
