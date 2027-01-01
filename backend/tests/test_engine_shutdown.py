@@ -179,6 +179,61 @@ def test_quit_while_a_client_closes_its_websocket(fmt: str, tmp_path: Path) -> N
     assert len(codes) == 4
 
 
+# Runs the real entry point with a PCAN driver that never answers, and with waits longer than the test.
+_HANGING_PCAN_DRIVER = """
+import runpy, sys, threading
+from can.interfaces.pcan import basic, pcan
+from macvector.can_bus import hardware, hardware_scan
+
+class HangingDriver:
+    def GetValue(self, *args):
+        print("SCANNING", flush=True)
+        threading.Event().wait()
+
+basic.PCANBasic = pcan.PCANBasic = HangingDriver
+hardware.PCAN_SCAN_TIMEOUT_S = hardware_scan.HARDWARE_SCAN_TIMEOUT_S = 600
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def test_quit_during_a_hanging_hardware_scan(tmp_path: Path) -> None:
+    port = _free_port()
+    log_path = tmp_path / "engine.log"
+    engine = _start_engine(
+        [sys.executable, "-c", _HANGING_PCAN_DRIVER, str(SERVER), "--port", str(port),
+         "--recordings-dir", str(tmp_path), "--stop-on-stdin-close"],
+        log_path,
+    )
+
+    def scan() -> None:
+        try:
+            _request(port, "/api/hardware/interfaces")
+        except OSError:
+            pass
+
+    try:
+        _record_on_the_virtual_bus(engine, port, "quit.blf")
+        threading.Thread(target=scan, daemon=True).start()
+        deadline = time.monotonic() + 30
+        while "SCANNING" not in log_path.read_text():
+            assert time.monotonic() < deadline, "the scan did not reach the driver"
+            time.sleep(0.05)
+        assert engine.stdin is not None
+        engine.stdin.close()
+        exit_code = engine.wait(timeout=30)
+    finally:
+        if engine.poll() is None:
+            engine.kill()
+            engine.wait()
+
+    log = log_path.read_text()
+    assert exit_code == 0, log
+    assert "Application shutdown complete." in log
+    with can.BLFReader(str(tmp_path / "quit.blf")) as reader:
+        assert sum(1 for _ in reader) >= 20
+
+
 def _protocol(error: Exception | None, state: State) -> Any:
     class Base:
         def __init__(self) -> None:

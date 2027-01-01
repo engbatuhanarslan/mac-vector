@@ -58,6 +58,12 @@ from ..sim.traffic import AutomotiveTrafficSimulator
 from ..timing import sleep_for, sleep_until
 from .hardware import CAN_FD_SUPPORTED_INTERFACES as _CAN_FD_SUPPORTED_INTERFACES
 from .monitor import LiveBusMonitor
+from .pcan_driver import (
+    PCAN_CLOSE_TIMEOUT_S,
+    PCAN_OPEN_TIMEOUT_S,
+    PcanOpen,
+    close_pcan_bus,
+)
 from .tx_confirmation import CONFIRMATION_TTL_S, UNCONFIRMED_INTERFACES, TxConfirmations
 
 
@@ -366,6 +372,7 @@ class PythonCanChannelTransport(BusTransport):
         self._rx_task: asyncio.Task[None] | None = None
         self._callback: Callable[[RawBusEvent], None] | None = None
         self._sim: AutomotiveTrafficSimulator | None = None
+        self._opening: PcanOpen | None = None
 
     def set_receive_callback(self, callback: Callable[[RawBusEvent], None]) -> None:
         self._callback = callback
@@ -401,7 +408,14 @@ class PythonCanChannelTransport(BusTransport):
                 _ensure_pcan_listen_only_supported()
                 kwargs["listen_only"] = True
 
-        bus = can.Bus(**kwargs)
+        if self.config.interface == "pcan":
+            self._opening = PcanOpen(lambda: can.Bus(**kwargs))
+            try:
+                bus = await self._opening.wait(PCAN_OPEN_TIMEOUT_S)
+            finally:
+                self._opening = None
+        else:
+            bus = can.Bus(**kwargs)
         with self._bus_lock:
             self._bus = bus
         self._reader = can.AsyncBufferedReader()
@@ -418,6 +432,11 @@ class PythonCanChannelTransport(BusTransport):
                 profile=self.config.simulator_profile,  # type: ignore[arg-type]
             )
             await self._sim.start()
+
+    def cancel_connect(self) -> None:
+        """End a connect() that waits for the PCAN driver."""
+        if self._opening is not None:
+            self._opening.abandon()
 
     async def _consume_loop(self) -> None:
         assert self._reader is not None
@@ -532,13 +551,18 @@ class PythonCanChannelTransport(BusTransport):
             except Exception:
                 pass
             self._notifier = None
+        pcan_bus: can.BusABC | None = None
         with self._bus_lock:
-            if self._bus is not None:
+            if self.config.interface == "pcan":
+                pcan_bus, self._bus = self._bus, None
+            elif self._bus is not None:
                 try:
                     self._bus.shutdown()
                 except Exception:
                     pass
                 self._bus = None
+        if pcan_bus is not None:
+            await close_pcan_bus(pcan_bus, PCAN_CLOSE_TIMEOUT_S)
 
 
 @dataclass
@@ -646,6 +670,11 @@ class WorkspaceSessionCoordinator:
         self._disconnect_tasks: dict[str, asyncio.Task[None]] = {}
         self._reconnecting: set[str] = set()
         self._measurement_gen = 0
+        # Opening a PCAN channel waits for its driver, so a start and a stop can overlap.
+        self._measurement_lock = asyncio.Lock()
+        self._connecting: set[PythonCanChannelTransport] = set()
+        self._stop_count = 0
+        self.starting = False
 
         self.running = False
         self._measurement_t0 = time.time()
@@ -753,10 +782,31 @@ class WorkspaceSessionCoordinator:
                 ch.dbc_ids = [d for d in ch.dbc_ids if d != dbc_id]
         return removed
 
-    async def start_measurement(self) -> dict[str, Any]:
-        if self.running:
-            return self.get_status_snapshot()
+    async def _connect(self, transport: PythonCanChannelTransport) -> None:
+        self._connecting.add(transport)
+        try:
+            await transport.connect()
+        finally:
+            self._connecting.discard(transport)
 
+    def cancel_start(self) -> None:
+        """Give up a start or reconnect in progress. What is already open stays for stop_measurement()."""
+        self._stop_count += 1
+        for transport in list(self._connecting):
+            transport.cancel_connect()
+
+    async def start_measurement(self) -> dict[str, Any]:
+        stop_count = self._stop_count
+        async with self._measurement_lock:
+            if self.running or self._stop_count != stop_count:
+                return self.get_status_snapshot()
+            self.starting = True
+            try:
+                return await self._open_channels(stop_count)
+            finally:
+                self.starting = False
+
+    async def _open_channels(self, stop_count: int) -> dict[str, Any]:
         self._measurement_gen += 1
         self._measurement_t0 = time.time()
         self._seq = 0
@@ -770,7 +820,7 @@ class WorkspaceSessionCoordinator:
         self.tp_reassembler.reset()
         self._trigger_prev_value = None
 
-        for ch_id, cfg in self.channels.items():
+        for ch_id, cfg in list(self.channels.items()):
             self._counters[ch_id] = _WindowCounter()
             st = ChannelStats(id=ch_id)
             self.stats[ch_id] = st
@@ -779,15 +829,20 @@ class WorkspaceSessionCoordinator:
             transport = PythonCanChannelTransport(cfg)
             transport.set_receive_callback(self._handle_raw_event)
             try:
-                await transport.connect()
+                await self._connect(transport)
                 self._transports[ch_id] = transport
                 st.status = "connected"
             except Exception as exc:
                 await transport.disconnect()
+                if self._stop_count != stop_count:
+                    return self.get_status_snapshot()
                 st.status = "error"
                 st.error_message = str(exc)
                 st.error_count += 1
                 self.bus_monitor.record_error(ch_id, f"Connect failed: {exc}")
+            if self._stop_count != stop_count:
+                # The stop that came in between closes the channels opened so far.
+                return self.get_status_snapshot()
 
         self.running = True
         self._poll_connected_bus_statuses(force=True)
@@ -798,6 +853,11 @@ class WorkspaceSessionCoordinator:
         self._measurement_gen += 1
         self._tx_confirmations.clear()
         self.running = False
+        self.cancel_start()
+        async with self._measurement_lock:
+            return await self._close_channels()
+
+    async def _close_channels(self) -> dict[str, Any]:
         if self._status_poll_task is not None:
             self._status_poll_task.cancel()
             await asyncio.gather(self._status_poll_task, return_exceptions=True)
@@ -808,11 +868,11 @@ class WorkspaceSessionCoordinator:
 
         pending_disconnects = list(self._disconnect_tasks.values())
         self._disconnect_tasks.clear()
-        if pending_disconnects:
-            await asyncio.gather(*pending_disconnects, return_exceptions=True)
+        # Together, so that the waits for a hanging driver do not add up.
+        closing = [asyncio.create_task(t.disconnect()) for t in self._transports.values()]
+        await asyncio.gather(*pending_disconnects, *closing, return_exceptions=True)
 
-        for ch_id, transport in list(self._transports.items()):
-            await transport.disconnect()
+        for ch_id in list(self._transports):
             if ch_id in self.stats:
                 self.stats[ch_id].status = "disconnected"
                 self.stats[ch_id].fps = 0.0
@@ -824,6 +884,8 @@ class WorkspaceSessionCoordinator:
         self._bus_off_channels.clear()
         self._trigger_prev_value = None
         self.running = False
+        for task in closing:
+            task.result()  # A failed disconnect still reaches the caller.
         return self.get_status_snapshot()
 
     async def _status_poll_loop(self) -> None:
@@ -953,7 +1015,7 @@ class WorkspaceSessionCoordinator:
         transport = PythonCanChannelTransport(cfg)
         transport.set_receive_callback(self._handle_raw_event)
         try:
-            await transport.connect()
+            await self._connect(transport)
             if not self.running or self._measurement_gen != gen:
                 await transport.disconnect()
                 raise RuntimeError("Measurement stopped during reconnect.")
@@ -1725,7 +1787,8 @@ class WorkspaceSessionCoordinator:
                        databases=databases, tx_messages=list(self.tx_messages.values()))
 
     def load_project(self, project: Project) -> None:
-        if (self.running or self._transports or self.logger.status.active or self.replayer.status.active
+        if (self.running or self._measurement_lock.locked() or self._transports
+                or self.logger.status.active or self.replayer.status.active
                 or any(job.info.active for job in self._tx_jobs.values())):
             raise RuntimeError("Stop measurement, recording and replay before opening a project.")
 

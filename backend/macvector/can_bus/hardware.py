@@ -14,16 +14,24 @@ and cross-platform python-can backends:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 import ctypes.util
 import glob
 import importlib.util
 import platform
+import threading
 from typing import Any
 
 import can
 from serial.tools import list_ports
 
 from ..models import HardwareInterfaceInfo
+from .pcan_driver import PCAN_DRIVER
+
+PCAN_SCAN_TIMEOUT_S = 5.0
+
+_pcan_scan_lock = threading.Lock()
+_pcan_scan: Future[tuple[bool, list[str], str]] | None = None
 
 CAN_FD_SUPPORTED_INTERFACES = frozenset({"virtual", "pcan", "udp_multicast", "socketcan"})
 
@@ -101,6 +109,7 @@ def _missing_libusb_hint(sys_name: str) -> str:
 
 
 def _check_pcan_driver() -> tuple[bool, list[str], str]:
+    """Starts the driver. Call it on the driver thread only, see _scan_pcan_driver()."""
     sys_name = platform.system()
     try:
         from can.interfaces.pcan.basic import PCANBasic
@@ -126,7 +135,11 @@ def _check_pcan_driver() -> tuple[bool, list[str], str]:
         return False, [], note
 
     try:
-        detected_cfgs: list[dict[str, Any]] = can.detect_available_configs(interfaces=["pcan"])
+        # Not can.detect_available_configs(): it uses a thread of its own and leaves that running
+        # after 5 s, so the next driver call could overlap with it.
+        from can.interfaces.pcan.pcan import PcanBus
+
+        detected_cfgs: list[dict[str, Any]] = list(PcanBus._detect_available_configs())
     except Exception as exc:
         return True, [], f"PCAN driver loaded, but channel discovery failed ({exc})."
 
@@ -144,6 +157,22 @@ def _check_pcan_driver() -> tuple[bool, list[str], str]:
             "Connect a PCAN adapter and ensure it is not exclusively opened by another app."
         )
     return True, channels, note
+
+
+def _scan_pcan_driver() -> tuple[bool, list[str], str]:
+    """Run _check_pcan_driver on the driver thread. Scans that overlap share one check."""
+    global _pcan_scan
+    with _pcan_scan_lock:
+        if _pcan_scan is None or _pcan_scan.done():
+            _pcan_scan = PCAN_DRIVER.submit(lambda: _check_pcan_driver())
+        scan = _pcan_scan
+    try:
+        return scan.result(timeout=PCAN_SCAN_TIMEOUT_S)
+    except FutureTimeoutError:
+        return False, [], (
+            f"The PCAN driver did not answer within {PCAN_SCAN_TIMEOUT_S:g} s. "
+            "Reconnect the adapter and scan again. If this does not help, restart MacVector."
+        )
 
 
 def _check_module(mod_name: str) -> bool:
@@ -313,7 +342,7 @@ def discover_hardware_interfaces() -> list[HardwareInterfaceInfo]:
     sys_name = platform.system()
     serial_ok = _check_module("serial")
     serial_ports = _detect_serial_ports() if serial_ok else []
-    pcan_ok, pcan_channels, pcan_note = _check_pcan_driver()
+    pcan_ok, pcan_channels, pcan_note = _scan_pcan_driver()
     gs_usb_ok, gs_usb_channels, gs_usb_note = _check_gs_usb()
     canalystii_ok, canalystii_channels, canalystii_note = _check_canalystii()
     udp_ok, udp_channels, udp_note = _check_udp_multicast()

@@ -17,8 +17,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--script-worker"]:
 
     raise SystemExit(script_worker_main())
 
-import uvicorn
-
+from macvector.api.engine_server import run_engine
 from macvector.api.guard import TOKEN_ENV, is_loopback_host
 from macvector.api.server import create_app
 from macvector.api.ws_shutdown import quit_safe_ws_protocol
@@ -75,8 +74,9 @@ def main() -> None:
         static_dir=static_dir if static_dir.exists() else None,
         auto_start_measurement=args.autostart,
     )
-    uvicorn.run(
+    run_engine(
         fastapi_app,
+        before_shutdown=fastapi_app.state.release_driver_waits,
         host=args.host,
         port=args.port,
         log_level="info",
