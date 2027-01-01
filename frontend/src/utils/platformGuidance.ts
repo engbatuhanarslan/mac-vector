@@ -1,4 +1,5 @@
 import type {
+  EngineStatusSnapshot,
   FeatureAvailability,
   PlatformCapabilities,
   PlatformName,
@@ -92,4 +93,17 @@ export function getFeatureAvailability(
     return entry;
   }
   return { available: true, reason: null };
+}
+
+/**
+ * Overlays separately owned `platform_capabilities` (fetched once from GET /api/health)
+ * onto any coordinator status snapshot so WS/start/stop/channel updates can never erase it.
+ */
+export function mergeStatusWithCapabilities(
+  status: EngineStatusSnapshot,
+  capabilities?: PlatformCapabilities | null,
+): EngineStatusSnapshot {
+  if (!capabilities) return status;
+  if (status.platform_capabilities === capabilities) return status;
+  return { ...status, platform_capabilities: capabilities };
 }

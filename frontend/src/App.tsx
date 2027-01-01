@@ -107,8 +107,10 @@ import type {
   DbcSummary,
   EngineStatusSnapshot,
   HardwareInterfaceInfo,
+  PlatformCapabilities,
   SignalSamplePoint,
 } from './types';
+import { mergeStatusWithCapabilities } from './utils/platformGuidance';
 import {
   ACTIVE_SIGNAL_WINDOW_SECONDS,
   ingestActiveSignalsFromBatch,
@@ -292,6 +294,15 @@ export const App: React.FC = () => {
     replaying: false,
     channels: {},
   });
+  // Loaded once from GET /api/health and kept separate so coordinator status
+  // snapshots (WS, /api/channels, start/stop, project load) never overwrite it.
+  const [platformCapabilities, setPlatformCapabilities] = useState<
+    PlatformCapabilities | undefined
+  >(undefined);
+  const effectiveStatus = useMemo(
+    () => mergeStatusWithCapabilities(status, platformCapabilities),
+    [status, platformCapabilities],
+  );
   const [channels, setChannels] = useState<Record<string, ChannelConfig>>({});
   const [interfaces, setInterfaces] = useState<HardwareInterfaceInfo[]>([]);
   const [vssMappings, setVssMappings] = useState<DbcVssMapping[]>(
@@ -923,7 +934,21 @@ export const App: React.FC = () => {
     setGraphicsViewCollection((prev) => closeViewById(prev, id));
   }, []);
 
+  const loadPlatformCapabilities = useCallback(async (): Promise<boolean> => {
+    try {
+      const health = await api.getHealth();
+      if (health?.platform_capabilities) {
+        setPlatformCapabilities(health.platform_capabilities);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const loadInitialMetadata = useCallback(async () => {
+    void loadPlatformCapabilities();
     try {
       const [chRes, hwRes, dbcList] = await Promise.all([
         api.getChannels(),
@@ -959,11 +984,25 @@ export const App: React.FC = () => {
     } catch {
       // Backend still warming up
     }
-  }, []);
+  }, [loadPlatformCapabilities]);
 
   useEffect(() => {
     loadInitialMetadata();
   }, [loadInitialMetadata]);
+
+  // Retry GET /api/health during startup until platform_capabilities arrives.
+  useEffect(() => {
+    if (platformCapabilities) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      void loadPlatformCapabilities();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [platformCapabilities, loadPlatformCapabilities]);
 
   // Ingest incoming frame batches into scroll ring buffer, overwrite map, and oscilloscope signal buffers
   const ingestFrames = useCallback(
@@ -1840,7 +1879,7 @@ export const App: React.FC = () => {
           }}
         />
       )}
-      <ConnectionLossDialog status={status} wsConnected={wsConnected} />
+      <ConnectionLossDialog status={effectiveStatus} wsConnected={wsConnected} />
       <PdfReportDialog
         open={pdfReportOpen}
         onClose={() => setPdfReportOpen(false)}
@@ -1867,7 +1906,7 @@ export const App: React.FC = () => {
         onToggleCollapsed={handleToggleSidebar}
         theme={theme}
         onToggleTheme={handleToggleTheme}
-        status={status}
+        status={effectiveStatus}
         activeTab={activeTab}
         onSelectTab={(tab) => {
           setActiveTab(tab);
@@ -1887,7 +1926,7 @@ export const App: React.FC = () => {
         projectControls={
           <ProjectControls
             workspace={currentWorkspaceState}
-            status={status}
+            status={effectiveStatus}
             restore={(session, restoredWorkspace) => {
               clearBuffersImmediate();
               mappedPlots.current.clear();
@@ -2002,7 +2041,7 @@ export const App: React.FC = () => {
         <PulseHeader
           activeTab={activeTab}
           activeViewBadge={headerActiveViewBadge}
-          status={status}
+          status={effectiveStatus}
           onToggleMeasurement={handleToggleMeasurement}
           onClearBuffers={handleRequestClearBuffers}
           onRefreshHardware={async () => {
@@ -2255,7 +2294,7 @@ export const App: React.FC = () => {
             onToggleAlarmsMuted={handleToggleAlarmsMuted}
             dbcDetails={dbcDetails}
             channels={channels}
-            status={status}
+            status={effectiveStatus}
             wsConnected={wsConnected}
             selectedSignals={activeGraphicsView.selectedSignals}
             onToggleSignal={handleTogglePlotSignal}
@@ -2345,7 +2384,7 @@ export const App: React.FC = () => {
                 onToggleAlarmsMuted={handleToggleAlarmsMuted}
                 dbcDetails={dbcDetails}
                 channels={channels}
-                status={status}
+                status={effectiveStatus}
                 wsConnected={wsConnected}
                 selectedSignals={activeGraphicsView.selectedSignals}
                 onToggleSignal={handleTogglePlotSignal}
@@ -2395,7 +2434,7 @@ export const App: React.FC = () => {
             channels={channels}
             dbcDetails={dbcDetails}
             derivedSignals={derivedSignals}
-            status={status}
+            status={effectiveStatus}
             wsConnected={wsConnected}
             limitStates={limitStates}
             initialLayout={isDashboardScopeSynced ? dashboardLayout : undefined}
@@ -2438,7 +2477,7 @@ export const App: React.FC = () => {
           <TransmitReplay
             channels={channels}
             dbcDetails={dbcDetails}
-            status={status}
+            status={effectiveStatus}
             availableSignals={activeCatalogSignals}
             onStatusChange={async () => {
               const ch = await api.getChannels();
@@ -2452,14 +2491,14 @@ export const App: React.FC = () => {
           <ScriptEditorPanel
             draft={scriptDraft}
             onChangeDraft={setScriptDraft}
-            platformCapabilities={status.platform_capabilities}
+            platformCapabilities={platformCapabilities}
           />
         )}
 
         {activeTab === 'statistics' && (
           <BusStatistics
             channels={channels}
-            status={status}
+            status={effectiveStatus}
             {...statistics}
             uniqueIds={overwriteMap.size}
           />
@@ -2468,7 +2507,7 @@ export const App: React.FC = () => {
         {activeTab === 'ets2' && (
           <Ets2TelemetryPanel
             isVisible
-            platformCapabilities={status.platform_capabilities}
+            platformCapabilities={platformCapabilities}
           />
         )}
 
@@ -2491,7 +2530,7 @@ export const App: React.FC = () => {
         {activeTab === 'bus_config' && (
           <BusConfigPanel
             channels={channels}
-            status={status}
+            status={effectiveStatus}
             interfaces={interfaces}
             dbcs={dbcs}
             onSaveChannel={async (cfg) => {
@@ -2534,7 +2573,7 @@ export const App: React.FC = () => {
 
       <PulseStatusRail
         channels={channels}
-        status={status}
+        status={effectiveStatus}
         wsConnected={wsConnected}
         bufferedFrames={scrollFrames.length}
         uniqueIds={overwriteMap.size}

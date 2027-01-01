@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -268,4 +270,81 @@ test('BusConfigPanel shows per-OS labels and backend notes without Mac-only text
   assert.ok(html.includes('PCAN Driver Unavailable'));
   assert.ok(html.includes('PCANBasic.dll'));
   assert.ok(html.includes('Linux only'));
+});
+
+test('App data path: fetches platform_capabilities from /api/health and preserves it across bare status updates', async () => {
+  const appPath = process.env.MACVECTOR_TEST_APP_PATH
+    ? path.resolve(process.env.MACVECTOR_TEST_APP_PATH)
+    : path.resolve('src/App.tsx');
+  const appSource = fs.readFileSync(appPath, 'utf8');
+
+  assert.match(appSource, /api\.getHealth\(\)/, 'App.tsx must call api.getHealth() to load platform_capabilities');
+  assert.match(
+    appSource,
+    /const\s+\[platformCapabilities,\s*setPlatformCapabilities\]\s*=\s*useState/,
+    'App.tsx must store platformCapabilities separately from status',
+  );
+  assert.match(
+    appSource,
+    /mergeStatusWithCapabilities\(status,\s*platformCapabilities\)/,
+    'App.tsx must merge platformCapabilities into effectiveStatus',
+  );
+  assert.doesNotMatch(
+    appSource,
+    /status=\{status\}/,
+    'App.tsx must pass effectiveStatus (not bare status) to child components',
+  );
+
+  // Verify the merge behavior when bare coordinator snapshots arrive (WS, /api/channels, start/stop)
+  const { mergeStatusWithCapabilities } = await loadTsModule('src/utils/platformGuidance.ts');
+  const { PulseSidebar } = await loadTsModule('src/components/PulseSidebar.tsx');
+  const { PulseHeader } = await loadTsModule('src/components/PulseHeader.tsx');
+  const { ScriptEditorPanel } = await loadTsModule('src/components/ScriptEditorPanel.tsx');
+  const { Ets2TelemetryPanel } = await loadTsModule('src/components/Ets2TelemetryPanel.tsx');
+
+  const bareWsSnapshot = { running: true, recording: false, replaying: false, channels: {} };
+  const bareStoppedSnapshot = { running: false, recording: false, replaying: false, channels: {} };
+
+  for (const snapshot of [bareWsSnapshot, bareStoppedSnapshot]) {
+    const merged = mergeStatusWithCapabilities(snapshot, WINDOWS_CAPS);
+    assert.deepEqual(merged.platform_capabilities, WINDOWS_CAPS);
+    assert.equal(merged.running, snapshot.running);
+
+    const sidebarHtml = renderToStaticMarkup(
+      React.createElement(PulseSidebar, {
+        ...makeSidebarProps(undefined),
+        status: merged,
+      }),
+    );
+    assert.doesNotMatch(sidebarHtml, FORBIDDEN_NON_MAC_RE);
+    assert.match(sidebarHtml, /Ctrl\+R/);
+
+    const headerHtml = renderToStaticMarkup(
+      React.createElement(PulseHeader, {
+        ...makeHeaderProps('ets2', undefined),
+        status: merged,
+      }),
+    );
+    assert.ok(headerHtml.includes(WINDOWS_CAPS.ets2.reason));
+
+    const scriptsHtml = renderToStaticMarkup(
+      React.createElement(ScriptEditorPanel, {
+        platformCapabilities: merged.platform_capabilities,
+        initialScripts: [],
+        initialTemplates: [],
+        initialLogFiles: [],
+      }),
+    );
+    assert.match(scriptsHtml, /id="btn-script-run"[^>]*disabled=""/);
+    assert.ok(scriptsHtml.includes(WINDOWS_CAPS.scripts.reason));
+
+    const ets2Html = renderToStaticMarkup(
+      React.createElement(Ets2TelemetryPanel, {
+        isVisible: true,
+        platformCapabilities: merged.platform_capabilities,
+      }),
+    );
+    assert.match(ets2Html, /id="btn-ets2-start"[^>]*disabled=""/);
+    assert.ok(ets2Html.includes(WINDOWS_CAPS.ets2.reason));
+  }
 });
