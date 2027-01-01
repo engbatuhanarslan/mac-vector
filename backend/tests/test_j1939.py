@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
+
+import can
+import pytest
 
 from macvector.j1939.decoder import (
     PGN_TP_CM,
@@ -13,6 +17,7 @@ from macvector.j1939.decoder import (
     build_j1939_id,
     decode_j1939_id,
 )
+from macvector.logging_io.recorder import BusSessionLogger
 
 
 def test_decode_j1939_pdu2_eec1() -> None:
@@ -106,3 +111,77 @@ def test_j1939_tp_rts_cts_reassembly() -> None:
     assert res.j1939_info.pgn == pgn_ec1
     assert res.j1939_info.tp_protocol == "RTS/CTS"
     assert res.j1939_info.tp_total_bytes == 24
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_j1939_tp_long_bam_survives_past_five_seconds_with_steady_spacing(
+    tmp_path: Path, fmt: str
+) -> None:
+    """A valid 26-packet BAM DM1 transfer at 200 ms spacing (5.2 s total) must not time out."""
+    payload = bytes([0x04, 0xFF]) + b"".join(
+        bytes([i & 0xFF, 0x00, 0x03, 0x01]) for i in range(45)
+    )
+    assert len(payload) == 182
+    num_pkts = 26
+    pgn_dm1 = 65226
+
+    cm_id = build_j1939_id(pgn=PGN_TP_CM, sa=0x00, priority=7, da=0xFF)
+    dt_id = build_j1939_id(pgn=PGN_TP_DT, sa=0x00, priority=7, da=0xFF)
+    cm_data = bytes([
+        TP_CTRL_BAM,
+        len(payload) & 0xFF,
+        (len(payload) >> 8) & 0xFF,
+        num_pkts,
+        0xFF,
+        pgn_dm1 & 0xFF,
+        (pgn_dm1 >> 8) & 0xFF,
+        (pgn_dm1 >> 16) & 0xFF,
+    ])
+
+    log_path = tmp_path / f"long_bam.{fmt}"
+    writer = can.ASCWriter(str(log_path)) if fmt == "asc" else can.BLFWriter(str(log_path))
+    t0 = 1_700_000_000.0
+    writer.on_message_received(
+        can.Message(timestamp=t0, arbitration_id=cm_id, is_extended_id=True, data=cm_data, channel=0)
+    )
+    for seq in range(1, num_pkts + 1):
+        chunk = payload[(seq - 1) * 7 : seq * 7].ljust(7, b"\xFF")
+        writer.on_message_received(
+            can.Message(
+                timestamp=t0 + seq * 0.200,
+                arbitration_id=dt_id,
+                is_extended_id=True,
+                data=bytes([seq]) + chunk,
+                channel=0,
+            )
+        )
+    writer.stop()
+
+    reassembler = J1939TransportReassembler()
+    reassembled = []
+    for frame in BusSessionLogger.iter_log_frames(log_path):
+        _, res = reassembler.feed(
+            frame["channel"], frame["timestamp"], frame["arbitration_id"], frame["data"]
+        )
+        if res is not None:
+            reassembled.append(res)
+
+    assert len(reassembled) == 1
+    assert reassembled[0].j1939_info.pgn == pgn_dm1
+    assert reassembled[0].payload == payload
+    assert reassembler.pending_count == 0
+
+
+def test_j1939_tp_stalled_session_still_expires_after_inactivity() -> None:
+    """A session that stops receiving valid DT packets must still expire after session_timeout_s."""
+    reassembler = J1939TransportReassembler(session_timeout_s=5.0)
+    cm_id = build_j1939_id(pgn=PGN_TP_CM, sa=0x00, priority=7, da=0xFF)
+    dt_id = build_j1939_id(pgn=PGN_TP_DT, sa=0x00, priority=7, da=0xFF)
+    cm_data = bytes([TP_CTRL_BAM, 14, 0, 2, 0xFF, 0xCA, 0xFE, 0x00])
+
+    reassembler.feed("CAN1", 10.0, cm_id, cm_data)
+    reassembler.feed("CAN1", 12.0, dt_id, bytes([1, 1, 2, 3, 4, 5, 6, 7]))
+    # 5.01 s after last valid DT packet -> evicted before seq 2 arrives
+    _, res = reassembler.feed("CAN1", 17.01, dt_id, bytes([2, 8, 9, 10, 11, 12, 13, 14]))
+    assert res is None
+    assert reassembler.pending_count == 0

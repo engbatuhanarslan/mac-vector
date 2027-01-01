@@ -8,7 +8,7 @@ const RTS: u8 = 0x10;
 const ABORT: u8 = 0xff;
 
 struct Session {
-    started: f64,
+    last_activity: f64,
     pgn: u32,
     protocol: &'static str,
     length: usize,
@@ -55,9 +55,9 @@ impl TransportReassembler {
         can_id: u32,
         data: &[u8],
     ) -> Option<Completed> {
-        // Expiry is relative to the announcement, including on unrelated traffic.
+        // Expiry is relative to the last session activity (announcement or valid DT packet).
         self.sessions.retain(|_, session| {
-            (timestamp - session.started).partial_cmp(&self.timeout)
+            (timestamp - session.last_activity).partial_cmp(&self.timeout)
                 != Some(std::cmp::Ordering::Greater)
         });
         let pgn = super::extract_pgn(can_id);
@@ -76,7 +76,7 @@ impl TransportReassembler {
                     self.sessions.insert(
                         (channel.to_owned(), sa, dest),
                         Session {
-                            started: timestamp,
+                            last_activity: timestamp,
                             pgn: u32::from_le_bytes([data[5], data[6], data[7], 0]),
                             protocol,
                             length,
@@ -104,6 +104,7 @@ impl TransportReassembler {
         let session = self.sessions.get_mut(&key)?;
         let index = data[0].checked_sub(1)? as usize;
         let slot = session.packets.get_mut(index)?;
+        session.last_activity = timestamp;
         if slot.replace(data[1..data.len().min(8)].to_vec()).is_none() {
             session.missing -= 1;
         }
@@ -161,6 +162,44 @@ mod tests {
         assert_eq!(tp.sessions.len(), 1);
         assert!(tp.sessions.contains_key(&("a".into(), 1, 3)));
         tp.reset();
+        assert!(tp.sessions.is_empty());
+    }
+
+    #[test]
+    fn long_bam_with_steady_spacing_survives_past_session_timeout() {
+        let mut tp = TransportReassembler::new(5.);
+        let total_bytes: u16 = 182;
+        let packets: u8 = 26;
+        let announce = [
+            BAM,
+            (total_bytes & 0xff) as u8,
+            (total_bytes >> 8) as u8,
+            packets,
+            0xff,
+            0xca,
+            0xfe,
+            0x00,
+        ];
+        tp.feed("CAN1", 0., 0x1cec_ff00, &announce);
+        let mut result = None;
+        for seq in 1..=packets {
+            let dt = [seq, seq, seq, seq, seq, seq, seq, seq];
+            result = tp.feed("CAN1", f64::from(seq) * 0.2, 0x1ceb_ff00, &dt);
+        }
+        let (pgn, da, protocol, length, count, payload) = result.expect("long BAM should complete");
+        assert_eq!(
+            (pgn, da, protocol, length, count),
+            (65226, 255, "BAM", 182, 26)
+        );
+        assert_eq!(payload.len(), 182);
+        assert!(tp.sessions.is_empty());
+
+        // Stalled session still expires when idle longer than timeout after last DT.
+        tp.feed("CAN1", 10., 0x1cec_ff00, &ANNOUNCE);
+        tp.feed("CAN1", 12., 0x1ceb_ff00, &[1, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(tp
+            .feed("CAN1", 17.01, 0x1ceb_ff00, &[2, 8, 9, 0xff])
+            .is_none());
         assert!(tp.sessions.is_empty());
     }
 }

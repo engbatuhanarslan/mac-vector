@@ -704,14 +704,14 @@ def run_j1939_tp_workload() -> dict[str, Any]:
     feed_step("abort_recv_ctrl", "CAN1", 52.10, cts_id, _cm_bytes(TP_CTRL_ABORT, 0, 0, 65251))
     feed_step("abort_recv_dt2_ignored", "CAN1", 52.15, dt_rts_id, _dt_bytes(2, b"8901234"))
 
-    # 8. Timeout: exact boundary (now - started_at == 2.0 -> alive) vs expired (> 2.0 -> evicted)
+    # 8. Timeout: inactivity relative to last valid packet (now - last_activity_at == 2.0 -> alive) vs expired (> 2.0 -> evicted)
     feed_step("timeout_exact_cm", "CAN1", 60.0, cm_bam_id, _cm_bytes(TP_CTRL_BAM, 14, 2, 65260))
     feed_step("timeout_exact_dt1", "CAN1", 61.0, dt_bam_id, _dt_bytes(1, b"EXACT11"))
-    feed_step("timeout_exact_dt2_at_boundary", "CAN1", 62.0, dt_bam_id, _dt_bytes(2, b"EXACT22"))
+    feed_step("timeout_exact_dt2_at_boundary", "CAN1", 63.0, dt_bam_id, _dt_bytes(2, b"EXACT22"))
 
     feed_step("timeout_exp_cm", "CAN1", 70.0, cm_bam_id, _cm_bytes(TP_CTRL_BAM, 14, 2, 65260))
     feed_step("timeout_exp_dt1", "CAN1", 71.0, dt_bam_id, _dt_bytes(1, b"EXPIRE1"))
-    feed_step("timeout_exp_dt2_after_timeout", "CAN1", 72.001, dt_bam_id, _dt_bytes(2, b"EXPIRE2"))
+    feed_step("timeout_exp_dt2_after_timeout", "CAN1", 73.001, dt_bam_id, _dt_bytes(2, b"EXPIRE2"))
 
     # 9. Interleaving: same SA with BAM + RTS/CTS, different channels with same (sa, da), session overwrite
     ch1_bam_cm = build_j1939_id(pgn=PGN_TP_CM, sa=0x50, priority=7, da=0xFF)

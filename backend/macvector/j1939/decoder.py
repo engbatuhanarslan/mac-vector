@@ -169,6 +169,7 @@ class _TpSession:
     total_packets: int
     protocol: Literal["BAM", "RTS/CTS"]
     started_at: float
+    last_activity_at: float
     packets: dict[int, bytes] = field(default_factory=dict)
 
 
@@ -215,7 +216,7 @@ class J1939TransportReassembler:
         expired = [
             key
             for key, sess in self._sessions.items()
-            if (now - sess.started_at) > self._timeout_s
+            if (now - sess.last_activity_at) > self._timeout_s
         ]
         for key in expired:
             self._sessions.pop(key, None)
@@ -259,6 +260,7 @@ class J1939TransportReassembler:
                         total_packets=total_packets,
                         protocol="BAM",
                         started_at=timestamp,
+                        last_activity_at=timestamp,
                     )
             elif ctrl == TP_CTRL_RTS:
                 total_bytes = data[1] | (data[2] << 8)
@@ -273,6 +275,7 @@ class J1939TransportReassembler:
                         total_packets=total_packets,
                         protocol="RTS/CTS",
                         started_at=timestamp,
+                        last_activity_at=timestamp,
                     )
             elif ctrl == TP_CTRL_ABORT:
                 self._sessions.pop((channel, info.sa, info.da), None)
@@ -293,6 +296,7 @@ class J1939TransportReassembler:
 
             if 1 <= seq_num <= sess.total_packets:
                 sess.packets[seq_num] = bytes(data[1:8])
+                sess.last_activity_at = timestamp
 
             if len(sess.packets) >= sess.total_packets and all(
                 idx in sess.packets for idx in range(1, sess.total_packets + 1)

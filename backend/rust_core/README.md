@@ -44,7 +44,8 @@ to `0` to skip the native import. Restart after changing the flag.
   A native decode error disables acceleration for that message until rebuild.
 - `TransportReassembler` tracks BAM and RTS/CTS by channel, source and
   destination. As in the Python receiver, CTS and end acknowledgements are
-  passive observations. Timeout runs from the announcement. If a native call
+  passive observations. Timeout runs from the last session activity
+  (announcement or valid DT packet). If a native call
   fails, that receiver drops in-flight native sessions and resumes in Python.
   A new announcement is required to restart an interrupted transfer.
 
