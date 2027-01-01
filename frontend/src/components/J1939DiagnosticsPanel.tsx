@@ -25,6 +25,7 @@ import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
 import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
 import { AnalysisScopeInfo } from './AnalysisScopeInfo';
 import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
+import { RelativeTimesBanner, WrongTimeMark } from './RecordingReadNotices';
 import './J1939Diagnostics.css';
 
 /** `unit` is the control unit that filters the result, '' for all of them. */
@@ -130,6 +131,8 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
   );
 
   const summary = result?.summary;
+  const reading = summary?.reading;
+  const wrongTimes = Boolean(reading?.relative_times);
   const units = result?.control_units ?? [];
   const unitName = units.find((u) => unitKey(u) === selectedUnit);
   const shownUnits = units.filter(inUnit);
@@ -142,7 +145,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
   /** A log time. It opens that moment in Recording Review when the owner supports it. */
   const moment = (relS: number | null, timestamp: number | null, what: string) => {
     const text = formatJ1939Time(relS);
-    if (!onOpenMoment || !summary || timestamp === null) return text;
+    if (!onOpenMoment || !summary || wrongTimes || timestamp === null) return text;
     return (
       <button
         type="button"
@@ -248,6 +251,13 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
 
       {error && <LogAnalysisErrorBanner id="j1939-error-banner" error={error} />}
 
+      {reading && (
+        <RelativeTimesBanner idPrefix="j1939" reading={reading}>
+          The times of faults and address claims are wrong. Timeouts of multi-packet messages use them, so
+          a message can be joined wrongly or missed, and with it a fault. Do not trust a “cleared” time.
+        </RelativeTimesBanner>
+      )}
+
       {summary?.truncated && (
         <div id="j1939-truncation-banner" className="notice-banner notice-banner-warn text-xs">
           <strong>The result for “{summary.filename}” is not complete.</strong>{' '}
@@ -267,7 +277,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
         ))}
       </div>
 
-      {summary && summary.j1939_frames > 0 && (
+      {summary && reading && summary.j1939_frames > 0 && (
         <>
           <div className="pulse-kpi-grid">
             <div className="pulse-kpi-card">
@@ -306,6 +316,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                 <span className="pulse-kpi-value">{summary.j1939_frames.toLocaleString()}</span>
                 <span className="text-muted-xs mono">
                   of {summary.total_frames.toLocaleString()} · {formatJ1939Time(summary.duration_s)}
+                  <WrongTimeMark reading={reading} />
                 </span>
               </div>
             </div>
@@ -337,7 +348,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                     <th>Identity (NAME)</th>
                     <th>DM1 Faults</th>
                     <th className="num">DM2 Faults</th>
-                    <th>Seen</th>
+                    <th>Seen<WrongTimeMark reading={reading} /></th>
                     <th className="num">Frames</th>
                   </tr>
                 </thead>
@@ -403,7 +414,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                   Faults · {faults.length}
                   {scope}
                 </h3>
-                {onOpenMoment && (
+                {onOpenMoment && !wrongTimes && (
                   <span className="text-muted-xs">Select a fault or a time to open it in Recording Review</span>
                 )}
               </div>
@@ -421,21 +432,21 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                       <th>Fault</th>
                       <th>Control Unit</th>
                       <th>Identity (NAME)</th>
-                      <th>First Seen</th>
-                      <th>State</th>
+                      <th>First Seen<WrongTimeMark reading={reading} /></th>
+                      <th>State<WrongTimeMark reading={reading} /></th>
                       <th className="num">Count</th>
                       <th>Lamps of the Message</th>
                     </tr>
                   </thead>
                   <tbody>
                     {faults.map((f, idx) => {
-                      const state = describeFaultState(f);
+                      const state = describeFaultState(f, wrongTimes);
                       const label = formatDtc(f);
                       const note = describeDtc(f);
                       return (
                         <tr key={idx}>
                           <td>
-                            {onOpenMoment && summary ? (
+                            {onOpenMoment && !wrongTimes ? (
                               <button
                                 type="button"
                                 className="j1939-moment j1939-fault-btn"
@@ -458,7 +469,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                           </td>
                           <IdentityCell identity={describeFaultIdentity(f, units, summary)} />
                           <td>{moment(f.first_rel_s, f.first_seen, `first occurrence of ${label}`)}</td>
-                          <td>
+                          <td className={wrongTimes ? 'j1939-wrong-time' : undefined}>
                             {state.label}{' '}
                             {moment(
                               state.timeS,
@@ -485,22 +496,24 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                   {scope}
                 </h3>
               </div>
-              <div className="pulse-legend" aria-hidden="true">
-                {(
-                  [
-                    ['last_seen', 'Fault, last seen'],
-                    ['cleared', 'Fault, cleared'],
-                    ['dm2', 'DM2'],
-                    ['address', 'Address'],
-                    ['problem', 'Conflict'],
-                  ] as const
-                ).map(([type, text]) => (
-                  <span key={type} className="pulse-legend-item">
-                    <span className={`j1939-key j1939-mark-${type}`} />
-                    {text}
-                  </span>
-                ))}
-              </div>
+              {!wrongTimes && (
+                <div className="pulse-legend" aria-hidden="true">
+                  {(
+                    [
+                      ['last_seen', 'Fault, last seen'],
+                      ['cleared', 'Fault, cleared'],
+                      ['dm2', 'DM2'],
+                      ['address', 'Address'],
+                      ['problem', 'Conflict'],
+                    ] as const
+                  ).map(([type, text]) => (
+                    <span key={type} className="pulse-legend-item">
+                      <span className={`j1939-key j1939-mark-${type}`} />
+                      {text}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
             {summary.channel_filter && (
               <p id="j1939-time-note" className="stats-footnote">
@@ -508,7 +521,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                 from the first frame of the whole file.
               </p>
             )}
-            {timeline.length > 0 && (
+            {timeline.length > 0 && !wrongTimes && (
               // The table below holds the same events as text.
               <div className="j1939-lanes" aria-hidden="true">
                 {lanes
@@ -549,7 +562,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                 <table id="j1939-timeline" aria-label="Timeline">
                   <thead>
                     <tr>
-                      <th>Time</th>
+                      <th>Time<WrongTimeMark reading={reading} /></th>
                       <th>Control Unit</th>
                       <th>Event</th>
                       <th>Details</th>
@@ -558,7 +571,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
                   </thead>
                   <tbody>
                     {timeline.map((ev, idx) => {
-                      const text = describeTimelineEvent(ev);
+                      const text = describeTimelineEvent(ev, wrongTimes);
                       const nameHex = 'name_hex' in ev ? ev.name_hex : ev.first_seen_name_hex;
                       return (
                         <tr key={idx}>

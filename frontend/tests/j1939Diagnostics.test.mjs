@@ -24,6 +24,11 @@ const LAMPS = {
   malfunction_indicator_flash: 'not_available',
 };
 
+const READING = {
+  incomplete: false, incomplete_reason: null, skipped_line_count: 0, first_skipped_line: null,
+  relative_times: false, recording_pause_count: 0,
+};
+
 const unit = (over = {}) => ({
   channel: 'CAN1', source_address: 0, sa_hex: '0x00', first_seen: T0, last_seen: T0 + 9, first_rel_s: 0,
   last_rel_s: 9, frame_count: 90, dm1_seen: true, dm1_count: 9, valid_dm1_count: 9, dm2_seen: false,
@@ -47,7 +52,7 @@ const result = ({ summary = {}, units = [unit()], faults = [], timeline = [], ma
     total_frames: 100, j1939_frames: 90, ignored_standard_frames: 10, error_frames: 0, remote_frames: 0,
     control_unit_count: units.length, dm1_message_count: 9, valid_dm1_message_count: 9, dm2_message_count: 0,
     valid_dm2_message_count: 0, acl_message_count: 1, fault_count: faults.length, incomplete_transfer_count: 0,
-    malformed_message_count: malformed.length, channels_seen: ['CAN1'], truncated: false, frame_limit_reached: false, truncation_reason: null,
+    malformed_message_count: malformed.length, channels_seen: ['CAN1'], truncated: false, frame_limit_reached: false, truncation_reason: null, reading: READING,
     ...summary,
   },
   control_units: units, faults, timeline, malformed_messages: malformed,
@@ -61,7 +66,7 @@ const notice = (r) => {
   assert.equal(list.length, 1);
   return list[0];
 };
-const WHOLE = { frame_limit_reached: false };
+const WHOLE = { frame_limit_reached: false, reading: READING };
 const ids = (r) => utils.buildJ1939Notices(r).map((n) => n.id);
 
 test('state: no recording', () => {
@@ -312,7 +317,7 @@ test('item 6: faults left out by the fault limit are never "none reported"', () 
 
 test('item 7: a missing address claim is only stated when the log proves it', () => {
   const nameless = { identity_known: false, current_name: null, name_history: [] };
-  const LIMIT = { frame_limit_reached: true };
+  const LIMIT = { frame_limit_reached: true, reading: READING };
   const detail = (over, summary) => utils.describeUnitIdentity(unit({ ...nameless, ...over }), summary).detail;
   assert.equal(detail({}, WHOLE), 'No address claim in this log');
   assert.equal(detail({}, LIMIT), 'No address claim in the part of the log that was read');
@@ -498,4 +503,56 @@ test('clear backend messages and other failures are not blamed on a damaged file
   assert.match(info('Recording not found', 404).hint, /no longer exists/);
   const offline = describeLogAnalysisError(new TypeError('Failed to fetch'), 'a.blf');
   assert.match(offline.hint, /did not answer/);
+});
+
+test('reading: a cut file, skipped lines and the frame limit limit every statement in their own words', () => {
+  const CUT = { ...READING, incomplete: true, incomplete_reason: 'The file is cut.' };
+  const SKIPPED = { ...READING, skipped_line_count: 2, first_skipped_line: 7 };
+  const cases = [
+    [{ reading: CUT }, 'the part that was read', 'the part read', 'the part of “synthetic.asc” that was read', /The end of the recording is missing/],
+    [{ reading: SKIPPED }, 'the readable lines', 'the readable lines', 'the readable lines of “synthetic.asc”', /2 damaged lines were skipped/],
+    [
+      { reading: { ...CUT, skipped_line_count: 1, first_skipped_line: 7 } },
+      'the readable lines of the part that was read', 'the readable lines of the part read',
+      'the readable lines of the part of “synthetic.asc” that was read', /is missing.*1 damaged line was skipped\. What it contained/,
+    ],
+  ];
+  for (const [limits, part, short, file, lost] of cases) {
+    const summary = { ...limits, truncated: true };
+    const [clear] = utils.buildJ1939Notices(result({ summary }));
+    assert.equal(clear.tone, 'warn');
+    assert.equal(clear.title, `No active faults reported in ${part}.`);
+    assert.ok(clear.detail.includes(`empty fault list in ${file}.`), clear.detail);
+    assert.match(clear.detail, lost);
+    assert.equal(utils.describeUnitDm1(unit(), { frame_limit_reached: false, ...limits }), `None in ${short}`);
+    assert.equal(utils.describeUnitDm1(unit({ dm1_seen: false }), { frame_limit_reached: false, ...limits }), `No DM1 in ${short}`);
+    assert.equal(utils.describeUnitDm2(unit({ dm2_count: 1, valid_dm2_count: 1 }), { frame_limit_reached: false, ...limits }), '—');
+    assert.equal(utils.describeDm1Total(result({ summary })), null);
+    const html = render({ initialResult: result({ summary, units: [unit({ dm1_seen: false })] }) });
+    assert.ok(html.includes(`No faults listed in ${file}.`));
+    const none = result({ summary: { ...summary, dm1_message_count: 0, valid_dm1_message_count: 0 } });
+    assert.equal(utils.buildJ1939Notices(none)[0].title, `No DM1 seen in ${part}.`);
+    const noFrames = result({ summary: { ...summary, total_frames: 0 } });
+    assert.equal(utils.buildJ1939Notices(noFrames)[0].title, `No CAN frames in ${part}.`);
+  }
+  const identity = (limits) =>
+    utils.describeUnitIdentity(
+      unit({ current_name: null, name_history: [], unreadable_address_claims: 0 }), { frame_limit_reached: false, ...limits }
+    ).detail;
+  assert.equal(identity({ reading: CUT }), 'No address claim in the part of the log that was read');
+  assert.equal(identity({ reading: SKIPPED }), 'No address claim in the readable lines of the log');
+});
+
+test('reading: relative times are marked, and no time of them opens Recording Review', () => {
+  const reading = { ...READING, relative_times: true };
+  const r = result({ summary: { reading, truncated: true }, faults: [fault()], units: [unit({ active_fault_count: 1 })] });
+  const html = render({ initialResult: r });
+  assert.match(html, /id="j1939-relative-times"[^>]*notice-banner-error/);
+  assert.match(html, /Do not trust a “cleared” time/);
+  assert.match(html, /First Seen<span class="wrong-time-mark" role="img" aria-label="\(wrong time\)"/);
+  assert.match(html, /at wrong time/);
+  assert.doesNotMatch(html, /class="j1939-moment|j1939-lanes/);
+  assert.equal(utils.buildJ1939Notices(result({ summary: { reading } }))[0].tone, 'warn');
+  const whole = render({ initialResult: result({ faults: [fault()] }) });
+  assert.doesNotMatch(whole, /wrong-time-mark|at wrong time|relative-times/);
 });

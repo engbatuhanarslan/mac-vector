@@ -277,10 +277,24 @@
 
 .traffic-controls-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 10px;
   padding: 10px 12px;
   background: var(--bg-canvas);
+}
+
+/* Keeps the button next to the fields when an error text makes one of them higher. */
+.traffic-run {
+  align-self: start;
+  padding-top: calc(var(--text-xs) * 1.5 + 4px);
+}
+
+.relative-times-banner {
+  border-width: 2px;
+}
+
+.wrong-time-mark {
+  color: color-mix(in srgb, var(--accent-coral) 65%, var(--text-primary));
 }
 
 .traffic-talkers-list {

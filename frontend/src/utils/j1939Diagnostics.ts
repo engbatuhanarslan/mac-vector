@@ -8,7 +8,14 @@ import type {
   J1939NameFields,
   J1939TimelineEvent,
 } from '../types';
-import { describeReadScope } from './logReadScope';
+import {
+  describeLostData,
+  describeReadPart,
+  describeReadScope,
+  hasUnreadRest,
+  isReadCompletely,
+  type ReadLimits,
+} from './logReadScope';
 import { formatReviewTime } from './recordingReview';
 
 export const formatJ1939Time = (relS: number | null | undefined): string => formatReviewTime(relS);
@@ -64,9 +71,11 @@ function listUnits(units: readonly J1939ControlUnit[]): string {
   return names.join(', ');
 }
 
-/** Limits a statement to the part that was read, when the frame limit stopped the reading. */
-const inReadPart = ({ frame_limit_reached }: Pick<J1939DiagnosticsSummary, 'frame_limit_reached'>): string =>
-  frame_limit_reached ? ' in the part that was read' : '';
+/** Limits a statement to what was read, when the result does not cover the whole file. */
+const inReadPart = (limits: ReadLimits): string => {
+  const part = describeReadPart(limits);
+  return part && ` in ${part}`;
+};
 
 const unknownFaults = (n: number) => `Whether ${n === 1 ? 'it' : 'they'} had active faults is unknown.`;
 
@@ -129,13 +138,14 @@ export function buildJ1939Notices(result: J1939DiagnosticsResponse): J1939Notice
   const { summary, control_units: units, faults } = result;
   const where = ` ${describeReadScope(summary)}`;
   const inPart = inReadPart(summary);
+  const lostData = describeLostData(summary);
 
   if (summary.total_frames === 0) {
     return [{
       id: 'no-frames',
       tone: 'warn',
       title: `No CAN frames${inPart}.`,
-      detail: `There are no CAN frames${where}.`,
+      detail: sentences(`There are no CAN frames${where}.`, lostData),
     }];
   }
   if (summary.j1939_frames === 0) {
@@ -153,7 +163,8 @@ export function buildJ1939Notices(result: J1939DiagnosticsResponse): J1939Notice
           ? `${plural(remote, 'remote frame')} ${remote === 1 ? 'was' : 'were'} not analyzed, because remote frames carry no data.`
           : '',
         errors ? `${plural(errors, 'error frame')} ${errors === 1 ? 'was' : 'were'} skipped.` : '',
-        'This says nothing about faults.'
+        'This says nothing about faults.',
+        lostData
       ),
     }];
   }
@@ -168,7 +179,8 @@ export function buildJ1939Notices(result: J1939DiagnosticsResponse): J1939Notice
       detail: sentences(
         `No active fault list (DM1) was seen from any control unit${where}.`,
         'Whether there were active faults is unknown.',
-        gaps.lost
+        gaps.lost,
+        lostData
       ),
     }];
   }
@@ -186,32 +198,35 @@ export function buildJ1939Notices(result: J1939DiagnosticsResponse): J1939Notice
         reason ? `First reason: ${reason}` : '',
         gaps.leftOut,
         gaps.silent,
-        gaps.lost
+        gaps.lost,
+        lostData
       ),
     }];
   }
 
   const unread = sentences(gaps.leftOut, gaps.unreadable, gaps.partly, gaps.lost);
+  const isReliable = isReadCompletely(summary) && !summary.reading.relative_times;
   const noneListed = !faults.some((f) => f.dm_type === 'DM1');
   if (noneListed && !gaps.leftOut) {
     const empty = units.filter((u) => u.valid_dm1_count > 0).length;
     return [{
       id: 'no-faults',
-      tone: unread || gaps.silent || summary.frame_limit_reached ? 'warn' : 'info',
+      tone: unread || gaps.silent || !isReliable ? 'warn' : 'info',
       title: `${unread ? 'No active faults in the readable DM1 messages' : 'No active faults reported'}${inPart}.`,
       detail: sentences(
         `${plural(empty, 'control unit')} sent DM1 with an empty fault list${where}.`,
         unread,
-        gaps.silent
+        gaps.silent,
+        lostData
       ),
     }];
   }
-  if (unread) {
+  if (unread || lostData) {
     return [{
       id: 'faults-may-be-missing',
       tone: 'warn',
       title: noneListed ? 'DM1 faults were reported, but none is listed.' : 'The fault list may not be complete.',
-      detail: sentences(unread, gaps.silent),
+      detail: sentences(unread, gaps.silent, lostData),
     }];
   }
   if (gaps.silent) {
@@ -230,7 +245,7 @@ export function describeDm1Total({ summary, control_units: units, faults }: J193
   const count = faults.filter((f) => f.dm_type === 'DM1').length;
   const { leftOut, unreadable, partly, lost } = describeDm1Gaps(units, summary);
   const isComplete =
-    summary.valid_dm1_message_count > 0 && !summary.frame_limit_reached && !leftOut && !unreadable && !partly && !lost;
+    summary.valid_dm1_message_count > 0 && isReadCompletely(summary) && !leftOut && !unreadable && !partly && !lost;
   if (isComplete) return count.toLocaleString('en-US');
   if (count > 0 || leftOut) return `at least ${Math.max(count, 1).toLocaleString('en-US')}`;
   return null;
@@ -240,35 +255,37 @@ export function describeDm1Total({ summary, control_units: units, faults }: J193
 const hasLostMessages = (unit: J1939ControlUnit): boolean =>
   unit.incomplete_transfers + unit.transfers_open_at_frame_limit + unit.data_packets_without_transfer > 0;
 
-/** What the DM1 messages of a unit show. At the frame limit, each text covers only the part that was read. */
+/** What the DM1 messages of a unit show. Each text covers only what was read. */
 export function describeUnitDm1(
   unit: J1939ControlUnit,
-  { frame_limit_reached: partRead }: Pick<J1939DiagnosticsSummary, 'frame_limit_reached'>
+  limits: ReadLimits
 ): string {
-  if (!unit.dm1_seen) return partRead ? 'No DM1 in the part read' : 'No DM1 seen';
+  const part = describeReadPart(limits, 'the part read');
+  if (!unit.dm1_seen) return part ? `No DM1 in ${part}` : 'No DM1 seen';
   const counts = [];
   if (unit.active_fault_count) counts.push(`${unit.active_fault_count} last seen`);
   if (unit.cleared_fault_count) counts.push(`${unit.cleared_fault_count} cleared`);
   if (counts.length) {
-    const text = `${counts.join(' · ')}${partRead ? ' in the part read' : ''}`;
+    const text = `${counts.join(' · ')}${part && ` in ${part}`}`;
     return unit.dm1_faults_left_out ? `${text} · list not complete` : text;
   }
   if (unit.dm1_faults_left_out) return 'Reported, not listed';
-  if (unit.valid_dm1_count === 0) return partRead ? 'No readable DM1 in the part read' : 'DM1 not readable';
+  if (unit.valid_dm1_count === 0) return part ? `No readable DM1 in ${part}` : 'DM1 not readable';
   if (unit.valid_dm1_count < unit.dm1_count || hasLostMessages(unit)) {
-    return partRead ? 'None in readable DM1 of the part read' : 'None in readable DM1';
+    return part ? `None in readable DM1 of ${part}` : 'None in readable DM1';
   }
-  return partRead ? 'None in the part read' : 'None reported';
+  return part ? `None in ${part}` : 'None reported';
 }
 
 /** The count is exact only when the whole log and every DM2 were read, and no message or fault was lost. */
 export function describeUnitDm2(
   unit: J1939ControlUnit,
-  { frame_limit_reached: partRead }: Pick<J1939DiagnosticsSummary, 'frame_limit_reached'>
+  limits: ReadLimits
 ): string {
   const count = unit.previously_active_fault_count;
   if (unit.dm2_faults_left_out) return `at least ${Math.max(count, 1)}`;
-  const allRead = !partRead && unit.valid_dm2_count > 0 && unit.valid_dm2_count >= unit.dm2_count;
+  const allRead =
+    isReadCompletely(limits) && unit.valid_dm2_count > 0 && unit.valid_dm2_count >= unit.dm2_count;
   if (allRead && !hasLostMessages(unit)) return String(count);
   return count > 0 ? `at least ${count}` : '—';
 }
@@ -302,12 +319,15 @@ const describeUnreadableClaims = (unit: J1939ControlUnit | undefined): string | 
 
 const joinDetail = (...parts: (string | null)[]) => parts.filter(Boolean).join(' · ') || null;
 
-const logPart = (summary: Pick<J1939DiagnosticsSummary, 'frame_limit_reached'>) =>
-  summary.frame_limit_reached ? 'in the part of the log that was read' : 'in this log';
+const logPart = (limits: ReadLimits) => {
+  const part = describeReadPart(limits, 'the part of the log that was read');
+  if (!part) return 'in this log';
+  return `in ${part}${hasUnreadRest(limits) ? '' : ' of the log'}`;
+};
 
 export function describeUnitIdentity(
   unit: J1939ControlUnit,
-  summary: Pick<J1939DiagnosticsSummary, 'frame_limit_reached'>
+  summary: ReadLimits
 ): J1939Identity {
   // An unreadable claim can come from another device, so it is also shown next to a known NAME.
   const unreadable = describeUnreadableClaims(unit);
@@ -338,7 +358,7 @@ export function describeUnitIdentity(
 export function describeFaultIdentity(
   fault: J1939Fault,
   units: readonly J1939ControlUnit[],
-  summary: Pick<J1939DiagnosticsSummary, 'frame_limit_reached'>
+  summary: ReadLimits
 ): J1939Identity {
   const unreadable = describeUnreadableClaims(units.find((u) => unitKey(u) === unitKey(fault)));
   const nameHex = fault.device_name_hex ?? fault.first_seen_name?.name_hex ?? null;
@@ -367,11 +387,16 @@ export function describeFaultIdentity(
   };
 }
 
-export function describeFaultState(fault: J1939Fault): { label: string; timeS: number | null } {
-  if (fault.state === 'cleared') return { label: 'Cleared at', timeS: fault.cleared_rel_s };
+/** With `wrongTimes`, a label never presents the time as a fact. */
+export function describeFaultState(
+  fault: J1939Fault,
+  wrongTimes = false
+): { label: string; timeS: number | null } {
+  const at = wrongTimes ? 'at wrong time' : 'at';
+  if (fault.state === 'cleared') return { label: `Cleared ${at}`, timeS: fault.cleared_rel_s };
   // DM1 that stops proves nothing about the fault, so this is never called cleared or active.
-  if (fault.state === 'last_seen') return { label: 'Last seen at', timeS: fault.last_rel_s };
-  return { label: 'Previously active, last reported at', timeS: fault.last_rel_s };
+  if (fault.state === 'last_seen') return { label: `Last seen ${at}`, timeS: fault.last_rel_s };
+  return { label: `Previously active, last reported ${at}`, timeS: fault.last_rel_s };
 }
 
 const LAMPS: [J1939LampName, string][] = [
@@ -395,15 +420,19 @@ export function describeLamps(lamps: J1939Lamps): string {
 
 const hexAddress = (sa: number) => `0x${sa.toString(16).toUpperCase().padStart(2, '0')}`;
 
-export function describeTimelineEvent(ev: J1939TimelineEvent): { title: string; detail: string } {
+export function describeTimelineEvent(
+  ev: J1939TimelineEvent,
+  wrongTimes = false
+): { title: string; detail: string } {
+  const at = wrongTimes ? 'at wrong time' : 'at';
   switch (ev.kind) {
     case 'fault_interval':
       return {
         title: formatDtc(ev),
         detail:
           ev.state === 'cleared'
-            ? `Cleared at ${formatJ1939Time(ev.end_rel_s)}`
-            : `Last seen at ${formatJ1939Time(ev.last_seen_rel_s)}`,
+            ? `Cleared ${at} ${formatJ1939Time(ev.end_rel_s)}`
+            : `Last seen ${at} ${formatJ1939Time(ev.last_seen_rel_s)}`,
       };
     case 'dm2_snapshot':
       return { title: formatDtc(ev), detail: 'Previously active fault, reported in DM2' };

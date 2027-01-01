@@ -2509,8 +2509,8 @@ export const App: React.FC = () => {
             {...statistics}
             uniqueIds={overwriteMap.size}
             memory={busStatisticsMemory}
-            onOpenRecordingMoment={(filename, timestamp) => {
-              setReviewOpenRequest({ filename, timestamp });
+            onOpenRecordingMoment={(filename, timestamp, gap) => {
+              setReviewOpenRequest({ filename, timestamp, gap });
               setActiveTab('recording_review');
             }}
           />

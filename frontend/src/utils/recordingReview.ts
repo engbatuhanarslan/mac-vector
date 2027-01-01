@@ -50,6 +50,27 @@ export function cursorForTimestamp(
   };
 }
 
+/** A long interval of one message, in absolute log times. */
+export interface RecordingGap {
+  start: number;
+  end: number;
+  title: string;
+  note: string;
+}
+
+/** Both ends of a gap as cursor positions. `inRange` is false when one end was not read. */
+export function locateGap(
+  gap: Pick<RecordingGap, 'start' | 'end'>,
+  startTime: number | null,
+  durationS: number
+): { startS: number; endS: number; inRange: boolean } {
+  // The length is rounded to 1 µs, so the start can be 1 µs before its frame. The cursor would
+  // then select an earlier frame.
+  const start = cursorForTimestamp(gap.start + 1e-6, startTime, durationS);
+  const end = cursorForTimestamp(gap.end, startTime, durationS);
+  return { startS: start.cursorS, endS: end.cursorS, inRange: start.inRange && end.inRange };
+}
+
 export function formatReviewTime(seconds: number | null | undefined, precision = 3): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
     return '—';

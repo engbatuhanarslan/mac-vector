@@ -164,3 +164,9 @@
   max-width: 13rem;
   white-space: normal;
 }
+
+/* The longer label wraps, so that the table keeps all its columns in a narrow window. */
+.j1939-diagnostics td.j1939-wrong-time {
+  min-width: 8rem;
+  white-space: normal;
+}

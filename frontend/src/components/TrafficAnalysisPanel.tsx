@@ -6,10 +6,18 @@ import type {
   TrafficAnalysisResponse,
 } from '../types';
 import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
-import { describeReadScope } from '../utils/logReadScope';
+import { describeReadScope, isReadCompletely } from '../utils/logReadScope';
 import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
+import {
+  DEFAULT_CYCLE_TOLERANCE,
+  describeTolerance,
+  parseCycleTolerance,
+} from '../utils/cycleCheck';
+import type { RecordingGap } from '../utils/recordingReview';
 import { AnalysisScopeInfo } from './AnalysisScopeInfo';
+import { CycleCheckSection } from './CycleCheckSection';
 import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
+import { RelativeTimesBanner, WrongTimeMark } from './RecordingReadNotices';
 import {
   buildTimelineSvgPath,
   buildTrafficIdsCsv,
@@ -23,26 +31,38 @@ import {
   type TrafficIdSortField,
 } from '../utils/trafficAnalysis';
 
-/** `bitrate` is the value of the bitrate selector, '' for none. */
-export type TrafficAnalysisSession = LogAnalysisSession<TrafficAnalysisResponse, { bitrate: string }>;
+interface TrafficViewState {
+  /** Value of the bitrate selector, '' for none. */
+  bitrate: string;
+  /** Text of the tolerance field. It can be invalid. */
+  tolerance: string;
+  /** Tolerance of the analysis that runs now. */
+  runningTolerance: number | null;
+}
+
+export type TrafficAnalysisSession = LogAnalysisSession<TrafficAnalysisResponse, TrafficViewState>;
 
 export const createTrafficAnalysisSession = (
   result: TrafficAnalysisResponse | null = null,
   error: LogAnalysisErrorInfo | null = null,
   file = ''
 ): TrafficAnalysisSession =>
-  createLogAnalysisSession({
+  createLogAnalysisSession<TrafficAnalysisResponse, TrafficViewState>({
     file,
     result,
     error,
     analyzed: result && { filename: result.summary.filename, channel: result.summary.channel_filter },
     bitrate: '',
+    tolerance: result ? String(result.cycle_check.tolerance_pct) : DEFAULT_CYCLE_TOLERANCE,
+    runningTolerance: null,
   });
 
 interface TrafficAnalysisPanelProps {
   channels?: Record<string, ChannelConfig>;
   /** Kept by the owner so that a visit to another tab does not discard the analysis. */
   session?: TrafficAnalysisSession;
+  /** Opens a recording at an absolute log time, with the whole interval. */
+  onOpenMoment?: (filename: string, timestamp: number, gap?: RecordingGap) => void;
   initialFiles?: LogFileMetadata[];
   initialResult?: TrafficAnalysisResponse | null;
   initialError?: LogAnalysisErrorInfo | null;
@@ -59,6 +79,7 @@ const BITRATE_OPTIONS: { label: string; value: string }[] = [
 export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
   channels = {},
   session: ownedSession,
+  onOpenMoment,
   initialFiles,
   initialResult = null,
   initialError = null,
@@ -74,6 +95,9 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
   const { file: selectedFile, channel: channelFilter, result, error, bitrate: bitrateValue } = state;
   const analyzing = state.running !== null;
   const readScope = result ? describeReadScope(result.summary) : '';
+  const reading = result?.summary.reading;
+  const tolerance = parseCycleTolerance(state.tolerance);
+  const toleranceNotice = describeTolerance(state);
 
   // Per-ID table controls
   const [query, setQuery] = useState<string>('');
@@ -114,10 +138,15 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
     }
   }, [initialFiles, refreshFiles]);
 
+  const canAnalyze = !analyzing && Boolean(selectedFile) && tolerance.value !== null;
+
   const handleAnalyze = () => {
+    if (!canAnalyze || tolerance.value === null) return;
+    const cycle_tolerance_pct = tolerance.value;
     setFilesError(null);
+    session.update({ runningTolerance: cycle_tolerance_pct });
     const bitrate = bitrateValue ? Number.parseInt(bitrateValue, 10) : null;
-    void session.run((scope) => api.analyzeTrafficLog({ ...scope, bitrate }));
+    void session.run((scope) => api.analyzeTrafficLog({ ...scope, bitrate, cycle_tolerance_pct }));
   };
 
   const filteredIds = useMemo(
@@ -256,13 +285,37 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
             </select>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+          <div className="form-field" style={{ margin: 0 }}>
+            <label htmlFor="inp-traffic-tolerance">Cycle Time Tolerance (%)</label>
+            <input
+              id="inp-traffic-tolerance"
+              type="text"
+              inputMode="decimal"
+              autoComplete="off"
+              className="input input-xs mono"
+              value={state.tolerance}
+              title="Allowed delay over the DBC cycle time, 0 to 1000 %"
+              aria-invalid={tolerance.error !== null}
+              aria-describedby={tolerance.error ? 'traffic-tolerance-error' : undefined}
+              onChange={(e) => session.update({ tolerance: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleAnalyze();
+              }}
+            />
+            {tolerance.error && (
+              <span id="traffic-tolerance-error" className="field-error" role="alert">
+                {tolerance.error}
+              </span>
+            )}
+          </div>
+
+          <div className="traffic-run">
             <button
               id="btn-run-traffic-analysis"
               type="button"
               className="btn btn-xs btn-primary"
               style={{ width: '100%' }}
-              disabled={analyzing || !selectedFile}
+              disabled={!canAnalyze}
               onClick={handleAnalyze}
             >
               {analyzing ? 'Analyzing…' : 'Analyze Traffic'}
@@ -283,9 +336,29 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
 
       <AnalysisScopeInfo idPrefix="traffic" state={state} />
 
+      <div role="status" className="analysis-scope-status">
+        {toleranceNotice && (
+          <div
+            id={`traffic-${toleranceNotice.id}`}
+            className={`notice-banner text-xs ${
+              toleranceNotice.id === 'tolerance-not-analyzed' ? 'notice-banner-warn' : ''
+            }`}
+          >
+            <strong>{toleranceNotice.title}</strong> {toleranceNotice.detail}
+          </div>
+        )}
+      </div>
+
       {/* Error banner */}
       {error && (
         <LogAnalysisErrorBanner id="traffic-error-banner" error={error} />
+      )}
+
+      {reading && (
+        <RelativeTimesBanner idPrefix="traffic" reading={reading}>
+          Duration, rates, bus load, intervals, gaps, bursts and cycle times cannot be used, also in the
+          exported CSV. Frame counts, IDs and data do not depend on the times.
+        </RelativeTimesBanner>
       )}
 
       {/* Truncation banner */}
@@ -296,7 +369,18 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
         </div>
       )}
 
-      {result && (
+      {reading && reading.recording_pause_count > 0 && (
+        <div id="traffic-recording-pauses" className="notice-banner text-xs">
+          <strong>
+            The recording has {reading.recording_pause_count.toLocaleString('en-US')}{' '}
+            {reading.recording_pause_count === 1 ? 'pause' : 'pauses'}.
+          </strong>{' '}
+          Nothing was recorded during a pause. The list of anomalies can show a pause as an interval gap,
+          and the average rates include the pauses. The result does not show which gap is a pause.
+        </div>
+      )}
+
+      {result && reading && (
         <>
           {/* KPI Summary Row */}
           <div className="pulse-kpi-grid">
@@ -314,7 +398,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
             </div>
 
             <div className="pulse-kpi-card">
-              <span className="pulse-kpi-label">Avg / Peak 1s FPS</span>
+              <span className="pulse-kpi-label">Avg / Peak 1s FPS<WrongTimeMark reading={reading} /></span>
               <div className="pulse-kpi-value-row">
                 <span className="pulse-kpi-value">{result.summary.avg_fps.toFixed(1)}</span>
                 <span className="text-muted-xs mono">
@@ -324,7 +408,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
             </div>
 
             <div className="pulse-kpi-card">
-              <span className="pulse-kpi-label">Est. Bus Load</span>
+              <span className="pulse-kpi-label">Est. Bus Load<WrongTimeMark reading={reading} /></span>
               <div className="pulse-kpi-value-row">
                 <span className="pulse-kpi-value">
                   {formatBusLoadPct(result.summary.estimated_bus_load_pct)}
@@ -356,9 +440,15 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
             </div>
           </div>
 
+          <CycleCheckSection
+            result={result}
+            outdated={toleranceNotice !== null}
+            onOpenMoment={onOpenMoment}
+          />
+
           {result.summary.total_frames === 0 ? (
             <div id="traffic-empty-frames" className="notice-banner notice-banner-warn text-xs">
-              {result.summary.frame_limit_reached
+              {!isReadCompletely(result.summary)
                 ? `There are no CAN frames ${readScope}.`
                 : `“${result.summary.filename}” has no CAN frames${
                     result.summary.channel_filter ? ` on ${result.summary.channel_filter}` : ''
@@ -371,7 +461,10 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                 <div className="pulse-card">
                   <div className="pulse-card-head">
                     <div>
-                      <h3 className="pulse-card-title">Traffic Timeline</h3>
+                      <h3 className="pulse-card-title">
+                        Traffic Timeline
+                        <WrongTimeMark reading={reading} />
+                      </h3>
                       <p className="pulse-card-subtitle">
                         FPS across {result.timeline.length} time bucket(s) · red markers = error buckets
                       </p>
@@ -557,15 +650,15 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                             className="traffic-sort-btn"
                             onClick={() => handleToggleSort('avg_hz')}
                           >
-                            Avg Hz {sortField === 'avg_hz' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                            Avg Hz<WrongTimeMark reading={reading} /> {sortField === 'avg_hz' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
                           </button>
                         </th>
                         <th className="num">DLC</th>
                         <th className="num">Δ Bytes</th>
-                        <th className="num">Mean Δt</th>
-                        <th className="num">P95 Δt</th>
-                        <th className="num">Max Δt</th>
-                        <th className="num">σ (ms)</th>
+                        <th className="num">Mean Δt<WrongTimeMark reading={reading} /></th>
+                        <th className="num">P95 Δt<WrongTimeMark reading={reading} /></th>
+                        <th className="num">Max Δt<WrongTimeMark reading={reading} /></th>
+                        <th className="num">σ (ms)<WrongTimeMark reading={reading} /></th>
                         <th>Flags</th>
                       </tr>
                     </thead>
@@ -636,7 +729,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                     <table aria-label="Observed anomalies and bursts">
                       <thead>
                         <tr>
-                          <th>Rel Time</th>
+                          <th>Rel Time<WrongTimeMark reading={reading} /></th>
                           <th>Type</th>
                           <th>Channel / ID</th>
                           <th>Observed Event</th>

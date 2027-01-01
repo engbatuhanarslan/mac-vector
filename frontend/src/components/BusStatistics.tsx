@@ -3,6 +3,7 @@ import { getApiBase } from '../api/client';
 import type { ChannelConfig, EngineStatusSnapshot } from '../types';
 import { getInterfaceShortBadge } from '../utils/hardwareDiagnostics';
 import { describeRxTimingReason } from '../utils/hardwareStatusUi';
+import type { RecordingGap } from '../utils/recordingReview';
 import {
   J1939DiagnosticsPanel,
   createJ1939AnalysisSession,
@@ -158,7 +159,7 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
   uniqueIds?: number;
   initialTab?: BusStatisticsTab;
   memory?: BusStatisticsMemory;
-  onOpenRecordingMoment?: (filename: string, timestamp: number) => void;
+  onOpenRecordingMoment?: (filename: string, timestamp: number, gap?: RecordingGap) => void;
 }) {
   const [localMemory] = useState(createBusStatisticsMemory);
   const memory = ownedMemory ?? localMemory;
@@ -263,7 +264,11 @@ export function BusStatistics({channels, status, snapshot, error, uniqueIds, ini
       </div>
 
       {activeTab === 'traffic' ? (
-        <TrafficAnalysisPanel channels={channels} session={memory.traffic} />
+        <TrafficAnalysisPanel
+          channels={channels}
+          session={memory.traffic}
+          onOpenMoment={onOpenRecordingMoment}
+        />
       ) : activeTab === 'j1939' ? (
         <J1939DiagnosticsPanel
           channels={channels}

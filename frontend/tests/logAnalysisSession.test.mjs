@@ -10,11 +10,16 @@ const FILES = [file('new.asc'), file('old.asc')];
 const text = (html) => html.replace(/<select.*?<\/select>/gs, '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ');
 
 // Synthetic results with the fields that the panels read.
+const READING = {
+  incomplete: false, incomplete_reason: null, skipped_line_count: 0, first_skipped_line: null,
+  relative_times: false, recording_pause_count: 0,
+};
 const j1939Result = (filename, channel = null) => ({
   summary: {
     filename, channel_filter: channel, duration_s: 1, total_frames: 1, j1939_frames: 1, control_unit_count: 0,
     dm1_message_count: 0, valid_dm1_message_count: 0, dm2_message_count: 0, malformed_message_count: 0,
     incomplete_transfer_count: 0, channels_seen: ['CAN1', 'CAN2'], truncated: false, frame_limit_reached: false, truncation_reason: null,
+    reading: READING,
   },
   control_units: [], faults: [], timeline: [], malformed_messages: [],
 });
@@ -23,9 +28,14 @@ const trafficResult = (filename, channel = null, over = {}) => ({
     filename, channel_filter: channel, bitrate: 250000, duration_s: 1, total_frames: 1, rx_frames: 1, tx_frames: 0,
     error_frames: 0, remote_frames: 0, fd_frames: 0, unique_ids: 1, avg_fps: 1, peak_1s_fps: 1,
     estimated_bus_load_pct: 1, peak_bucket_bus_load_pct: 1, truncated: false, frame_limit_reached: false, truncation_reason: null,
+    reading: READING,
     channels_seen: [{ channel: 'CAN1', frame_count: 1, share_pct: 100 }], ...over,
   },
   timeline: [], id_stats: [], anomalies: [],
+  cycle_check: {
+    tolerance_pct: 20, note: 'Receive times.', dbc_loaded: false, stream_limit_reached: false, late_uncertain: false,
+    counts: { late: 0, missing: 0, not_checked: 0, within_limits: 0 }, channels: [], messages: [],
+  },
 });
 
 const PANELS = [

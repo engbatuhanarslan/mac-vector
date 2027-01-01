@@ -4,6 +4,15 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { loadTsModule } from './loadTsModule.mjs';
 
+const READING = {
+  incomplete: false, incomplete_reason: null, skipped_line_count: 0, first_skipped_line: null,
+  relative_times: false, recording_pause_count: 0,
+};
+const NO_CHECK = {
+  tolerance_pct: 20, note: 'Receive times.', dbc_loaded: false, stream_limit_reached: false, late_uncertain: false,
+  counts: { late: 0, missing: 0, not_checked: 0, within_limits: 0 }, channels: [], messages: [],
+};
+
 test('Traffic Analysis utils: distinguishes 0.0 ms from unavailable, sorts/filters IDs, and escapes CSV cleanly', async () => {
   const {
     buildTimelineSvgPath,
@@ -154,9 +163,11 @@ test('Traffic Analysis SSR integration: renders empty, populated/truncated Traff
           peak_bucket_bus_load_pct: 3.12,
           truncated: true,
           frame_limit_reached: false,
+          reading: READING,
           truncation_reason: 'Anomalies capped at 200 events.',
           channels_seen: [{ channel: 'CAN1', frame_count: 150, share_pct: 100.0 }],
         },
+        cycle_check: NO_CHECK,
         timeline: [
           { start_rel_s: 0, end_rel_s: 1, frame_count: 50, fps: 50, error_count: 0, unique_ids: 2, estimated_bus_load_pct: 1.1 },
           { start_rel_s: 1, end_rel_s: 2, frame_count: 100, fps: 100, error_count: 2, unique_ids: 2, estimated_bus_load_pct: 3.12 },
@@ -247,10 +258,10 @@ test('item 8: a channel without frames in a partly read log does not read as "ha
           summary: {
             filename: 'road.blf', channel_filter: 'CAN2', bitrate: null, duration_s: 0, total_frames: 0, rx_frames: 0,
             tx_frames: 0, error_frames: 0, remote_frames: 0, fd_frames: 0, unique_ids: 0, avg_fps: 0, peak_1s_fps: 0,
-            estimated_bus_load_pct: null, peak_bucket_bus_load_pct: null, truncated: false, frame_limit_reached: false,
+            estimated_bus_load_pct: null, peak_bucket_bus_load_pct: null, truncated: false, frame_limit_reached: false, reading: READING,
             truncation_reason: null, channels_seen: [], ...over,
           },
-          timeline: [], id_stats: [], anomalies: [],
+          timeline: [], id_stats: [], anomalies: [], cycle_check: NO_CHECK,
         },
       })
     ).replace(/<!-- -->/g, '');

@@ -1,0 +1,73 @@
+.cycle-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+.cycle-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.cycle-counts strong {
+  font: 600 var(--text-lg) var(--font-mono);
+  color: var(--text-primary);
+}
+
+.cycle-coverage {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+/* Text wraps in two columns, so that no column leaves the view in a narrow window. */
+.cycle-wrap {
+  min-width: 9rem;
+  max-width: 24rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.cycle-reason {
+  font-family: var(--font-sans);
+  color: var(--text-secondary);
+}
+
+.cycle-moment {
+  text-align: left;
+}
+
+.cycle-row-link {
+  cursor: pointer;
+}
+
+.stats-scroll .cycle-group th {
+  position: static;
+  white-space: normal;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.cycle-group th span {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.traffic-analysis .badge-emerald {
+  color: color-mix(in srgb, var(--accent-emerald) 60%, var(--text-primary));
+}
+
+.field-error {
+  font-size: var(--text-xs);
+  color: color-mix(in srgb, var(--accent-coral) 65%, var(--text-primary));
+}

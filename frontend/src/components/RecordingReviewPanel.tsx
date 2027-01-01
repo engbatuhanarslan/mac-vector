@@ -24,7 +24,9 @@ import {
   formatReviewFileSize,
   formatReviewTime,
   formatReviewValue,
+  locateGap,
   ratioToCursorTime,
+  type RecordingGap,
 } from '../utils/recordingReview';
 import { describeFrameId, formatFrameId } from '../utils/frameId';
 import './RecordingReview.css';
@@ -33,6 +35,8 @@ import './RecordingReview.css';
 export interface RecordingReviewOpenRequest {
   filename: string;
   timestamp: number;
+  /** The interval that ends at `timestamp`. It is marked, and the cursor goes to its start. */
+  gap?: RecordingGap;
 }
 
 interface RecordingReviewPanelProps {
@@ -74,6 +78,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   const [loadingSignals, setLoadingSignals] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [jumpNotice, setJumpNotice] = useState<string | null>(null);
+  const [gap, setGap] = useState<(RecordingGap & { startS: number; endS: number }) | null>(null);
   const [framesError, setFramesError] = useState<string | null>(null);
   const [signalsError, setSignalsError] = useState<string | null>(null);
 
@@ -192,7 +197,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   }, []);
 
   const handleOpenRecording = useCallback(
-    async (filename: string, options?: { preserveCursor?: boolean; timestamp?: number }) => {
+    async (filename: string, options?: { preserveCursor?: boolean; timestamp?: number; gap?: RecordingGap }) => {
       if (!filename) return;
       const token = openGateRef.current.next();
       frameSchedulerRef.current.cancel();
@@ -201,6 +206,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
       setOpening(true);
       setError(null);
       setJumpNotice(null);
+      if (!options?.preserveCursor) setGap(null);
       setFramesError(null);
       setSignalsError(null);
       setSelectedFile(filename);
@@ -211,8 +217,12 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
         let nextCursor = keepCursor ? clampCursorTime(cursorTimeRef.current, res.duration_s) : 0;
         if (options?.timestamp !== undefined) {
           const target = cursorForTimestamp(options.timestamp, res.start_time, res.duration_s);
-          nextCursor = target.cursorS;
-          if (!target.inRange) {
+          const range = options.gap && locateGap(options.gap, res.start_time, res.duration_s);
+          nextCursor = range ? range.startS : target.cursorS;
+          if (options.gap && range) {
+            setGap({ ...options.gap, startS: range.startS, endS: range.endS });
+          }
+          if (!(range ?? target).inRange) {
             setJumpNotice(
               'The requested moment is outside the part of the recording that was read. The cursor is at the nearest position.'
             );
@@ -297,7 +307,10 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
   useEffect(() => {
     if (!isActive || !openRequest || handledOpenRequestRef.current === openRequest) return;
     handledOpenRequestRef.current = openRequest;
-    void handleOpenRecording(openRequest.filename, { timestamp: openRequest.timestamp });
+    void handleOpenRecording(openRequest.filename, {
+      timestamp: openRequest.timestamp,
+      gap: openRequest.gap,
+    });
   }, [isActive, openRequest, handleOpenRecording]);
 
   // Refresh the signal catalog when DBCs are added/removed/edited/rebound while a recording is open.
@@ -470,6 +483,8 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
       const textMuted = styles.getPropertyValue('--text-muted').trim() || '#768599';
       const cursorColor = styles.getPropertyValue('--accent-sky').trim() || '#38bdf8';
 
+      const gapColor = styles.getPropertyValue('--accent-amber').trim() || '#f59e0b';
+
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, width, height);
 
@@ -494,6 +509,14 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
       }
 
       const durationS = summary?.duration_s ?? 0;
+      if (gap && durationS > 0) {
+        const x1 = PLOT_PAD_LEFT + cursorTimeToRatio(gap.startS, 0, durationS) * plotW;
+        const x2 = PLOT_PAD_LEFT + cursorTimeToRatio(gap.endS, 0, durationS) * plotW;
+        ctx.globalAlpha = 0.22;
+        ctx.fillStyle = gapColor;
+        ctx.fillRect(x1, PLOT_PAD_TOP, Math.max(2, x2 - x1), plotH);
+        ctx.globalAlpha = 1;
+      }
       const bounds = computeSeriesYBounds(series);
 
       if (bounds && durationS > 0) {
@@ -549,7 +572,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [series, cursorTimeS, summary, colorMap, isActive]);
+  }, [series, cursorTimeS, summary, colorMap, isActive, gap]);
 
   const timelinePct =
     summary && summary.duration_s > 0
@@ -633,6 +656,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
 
       {(error ||
         jumpNotice ||
+        gap ||
         framesError ||
         signalsError ||
         anyTruncation ||
@@ -647,6 +671,35 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
           {jumpNotice && (
             <div id="rr-jump-notice" className="rr-notice rr-notice-warn" role="status">
               {jumpNotice}
+            </div>
+          )}
+          {gap && summary && (
+            <div id="rr-gap-notice" className="rr-notice rr-notice-warn rr-gap-notice" role="status">
+              <span>
+                <strong>{gap.title}</strong>: {formatReviewTime(gap.startS)} to{' '}
+                {formatReviewTime(gap.endS)}. {gap.note}
+              </span>
+              <span className="rr-gap-actions">
+                <button
+                  id="btn-rr-gap-start"
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setSharedCursor(gap.startS, { immediate: true })}
+                >
+                  Go to start
+                </button>
+                <button
+                  id="btn-rr-gap-end"
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setSharedCursor(gap.endS, { immediate: true })}
+                >
+                  Go to end
+                </button>
+                <button id="btn-rr-gap-close" type="button" className="btn btn-xs" onClick={() => setGap(null)}>
+                  Hide
+                </button>
+              </span>
             </div>
           )}
           {framesError && (
@@ -755,6 +808,15 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
             >
               <div className="rr-timeline-track">
                 <div className="rr-timeline-fill" style={{ width: `${timelinePct}%` }} />
+                {gap && summary.duration_s > 0 && (
+                  <div
+                    className="rr-timeline-gap"
+                    style={{
+                      left: `${cursorTimeToRatio(gap.startS, 0, summary.duration_s) * 100}%`,
+                      width: `${((gap.endS - gap.startS) / summary.duration_s) * 100}%`,
+                    }}
+                  />
+                )}
                 <div className="rr-timeline-thumb" style={{ left: `${timelinePct}%` }} />
               </div>
             </div>
