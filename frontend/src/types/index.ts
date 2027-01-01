@@ -383,6 +383,10 @@ export interface RecordingReadReport {
   /** Damaged ASC lines. Comments, headers and events do not count. */
   skipped_line_count: number;
   first_skipped_line: number | null;
+  /** ASC times are relative to the previous event and not converted, so all times in the result are wrong. */
+  relative_times: boolean;
+  /** Changes of the ASC trigger block between two frames. Nothing was recorded in between. */
+  recording_pause_count: number;
 }
 
 export interface TrafficSummary {
@@ -471,7 +475,9 @@ export type CycleCheckReason =
   | 'channel_not_recorded'
   | 'recording_not_fully_read'
   | 'recording_incomplete'
-  | 'lines_skipped';
+  | 'lines_skipped'
+  | 'relative_times'
+  | 'split_by_pauses';
 
 /** The end of a late interval. It started `interval_ms` before `timestamp`. */
 export interface CycleCheckMoment {
@@ -503,7 +509,10 @@ export interface CycleCheckMessage {
   late_interval_count: number | null;
   first_late: CycleCheckMoment | null;
   worst_late: CycleCheckMoment | null;
-  /** Set when the message stopped while its channel went on. Counted as one late interval. */
+  /**
+   * Set when the message stopped while its channel went on. Counted as one late interval.
+   * With recording pauses, each part of the recording can add one, and this is the longest.
+   */
   silent_at_end_ms: number | null;
   result: CycleCheckResult;
   reason: CycleCheckReason | null;

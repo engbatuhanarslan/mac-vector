@@ -22,7 +22,10 @@ from macvector.logging_io.recording_reader import ReadReport, classify_asc_line,
 from macvector.logging_io.traffic_analysis import analyze_traffic_log
 
 HEADER = "date Fri Jan 01 08:00:00.000 2027\nbase hex  timestamps absolute\ninternal events logged\n"
-COMPLETE = {"incomplete": False, "incomplete_reason": None, "skipped_line_count": 0, "first_skipped_line": None}
+COMPLETE = {
+    "incomplete": False, "incomplete_reason": None, "skipped_line_count": 0, "first_skipped_line": None,
+    "relative_times": False, "recording_pause_count": 0,
+}
 DBC = """VERSION ""
 BU_: ECU
 BO_ 272 Seen: 2 ECU
@@ -319,3 +322,141 @@ def test_python_and_rust_agree_on_damaged_files(tmp_path: Path) -> None:
         results.append(json.loads(run.stdout))
     for python, rust_result in zip(*results, strict=True):
         assert python == rust_result
+
+
+# --- Relative times and recording pauses ---------------------------------------------------------
+
+BEGIN, END = "Begin Triggerblock Fri Jan 01 08:00:00.000 2027\n", "End TriggerBlock\n"
+TWO = (
+    DBC.replace("BO_ 272 Seen", "BO_ 256 Slow").replace("BO_ 273 Unseen", "BO_ 512 Fast")
+    .replace("BO_ 272 100", "BO_ 256 100").replace("BO_ 273 100", "BO_ 512 50")
+)
+
+
+def asc_lines(events: list[tuple[int, int]], *, relative: bool = False) -> str:
+    """Events are (time in ms, CAN ID)."""
+    out, before = [], 0
+    for ms, arb in sorted(events):
+        out.append(f"   {(ms - before if relative else ms) / 1000:.6f} 1  {arb:x}             Rx   d 2 10 20\n")
+        before = ms
+    return "".join(out)
+
+
+def cyclic(arb: int, step: int, start: int = 0, end: int = 5000) -> list[tuple[int, int]]:
+    return [(ms, arb) for ms in range(start, end, step)]
+
+
+def blocks(*parts: list[tuple[int, int]]) -> str:
+    return HEADER + "".join(BEGIN + asc_lines(part) + END for part in parts)
+
+
+def checked(directory: Path, text: str, dbc: str = TWO) -> tuple[dict, dict[int, dict]]:
+    engine = DbcEngine()
+    engine.load_dbc_string(dbc, filename="two.dbc", dbc_id="two")
+    result = analyze_traffic_log(
+        write_asc(directory, text), filename="log.asc", channel_dbc_ids={"CAN1": ["two"]}, dbc_engine=engine
+    )
+    return result, {m["message_name"]: m for m in result["cycle_check"]["messages"]}
+
+
+def test_relative_times_give_no_cycle_result(mode: str, tmp_path: Path) -> None:
+    events = cyclic(0x100, 300, end=30_000) + cyclic(0x200, 50, end=30_000)
+    _, right = checked(tmp_path, HEADER + asc_lines(events))
+    assert (right["Slow"]["result"], right["Slow"]["median_interval_ms"]) == ("late", 300.0)
+    assert (right["Fast"]["result"], right["Fast"]["median_interval_ms"]) == ("within_limits", 50.0)
+
+    header = HEADER.replace("absolute", "relative")
+    for base in (header, header.replace("base hex", "BASE HEX")):
+        result, found = checked(tmp_path, base + asc_lines(events, relative=True))
+        for message in found.values():
+            assert (message["result"], message["reason"]) == ("not_checked", "relative_times")
+            assert "relative" in message["reason_text"]
+            for key in ("median_interval_ms", "longest_interval_ms", "late_interval_count", "first_late",
+                        "worst_late", "silent_at_end_ms"):
+                assert not message[key], key
+        assert result["summary"]["reading"] == {**COMPLETE, "relative_times": True}
+        assert result["summary"]["truncated"] is True
+        assert "relative to the previous event" in result["summary"]["truncation_reason"]
+
+
+def test_relative_times_keep_missing_and_show_in_j1939(mode: str, tmp_path: Path) -> None:
+    text = HEADER.replace("absolute", "relative") + asc_lines(cyclic(0x100, 100), relative=True)
+    _, found = checked(tmp_path, text)
+    assert (found["Slow"]["reason"], found["Fast"]["result"]) == ("relative_times", "missing")
+    summary = analyze_j1939_log(write_asc(tmp_path, text), filename="log.asc")["summary"]
+    assert summary["reading"]["relative_times"] is True
+    assert "relative to the previous event" in summary["truncation_reason"]
+
+
+def test_a_recording_pause_is_not_a_late_interval(mode: str, tmp_path: Path) -> None:
+    # Each block is longer than one native batch.
+    parts = [cyclic(0x100, 100, s, s + 60_000) + cyclic(0x200, 50, s, s + 60_000) for s in (0, 120_000, 240_000)]
+    result, found = checked(tmp_path, blocks(*parts))
+    assert result["summary"]["reading"] == {**COMPLETE, "recording_pause_count": 2}
+    assert result["summary"]["truncated"] is False
+    for name, cycle in (("Slow", 100.0), ("Fast", 50.0)):
+        message = found[name]
+        assert (message["result"], message["late_interval_count"], message["silent_at_end_ms"]) == (
+            "within_limits", 0, None)
+        assert message["median_interval_ms"] == message["longest_interval_ms"] == cycle
+    report = ReadReport()
+    seen = [report.recording_pause_count for _ in iter_recording(tmp_path / "log.asc", report)]
+    assert seen == [0] * 1800 + [1] * 1800 + [2] * 1800
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "gap", "at", "silent"),
+    [
+        (cyclic(0x100, 100, 0, 2000), cyclic(0x100, 100, 65_000, 70_000), 3050.0, 4.95, 3050.0),
+        (cyclic(0x100, 100), cyclic(0x100, 100, 65_000, 67_000), 3050.0, 69.95, 3050.0),
+        (cyclic(0x100, 100), [], 4950.0, 69.95, 4950.0),
+        (cyclic(0x100, 100), cyclic(0x100, 100, 68_000, 70_000), 3000.0, 68.0, None),
+    ],
+    ids=["stops in the first block", "stops in the last block", "absent in the last block", "back too late"],
+)
+def test_a_stop_inside_a_block_is_late(
+    mode: str, tmp_path: Path, first: list, second: list, gap: float, at: float, silent: float | None
+) -> None:
+    _, found = checked(tmp_path, blocks(first + cyclic(0x200, 50), second + cyclic(0x200, 50, 65_000, 70_000)))
+    message = found["Slow"]
+    assert (message["result"], message["late_interval_count"]) == ("late", 1)
+    assert (message["longest_interval_ms"], message["silent_at_end_ms"]) == (gap, silent)
+    assert message["worst_late"]["relative_time"] == pytest.approx(at)
+    assert message["median_interval_ms"] == 100.0
+    assert found["Fast"]["result"] == "within_limits"
+
+
+def test_message_that_starts_in_a_later_block(mode: str, tmp_path: Path) -> None:
+    _, found = checked(tmp_path, blocks(
+        cyclic(0x200, 50), cyclic(0x200, 50, 65_000, 70_000) + cyclic(0x100, 100, 68_000, 70_000)))
+    assert found["Slow"]["result"] == "within_limits"
+
+
+def test_frames_split_by_pauses_are_not_judged(mode: str, tmp_path: Path) -> None:
+    _, found = checked(tmp_path, blocks(*[[(s, 0x100)] + cyclic(0x200, 50, s, s + 1000) for s in (0, 9000, 18_000)]))
+    message = found["Slow"]
+    assert (message["result"], message["reason"]) == ("not_checked", "split_by_pauses")
+    assert message["median_interval_ms"] is None
+
+
+def test_one_block_gives_the_same_result_as_none(mode: str, tmp_path: Path) -> None:
+    events = cyclic(0x100, 100, 0, 2000) + cyclic(0x100, 150, 3000, 4000) + cyclic(0x200, 50, 0, 6000)
+    lines = asc_lines(events)
+    half = lines.index("   3.0")
+    plain, found = checked(tmp_path, HEADER + lines)
+    assert (found["Slow"]["result"], found["Slow"]["late_interval_count"]) == ("late", 8)
+    assert (found["Slow"]["longest_interval_ms"], found["Slow"]["silent_at_end_ms"]) == (2050.0, 2050.0)
+    for text in (
+        HEADER + BEGIN + lines + END,
+        HEADER + lines[:half] + BEGIN + lines[half:] + END,  # frames in front of the only block
+        HEADER + BEGIN + END + BEGIN + lines + END + BEGIN + END,  # empty blocks
+    ):
+        other, _ = checked(tmp_path, text)
+        assert other["summary"]["reading"] == COMPLETE
+        assert other["cycle_check"] == plain["cycle_check"]
+
+
+def test_damaged_line_inside_the_pause_keeps_the_boundary(mode: str, tmp_path: Path) -> None:
+    text = blocks(cyclic(0x100, 100), cyclic(0x100, 100, 65_000, 70_000)).replace(END, "junk\n" + END + "junk\n", 1)
+    _, report = read(write_asc(tmp_path, text))
+    assert (report.recording_pause_count, report.skipped_line_count, report.incomplete_reason) == (1, 2, None)

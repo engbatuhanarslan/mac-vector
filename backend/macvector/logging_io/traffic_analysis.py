@@ -229,7 +229,7 @@ def analyze_traffic_log(
                 max_ts = ts
 
             total_frames += 1
-            cycles.feed(frame)
+            cycles.feed(frame, report.recording_pause_count)
             direction = "Tx" if frame["direction"] == "Tx" else "Rx"
             if direction == "Tx":
                 tx_frames += 1
@@ -302,6 +302,7 @@ def analyze_traffic_log(
             else None
         ),
         lines_skipped=report.skipped_line_count > 0,
+        relative_times=report.relative_times,
     )
 
     if total_frames == 0 or min_ts is None or max_ts is None:

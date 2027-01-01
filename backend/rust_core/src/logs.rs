@@ -136,9 +136,9 @@ impl LogReader {
         }
         Ok(Self(reader))
     }
-    /// ASC lines without a frame as (line number, text). With `keep_skipped` the end of the file is
-    /// reached when `read_batch` and this method both return nothing.
-    fn take_skipped(&mut self) -> Vec<(u64, String)> {
+    /// ASC lines without a frame as (line number, text, frames before it in this batch).
+    /// With `keep_skipped` the end of the file is reached when `read_batch` and this method both return nothing.
+    fn take_skipped(&mut self) -> Vec<text::Skipped> {
         match &mut self.0 {
             Reader::Asc(asc) => asc.take_skipped(),
             _ => Vec::new(),

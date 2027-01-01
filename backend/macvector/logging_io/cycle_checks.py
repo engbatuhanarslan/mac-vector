@@ -35,6 +35,8 @@ REASONS = {
     "event_message": "The DBC says that this message is sent on an event or only while active.",
     "too_few_frames": "Fewer than three frames with different times were received.",
     "time_jumps_back": "The time in the recording jumps back on this channel, so intervals are not reliable.",
+    "relative_times": "The times in the recording are relative to the previous event, so intervals are not known.",
+    "split_by_pauses": "Recording pauses split the frames, so fewer than two intervals could be measured.",
     "sent_only": "The recording contains this message only as sent (Tx), not as received.",
     "seen_with_other_id": "Only another CAN ID with the same PGN was received, "
                           "and the DBC does not say that the message is J1939.",
@@ -134,16 +136,33 @@ class _Stream:
     source_address: int | None = None
     destination_address: int | None = None
     times: array = field(default_factory=lambda: array("d"))
+    # (recording block, index of its first entry in times)
+    blocks: list[tuple[int, int]] = field(default_factory=list)
+
+    def times_by_block(self) -> dict[int, list[float]]:
+        """Sorting puts a frame that was stored late back into its place.
+
+        Without it, the place where the frame belongs would look like a gap.
+        """
+        ends = [start for _, start in self.blocks[1:]] + [len(self.times)]
+        return {
+            block: sorted(self.times[start:end]) for (block, start), end in zip(self.blocks, ends)
+        }
 
 
 @dataclass
 class _ChannelTime:
     latest: float
     jumped_back: bool = False
+    # First and last receive time of each recording block.
+    blocks: dict[int, tuple[float, float]] = field(default_factory=dict)
 
 
 class CycleChecker:
-    """Collects the receive times of DBC messages. Feed every frame once, in file order."""
+    """Collects the receive times of DBC messages. Feed every frame once, in file order.
+
+    Frames with a different ``block`` have a recording pause between them. Such a pause is no interval.
+    """
 
     def __init__(
         self,
@@ -182,7 +201,7 @@ class CycleChecker:
         loaded = self._engine.get_loaded(dbc_id) if self._engine is not None else None
         return list(loaded.frame_index.values()) if loaded is not None else []
 
-    def feed(self, frame: dict[str, Any]) -> None:
+    def feed(self, frame: dict[str, Any], block: int = 0) -> None:
         ch = frame["channel"]
         if ch not in self._dbc_ids or frame["is_error"] or frame["is_remote"]:
             return
@@ -191,20 +210,22 @@ class CycleChecker:
         if received:
             clock = self._time.get(ch)
             if clock is None:
-                self._time[ch] = _ChannelTime(ts)
+                clock = self._time[ch] = _ChannelTime(ts)
             elif ts > clock.latest:
                 clock.latest = ts
             elif ts < clock.latest - MAX_REORDER_S:
                 clock.jumped_back = True
-        self._record(ch, arb, ext, ts, received)
+            first, last = clock.blocks.get(block, (ts, ts))
+            clock.blocks[block] = (min(first, ts), max(last, ts))
+        self._record(ch, arb, ext, ts, received, block)
 
         # A J1939 message of more than 8 bytes is never on the bus under its own PGN.
         if ext and ch in self._j1939_channels and (arb >> 16) & 0xFF in (0xEB, 0xEC):
             _, whole = self._reassembler.feed(ch, ts, arb, frame["data"])
             if whole is not None:
-                self._record(ch, whole.synthetic_can_id, True, ts, received)
+                self._record(ch, whole.synthetic_can_id, True, ts, received, block)
 
-    def _record(self, ch: str, arb: int, ext: bool, ts: float, received: bool) -> None:
+    def _record(self, ch: str, arb: int, ext: bool, ts: float, received: bool, block: int) -> None:
         key = (ch, arb, ext)
         if not received:
             self._tx_ids.add(key)
@@ -215,6 +236,8 @@ class CycleChecker:
             self._rx_ids.add(key)
             stream = self._by_id[key] = self._open_stream(ch, arb, ext)
         if stream is not None:
+            if not stream.blocks or stream.blocks[-1][0] != block:
+                stream.blocks.append((block, len(stream.times)))
             stream.times.append(ts)
 
     def _open_stream(self, ch: str, arb: int, ext: bool) -> _Stream | None:
@@ -242,10 +265,10 @@ class CycleChecker:
 
     def result(
         self, *, origin: float | None, channels_seen: set[str], unread_reason: str | None = None,
-        lines_skipped: bool = False,
+        lines_skipped: bool = False, relative_times: bool = False,
     ) -> dict[str, Any]:
         """Build the result. ``unread_reason`` says why a message can be in a part that was not read."""
-        items = [self._check_stream(s, origin) for s in self._streams.values()]
+        items = [self._check_stream(s, origin, relative_times) for s in self._streams.values()]
         channels = []
         for ch in self._dbc_ids:
             defined, unseen = self._unseen_messages(ch)
@@ -367,17 +390,18 @@ class CycleChecker:
     def _finish(item: dict[str, Any], result: str, reason: str | None = None) -> dict[str, Any]:
         return {**item, "result": result, "reason": reason, "reason_text": REASONS[reason] if reason else None}
 
-    def _check_stream(self, s: _Stream, origin: float | None) -> dict[str, Any]:
+    def _check_stream(self, s: _Stream, origin: float | None, relative_times: bool) -> dict[str, Any]:
         item = self._item(s)
         clock = self._time[s.channel]
-        if clock.jumped_back:
+        if clock.jumped_back and not relative_times:
             return self._finish(item, "not_checked", "time_jumps_back")
 
-        # Sorting puts a frame that was stored late back into its place. Without it, the place
-        # where the frame belongs would look like a gap.
-        times = sorted(s.times)
+        blocks = {} if relative_times else s.times_by_block()
         intervals = [
-            (ms, end) for start, end in zip(times, times[1:]) if (ms := (end - start) * 1000.0) > 0.0
+            (ms, end)
+            for times in blocks.values()
+            for start, end in zip(times, times[1:])
+            if (ms := (end - start) * 1000.0) > 0.0
         ]
         if intervals:
             item["median_interval_ms"] = round(median(ms for ms, _ in intervals), 3)
@@ -387,15 +411,27 @@ class CycleChecker:
             return self._finish(item, "not_checked", "no_cycle_time")
         if _is_event_message(s.msg):
             return self._finish(item, "not_checked", "event_message")
+        if relative_times:
+            return self._finish(item, "not_checked", "relative_times")
         if len(intervals) < MIN_CYCLE_FRAMES - 1:
-            return self._finish(item, "not_checked", "too_few_frames")
+            split = len(blocks) > 1 and len(set(s.times)) >= MIN_CYCLE_FRAMES
+            return self._finish(item, "not_checked", "split_by_pauses" if split else "too_few_frames")
 
         limit = expected * (1 + self.tolerance_pct / 100) + TIMESTAMP_SLACK_MS
         # A message that stops while its channel goes on has no closing frame, but it is late too.
-        silence = (clock.latest - times[-1]) * 1000.0
-        if silence > limit:
-            intervals.append((silence, clock.latest))
-            item["silent_at_end_ms"] = round(silence, 3)
+        # The same is true after a pause, while the channel is active and the message is not back.
+        silences, returns = [], []
+        first_block = s.blocks[0][0]
+        for block, (first, last) in clock.blocks.items():
+            times = blocks.get(block, [first])
+            if block >= first_block and (silence := (last - times[-1]) * 1000.0) > limit:
+                silences.append((silence, last))
+            if block > first_block and (wait := (times[0] - first) * 1000.0) > limit:
+                returns.append((wait, times[0]))
+        if silences:
+            item["silent_at_end_ms"] = round(max(ms for ms, _ in silences), 3)
+        if silences or returns:
+            intervals = sorted(intervals + silences + returns, key=lambda pair: pair[1])
             item["longest_interval_ms"] = round(max(ms for ms, _ in intervals), 3)
         late = [pair for pair in intervals if pair[0] > limit]
         item["late_interval_count"] = len(late)

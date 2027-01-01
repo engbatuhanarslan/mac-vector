@@ -32,6 +32,7 @@ _ASC_HEADER = re.compile(
     r"date\b|base\s+(hex|dec)\b|(no\s*)?internal\s+events\s+logged|(begin|end)\s+triggerblock|previous\s+log\s+file",
     re.IGNORECASE,
 )
+_ASC_RELATIVE = re.compile(r"base\s+(hex|dec)\s+timestamps\s+relative\b", re.IGNORECASE)
 _ASC_TIME = re.compile(r"-?\d+\.\d+(?=\s|$)", re.ASCII)
 _ASC_ID = re.compile(r"[0-9a-f]{1,8}x?", re.IGNORECASE | re.ASCII)
 # Strict check of the fixed fields, so that a damaged line does not become a frame.
@@ -56,6 +57,11 @@ class ReadReport:
     incomplete_reason: str | None = None
     skipped_line_count: int = 0
     first_skipped_line: int | None = None
+    # Each time is the time since the previous event. The readers return it as it is, because one
+    # damaged line would make every converted time after it wrong.
+    relative_times: bool = False
+    # Trigger block changes between two frames. While reading, it is also the block of the last frame.
+    recording_pause_count: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -63,12 +69,19 @@ class ReadReport:
             "incomplete_reason": self.incomplete_reason,
             "skipped_line_count": self.skipped_line_count,
             "first_skipped_line": self.first_skipped_line,
+            "relative_times": self.relative_times,
+            "recording_pause_count": self.recording_pause_count,
         }
 
     def messages(self) -> list[str]:
         out = []
         if self.incomplete_reason is not None:
             out.append(f"The recording is incomplete: {self.incomplete_reason}")
+        if self.relative_times:
+            out.append(
+                "The times in this file are relative to the previous event. They are not converted, "
+                "so times, intervals and rates in this result are wrong."
+            )
         if self.skipped_line_count:
             lines = "line was" if self.skipped_line_count == 1 else "lines were"
             out.append(
@@ -155,7 +168,18 @@ class _AscNotes:
     def __init__(self, report: ReadReport) -> None:
         self.report = report
         self.recognised = False
-        self.open_blocks = 0
+        self.in_block = False
+        self._marker_seen = False
+        self._frame_since_marker = False
+        self._pause_pending = False
+
+    def frame(self) -> None:
+        """Note a frame, before it is given to the caller."""
+        self.recognised = True
+        if self._pause_pending:
+            self.report.recording_pause_count += 1
+            self._pause_pending = False
+        self._frame_since_marker = True
 
     def skipped(self, number: int, line: str) -> None:
         kind = classify_asc_line(line)
@@ -166,13 +190,23 @@ class _AscNotes:
         elif kind in ("header", "event"):
             self.recognised = True
             words = line.lower().split(None, 2)
-            if words[1:2] and words[1].startswith("triggerblock"):
-                self.open_blocks = 1 if words[0] == "begin" else 0
+            if kind == "header" and words[1:2] and words[1].startswith("triggerblock"):
+                self._block_marker(words[0] == "begin")
+            elif kind == "header" and _ASC_RELATIVE.match(line.strip()):
+                self.report.relative_times = True
+
+    def _block_marker(self, begin: bool) -> None:
+        # Frames in front of the first "Begin" belong to the first block.
+        if self._frame_since_marker and (self._marker_seen or not begin):
+            self._pause_pending = True
+            self._frame_since_marker = False
+        self._marker_seen = True
+        self.in_block = begin
 
     def finish(self) -> None:
         if not self.recognised:
             raise ValueError("The file is not a readable ASC recording. No line in it is a CAN log entry.")
-        if self.open_blocks:
+        if self.in_block:
             self.report.incomplete_reason = (
                 "the end marker is missing, so the recording was cut off or is still running."
             )
@@ -231,19 +265,21 @@ def _iter_asc(path: Path, report: ReadReport) -> Iterator[dict[str, Any]]:
             skipped = reader.take_skipped()
             if not rows and not skipped:
                 break
-            if rows:
-                notes.recognised = True
-            for number, line in skipped:
+            done = 0
+            for number, line, before in [*skipped, (0, "", len(rows))]:
+                for row in rows[done:before]:
+                    notes.frame()
+                    yield dict(zip(keys, row))
+                done = before
                 notes.skipped(number, line)
-            for row in rows:
-                yield dict(zip(keys, row))
     else:
         with path.open("rb") as file:
             lines = _AscLines(file, notes)
             for message in can.ASCReader(lines):
                 frame = _from_message(message)
                 if lines.has_frame_layout() and _valid(frame):
-                    lines.used = notes.recognised = True
+                    lines.used = True
+                    notes.frame()
                     yield frame
             lines.flush()
     notes.finish()

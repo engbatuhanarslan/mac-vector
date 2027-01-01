@@ -154,6 +154,8 @@ pub fn write_csv(w: &mut csv::Writer<File>, f: &Frame) -> io::Result<()> {
     ))?;
     Ok(())
 }
+/// Line number, text, and how many frames since the last `take_skipped` came before the line.
+pub type Skipped = (u64, String, usize);
 pub struct Asc {
     file: BufReader<File>,
     line: String,
@@ -161,7 +163,8 @@ pub struct Asc {
     number: u64,
     in_header: bool,
     /// `Some` keeps lines without a frame for the caller. A damaged line is then not an error.
-    skipped: Option<Vec<(u64, String)>>,
+    skipped: Option<Vec<Skipped>>,
+    frames_since_take: usize,
 }
 const MAX_LINE: usize = 65536;
 const MAX_KEPT_LINES: usize = 4096;
@@ -175,12 +178,14 @@ impl Asc {
             number: 0,
             in_header: true,
             skipped: None,
+            frames_since_take: 0,
         }
     }
     pub fn keep_skipped(&mut self) {
         self.skipped = Some(Vec::new())
     }
-    pub fn take_skipped(&mut self) -> Vec<(u64, String)> {
+    pub fn take_skipped(&mut self) -> Vec<Skipped> {
+        self.frames_since_take = 0;
         self.skipped
             .as_mut()
             .map(std::mem::take)
@@ -238,12 +243,13 @@ impl Asc {
                         f.data.clear();
                         (f.brs, f.esi) = (false, false);
                     }
+                    self.frames_since_take += 1;
                     return Ok(Some(f));
                 }
             }
             let text = self.line.chars().take(KEPT_CHARS).collect();
             if let Some(skipped) = &mut self.skipped {
-                skipped.push((self.number, text))
+                skipped.push((self.number, text, self.frames_since_take))
             }
         }
         Ok(None)
@@ -505,7 +511,7 @@ mod tests {
         let path = format!("target/asc-skipped-{}.asc", std::process::id());
         let mut text = b"base hex\n 0.1 1  110 Rx d 1 ZZ\n 0.2 1  110 R9 d 1 01\n\xff\n".to_vec();
         text.extend(vec![b'x'; 2 * MAX_LINE + 5]);
-        text.extend(b"\n 0.3 1  110 Rx d 1 02\n");
+        text.extend(b"\n 0.3 1  110 Rx d 1 02\nEnd TriggerBlock\n");
         std::fs::write(&path, text).unwrap();
         let open = || Asc::new(BufReader::new(File::open(&path).unwrap()));
         let mut asc = open();
@@ -513,8 +519,8 @@ mod tests {
         let frame = asc.next().unwrap().unwrap();
         assert_eq!((frame.time, frame.data), (0.3, vec![2]));
         assert!(asc.next().unwrap().is_none());
-        let numbers: Vec<_> = asc.take_skipped().into_iter().map(|s| s.0).collect();
-        assert_eq!(numbers, [1, 2, 3, 4, 5]);
+        let numbers: Vec<_> = asc.take_skipped().into_iter().map(|s| (s.0, s.2)).collect();
+        assert_eq!(numbers, [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (7, 1)]);
         assert!(asc.take_skipped().is_empty());
         let mut strict = open();
         assert_eq!(strict.next().unwrap().unwrap().time, 0.2);
