@@ -24,16 +24,6 @@ export function formatCanFrameFormatBadge(isExtended = false, isFd = false): str
   return isExtended ? 'Ext (29b)' : 'Std (11b)';
 }
 
-export function countPayloadHexBytes(dataHex?: string | null): number {
-  const cleaned = (dataHex || '')
-    .replace(/0x/gi, '')
-    .replace(/,/g, ' ')
-    .replace(/\s+/g, '')
-    .trim();
-  if (!cleaned) return 0;
-  return Math.floor(cleaned.length / 2);
-}
-
 export function normalizeDisplayDataHex(dataHex?: string | null): string {
   const cleaned = (dataHex || '')
     .replace(/0x/gi, '')
@@ -89,31 +79,6 @@ export function resolveDefinitionDbcMessage(
   return { dbc, message };
 }
 
-export function summarizeSignalValuesPreview(
-  def: TransmitMessageDefinition,
-  dbcDetails: Record<string, DbcDetail>,
-  maxItems = 3
-): string | null {
-  if (def.mode !== 'signals') return null;
-  const { message } = resolveDefinitionDbcMessage(def, dbcDetails);
-  const rawEntries = Object.entries(def.signal_values || {});
-  if (rawEntries.length === 0) return null;
-
-  const unitMap = new Map<string, string>();
-  if (message) {
-    for (const sig of message.signals) {
-      if (sig.unit) unitMap.set(sig.name, sig.unit);
-    }
-  }
-
-  const parts = rawEntries.slice(0, maxItems).map(([sigName, val]) => {
-    const unit = unitMap.get(sigName);
-    return `${sigName}=${val}${unit ? ` ${unit}` : ''}`;
-  });
-  const extra = rawEntries.length > maxItems ? ` +${rawEntries.length - maxItems} more` : '';
-  return `${parts.join(', ')}${extra}`;
-}
-
 /**
  * Computes a deterministic signature of a TX message row + target channel configuration
  * and live connection state so per-row physical TX confirmations automatically invalidate
@@ -154,37 +119,6 @@ export function buildRowPhysicalConfirmToken(
     def.dbc_id || '',
     normalizedSignals,
   ].join('::');
-}
-
-/**
- * Prunes any row confirmation entries whose token no longer matches current row/channel/connection state.
- */
-export function pruneStaleRowConfirmations(
-  currentMap: Record<string, string>,
-  definitions: TransmitMessageDefinition[],
-  channels: Record<string, ChannelConfig>,
-  status: EngineStatusSnapshot
-): Record<string, string> {
-  let changed = false;
-  const next: Record<string, string> = {};
-
-  const byId = new Map(definitions.map((d) => [d.id, d]));
-  for (const [rowId, savedToken] of Object.entries(currentMap)) {
-    const def = byId.get(rowId);
-    if (!def) {
-      changed = true;
-      continue;
-    }
-    const chCfg = channels[def.channel];
-    const validToken = buildRowPhysicalConfirmToken(def, chCfg, status, status.channels[def.channel]);
-    if (!validToken || validToken !== savedToken) {
-      changed = true;
-      continue;
-    }
-    next[rowId] = savedToken;
-  }
-
-  return changed ? next : currentMap;
 }
 
 /**

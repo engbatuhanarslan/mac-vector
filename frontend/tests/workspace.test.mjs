@@ -10,18 +10,20 @@ const status = {running:true, channels:{CAN1:{status:'connected', rx_count:4, tx
 const row = {id:'msg_1', channel:'CAN1', arbitration_id:0x100, mode:'raw', data_hex:'11', periodic:true, period_ms:100};
 
 test('physical confirmation cannot outlive a changed payload, target, mode or connection', async () => {
-  const {buildRowPhysicalConfirmToken, pruneStaleRowConfirmations, findConflictingActiveJob} =
-    await loadTsModule('src/utils/txMessageList.ts');
-  const token = buildRowPhysicalConfirmToken(row, cfg, status);
-  assert.ok(token);
-  const saved = {[row.id]:token};
+  const {findConflictingActiveJob} = await loadTsModule('src/utils/txMessageList.ts');
+  const {planStart, planSignature} = await loadTsModule('src/utils/txBatch.ts');
+  const plan = (message,channel,engine) =>
+    planStart([row.id],{definitions:[message],channels:{CAN1:channel},status:engine,jobs:[]});
+  const shown = plan(row,cfg,status);
+  assert.equal(shown.items.length,1);
+  assert.equal(planSignature(plan({...row},{...cfg},status)),planSignature(shown));
   for (const [message,channel,engine] of [
     [{...row,data_hex:'AA'},cfg,status],
     [row,{...cfg,hardware_channel:'PCAN_USBBUS2'},status],
     [row,{...cfg,listen_only:true},status],
     [row,cfg,{...status,running:false}],
     [row,cfg,{...status,channels:{CAN1:{status:'error'}}}],
-  ]) assert.deepEqual(pruneStaleRowConfirmations(saved,[message],{CAN1:channel},engine),{});
+  ]) assert.notEqual(planSignature(plan(message,channel,engine)),planSignature(shown));
   const active = {...row,active:true,job_id:'job_1'};
   assert.equal(findConflictingActiveJob({...row,is_fd:true},[active]), active);
   assert.equal(findConflictingActiveJob({...row,is_extended:true},[active]), null);

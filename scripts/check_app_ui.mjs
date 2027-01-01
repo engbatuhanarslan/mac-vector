@@ -189,6 +189,100 @@ async function checkGated(moment) {
   }
 }
 
+async function press(key, code, text) {
+  const event = { key, code: key, windowsVirtualKeyCode: code };
+  await send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', text, ...event });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+}
+
+// Up to 1180 px wide, the sidebar and the status rail open over the workspace. Neither may move or
+// shrink it. The page is resized through the debugger, so this does not depend on the display.
+async function checkPanels() {
+  const layout = () => evaluate(`(() => {
+    const box = (selector) => {
+      const { left, top, width, height } = document.querySelector(selector).getBoundingClientRect();
+      return [left, top, width, height].map(Math.round);
+    };
+    const main = document.querySelector('.workspace-main');
+    return {
+      workspace: box('.pulse-center'),
+      content: box('.workspace-main'),
+      words: main.innerText.trim().length,
+      sidebar: box('.pulse-sidebar'),
+      rail: box('.pulse-rail'),
+      backdrop: Boolean(document.querySelector('.pulse-drawer-backdrop')),
+    };
+  })()`);
+  const isOpen = (panel) => evaluate(
+    `document.querySelector('.pulse-shell').classList.contains('${panel}-overlay-open')`);
+  const resize = async (width, height) => {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await until(`${width} px page`, () => evaluate(`window.innerWidth === ${width}`));
+    await sleep(500);
+  };
+
+  await openTab('trace');
+  for (const [width, height] of [[1024, 680], [1180, 680]]) {
+    const size = `${width}x${height}`;
+    await resize(width, height);
+    const closed = await layout();
+    check(closed.workspace[2] >= width - 60 && closed.words > 0, `the workspace fills the window at ${size}`,
+      `${closed.workspace[2]} px`);
+    await screenshot(`panels-closed-${size}`);
+
+    for (const [panel, toggle] of [['sidebar', '#btn-toggle-sidebar'], ['rail', '#btn-toggle-rail']]) {
+      // Open with the keyboard, so the browser also shows the focus.
+      const open = async () => {
+        await evaluate(`document.querySelector('${toggle}').focus()`);
+        await press('Enter', 13, '\r');
+        await until(`open ${panel}`, () => isOpen(panel), 5);
+        await sleep(300);
+      };
+      const closes = async (how) => check(
+        await until('closed panel', async () => !(await isOpen(panel)), 5).catch(() => false),
+        `${how} closes the ${panel} at ${size}`);
+
+      await open();
+      const opened = await layout();
+      check(
+        String(opened.workspace) === String(closed.workspace) && String(opened.content) === String(closed.content)
+          && opened.words > 0,
+        `the workspace keeps its place with the ${panel} open at ${size}`,
+        `${closed.workspace[2]} px closed, ${opened.workspace[2]} px open`,
+      );
+      const [left, , panelWidth] = opened[panel];
+      check(opened.backdrop && panelWidth > 200 && (panel === 'sidebar' ? left === 0 : left + panelWidth === width),
+        `the ${panel} lies over the workspace at ${size}`, `${panelWidth} px`);
+      await screenshot(`${panel}-open-${size}`);
+
+      await press('Escape', 27);
+      await closes('Escape');
+      const focus = await evaluate(`(() => {
+        const element = document.activeElement;
+        const { outlineStyle, outlineWidth } = getComputedStyle(element);
+        return { kept: element.matches('${toggle}:focus-visible'), outline: outlineStyle + ' ' + outlineWidth };
+      })()`);
+      check(focus.kept && !/^none| 0px$/.test(focus.outline), `the focus stays visible after the ${panel} closes at ${size}`,
+        focus.outline);
+
+      await open();
+      const point = { x: width / 2, y: height / 2, button: 'left', clickCount: 1 };
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point });
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point });
+      await closes('a click beside it');
+    }
+  }
+
+  await resize(1181, 680);
+  const wide = await layout();
+  check(!wide.backdrop && wide.workspace[0] === wide.sidebar[2] && wide.workspace[2] === 1181 - wide.sidebar[2] - wide.rail[2],
+    'the panels stand beside the workspace at 1181x680',
+    `${wide.sidebar[2]} + ${wide.workspace[2]} + ${wide.rail[2]} px`);
+  await screenshot('panels-1181x680');
+  await send('Emulation.clearDeviceMetricsOverride');
+  await sleep(500);
+}
+
 async function main() {
   const page = await until('workspace page', async () => {
     if (app.exitCode !== null || app.signalCode) throw new Error(`the app ended (${app.signalCode ?? app.exitCode})`);
@@ -207,8 +301,7 @@ async function main() {
   // Nothing below may run on real hardware.
   if (!check(virtual, 'only virtual channels are enabled')) return;
 
-  // A small screen starts with the sidebar folded. Open it for the shortcut labels, then close it:
-  // while it is open there, the workspace behind it is not drawn.
+  // A small screen starts with the sidebar folded. Open it for the shortcut labels, then close it.
   const folded = await exists('#btn-toggle-sidebar[aria-expanded="false"]');
   if (folded) await click('#btn-toggle-sidebar');
   const label = MAC ? '⌘R' : 'Ctrl+R';
@@ -219,7 +312,6 @@ async function main() {
   await screenshot('start');
   captureDesktop();
   if (folded) {
-    console.log(`note: with the sidebar open on a small screen the workspace is ${await workspace()} px wide`);
     await click('#btn-toggle-sidebar');
     await sleep(700);
     await screenshot('start-sidebar-closed');
@@ -228,6 +320,7 @@ async function main() {
   const width = await workspace();
   check(size[0] >= 800 && size[1] >= 500 && width >= 500, 'the window renders',
     `${size[0]}x${size[1]}, workspace ${width} px wide`);
+  await checkPanels();
 
   for (const tab of [...Object.values(SHORTCUT_TABS), ...CLICK_TABS]) {
     await openTab(tab);
