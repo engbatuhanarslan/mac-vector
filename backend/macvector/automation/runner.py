@@ -163,7 +163,7 @@ else:
     {
         "name": "offline_log_error_summary.py",
         "title": "Offline Log Error Summary",
-        "description": "Scan a recorded .asc/.blf/.csv log and summarize frame counts, errors, and top IDs.",
+        "description": "Scan a recorded .asc/.blf/.csv/.trc/.log file and summarize frame counts, errors, and top IDs.",
         "code": '''"""Summarize frames, errors, and top CAN IDs from a recorded log file (read-only)."""
 
 from collections import Counter
@@ -173,7 +173,7 @@ target = mv.selected_log or (logs[0] if logs else None)
 
 if not target:
     mv.log("No recorded log files found in recordings directory.")
-    mv.emit_alert("info", "Record or upload an .asc/.blf/.csv log first, then run again.")
+    mv.emit_alert("info", "Record or upload an .asc/.blf/.csv/.trc/.log file first, then run again.")
 else:
     mv.log(f"Analyzing log: {target}")
     total = 0

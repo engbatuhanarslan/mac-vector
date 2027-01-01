@@ -1,10 +1,9 @@
 import type { LogFileMetadata, PdfReportRequest } from '../types';
+import { LOG_FORMAT_CHOICE, SUPPORTED_LOG_EXTENSIONS } from './logImport';
 
 export const PDF_REPORT_MAX_TITLE_LENGTH = 120;
 export const PDF_REPORT_MAX_NOTES_LENGTH = 500;
 export const PDF_REPORT_MAX_CHANNEL_LENGTH = 64;
-
-export const PDF_REPORT_SUPPORTED_EXTENSIONS = ['.asc', '.blf', '.csv'] as const;
 
 export interface PdfBitrateOption {
   value: string;
@@ -47,7 +46,7 @@ export function isSupportedLogFilename(filename: string): boolean {
   const trimmed = filename.trim();
   if (!trimmed || trimmed.includes('/') || trimmed.includes('\\')) return false;
   const lower = trimmed.toLowerCase();
-  return PDF_REPORT_SUPPORTED_EXTENSIONS.some((ext) => lower.endsWith(ext));
+  return SUPPORTED_LOG_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 export function filterReportableLogFiles(
@@ -62,7 +61,7 @@ export function filterReportableLogFiles(
  */
 export function buildPdfReportFilename(sourceFilename: string): string {
   const base = sourceFilename.trim().split(/[\\/]/).pop() ?? '';
-  const withoutExt = base.replace(/\.(asc|blf|csv)$/i, '');
+  const withoutExt = base.replace(/\.(asc|blf|csv|trc|log)$/i, '');
   const sanitized = withoutExt
     .replace(/[^A-Za-z0-9._-]+/g, '_')
     .replace(/_+/g, '_')
@@ -83,10 +82,10 @@ export function formatLogFileSize(sizeBytes: number): string {
 export function validatePdfReportForm(form: PdfReportFormState): string | null {
   const filename = form.filename.trim();
   if (!filename) {
-    return 'Select a recorded .asc, .blf, or .csv log file before generating a PDF report.';
+    return `Select a recorded ${LOG_FORMAT_CHOICE} log file before generating a PDF report.`;
   }
   if (!isSupportedLogFilename(filename)) {
-    return 'Selected recording must be a valid .asc, .blf, or .csv filename.';
+    return `Selected recording must be a valid ${LOG_FORMAT_CHOICE} filename.`;
   }
 
   const title = form.title.trim();

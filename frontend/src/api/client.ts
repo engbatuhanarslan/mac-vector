@@ -27,6 +27,7 @@ import type {
   ScriptRunResponse,
   ScriptValidateResponse,
   TransmitConfirmation,
+  ReplayStartResponse,
   TransmitJobInfo,
   TransmitMessageDefinition,
   TransmitMessagePayload,
@@ -277,7 +278,7 @@ export const api = {
     return new Uint8Array(await res.arrayBuffer());
   },
   startReplay: (filename: string, speed = 1.0, channelOverride?: string) =>
-    apiJson<{ active: boolean; filename: string; total_frames: number }>('/api/replay/start', {
+    apiJson<ReplayStartResponse>('/api/replay/start', {
       method: 'POST',
       body: JSON.stringify({
         filename,

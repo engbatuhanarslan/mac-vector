@@ -29,6 +29,10 @@ import {
   type RecordingGap,
 } from '../utils/recordingReview';
 import { describeFrameId, formatFrameId } from '../utils/frameId';
+import { LOG_FORMAT_LIST, LOG_IMPORT_ACCEPT, LOG_SELECT_PROMPT } from '../utils/logImport';
+import { describeLostData } from '../utils/logReadScope';
+import { formatSourceChannel } from '../utils/recordingSource';
+import { RecordingSourceInfo } from './RecordingReadNotices';
 import './RecordingReview.css';
 
 /** Asks the panel to open a recording at an absolute log time. Each object is handled once. */
@@ -585,6 +589,9 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
     Boolean(windowInfo?.truncated) ||
     signalsTruncated;
 
+  const reading = summary?.reading;
+  const lostData = reading ? describeLostData({ reading }) : '';
+
   return (
     <div className="recording-review" role="region" aria-label="Recording Review">
       <div className="rr-header-bar">
@@ -607,7 +614,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
             value={selectedFile}
             onChange={(e) => setSelectedFile(e.target.value)}
           >
-            <option value="">— Select .asc / .blf / .csv —</option>
+            <option value="">{LOG_SELECT_PROMPT}</option>
             {files.map((f) => (
               <option key={f.filename} value={f.filename}>
                 {f.filename} ({formatReviewFileSize(f.size_bytes)})
@@ -647,7 +654,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".asc,.blf,.csv"
+            accept={LOG_IMPORT_ACCEPT}
             style={{ display: 'none' }}
             onChange={(e) => void handleImportFile(e)}
           />
@@ -660,6 +667,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
         framesError ||
         signalsError ||
         anyTruncation ||
+        reading ||
         (summary && !summary.empty && !summary.has_dbc_match) ||
         summary?.has_out_of_order) && (
         <div className="rr-notice-stack">
@@ -722,6 +730,16 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
               This recording contains out-of-order timestamps. Seeking scans conservatively to keep results accurate.
             </div>
           )}
+          {lostData && (
+            <div id="rr-lost-data-banner" className="rr-notice rr-notice-warn">
+              <strong>Frames are missing in this recording.</strong> {lostData}
+            </div>
+          )}
+          <RecordingSourceInfo
+            id="rr-source-info"
+            reading={reading}
+            className="rr-notice rr-notice-info"
+          />
           {anyTruncation && (
             <div id="rr-truncation-banner" className="rr-notice rr-notice-warn">
               Display limited for responsiveness:
@@ -744,13 +762,16 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
 
       {!summary && !error && (
         <div id="rr-empty-prompt" className="rr-empty-state">
-          Select a recording (.asc, .blf, .csv) and click Open, or import a log file to inspect Trace and Graphics together offline.
+          Select a recording ({LOG_FORMAT_LIST}) and click Open, or import a log file to inspect Trace and Graphics together offline.
         </div>
       )}
 
       {summary?.empty && (
         <div id="rr-empty-file" className="rr-empty-state">
-          <strong>{summary.filename}</strong> contains no CAN frames (0 frames).
+          <span>
+            <strong>{summary.filename}</strong>{' '}
+            {lostData ? 'has no CAN frames that could be read.' : 'contains no CAN frames (0 frames).'}
+          </span>
         </div>
       )}
 
@@ -761,7 +782,7 @@ export const RecordingReviewPanel: React.FC<RecordingReviewPanelProps> = ({
               <span>
                 File: <strong>{summary.filename}</strong> · Frames:{' '}
                 <strong>{summary.frame_count.toLocaleString()}</strong> · Channels:{' '}
-                <strong>{summary.channels.join(', ') || '—'}</strong>
+                <strong>{summary.channels.map((ch) => formatSourceChannel(ch, reading)).join(', ') || '—'}</strong>
               </span>
               <span>
                 Start <strong>{formatReviewTime(0)}</strong> · Cursor{' '}

@@ -1,4 +1,5 @@
 import type { UdsLogRecord, UdsRecordStatus } from '../types';
+import { LOG_FORMAT_CHOICE } from './logImport';
 
 export interface ParsedCanIdResult {
   value: number | null;
@@ -68,7 +69,7 @@ export function validateUdsInspectForm(input: UdsInspectFormInput): UdsInspectFo
   if (!filename) {
     return {
       valid: false,
-      error: 'Select a recorded log file (.asc, .blf, or .csv) to inspect.',
+      error: `Select a recorded log file (${LOG_FORMAT_CHOICE}) to inspect.`,
       channel,
       requestId: null,
       responseId: null,

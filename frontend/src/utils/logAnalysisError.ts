@@ -15,7 +15,7 @@ const SERVER_HINT =
 
 /** Messages the backend writes for people. Anything else with status 400 comes from a file parser. */
 const CLEAR_BACKEND_MESSAGE =
-  /analysis limit|^Bitrate must be|^bucket_count must be|recording filename|Recording path|Unsupported log format/i;
+  /analysis limit|^Bitrate must be|^bucket_count must be|recording filename|Recording path|Unsupported log format|candump|PEAK TRC|TRC file has no valid|columns of TRC|^The recording (is empty|has (more than )?\d+ interfaces)/i;
 
 /**
  * Turns a failed analysis request into a readable message. The original text stays in `detail`.

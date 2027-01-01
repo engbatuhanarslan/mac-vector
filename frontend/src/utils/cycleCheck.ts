@@ -3,9 +3,10 @@ import type {
   CycleCheckMessage,
   CycleCheckMoment,
   CycleCheckResult,
+  RecordingReadReport,
   TrafficSummary,
 } from '../types';
-import { describeReadPart, isReadCompletely } from './logReadScope';
+import { describeMissingFrames, describeReadPart, isReadCompletely } from './logReadScope';
 import { formatReviewTime, type RecordingGap } from './recordingReview';
 
 export const DEFAULT_CYCLE_TOLERANCE = '20';
@@ -143,6 +144,19 @@ export function toRecordingGap(
   };
 }
 
+/**
+ * The reason text of a message. The analysis gives one reason for every kind of missing frame, and
+ * its text names only damaged lines.
+ */
+export function describeCycleReason(
+  m: Pick<CycleCheckMessage, 'reason' | 'reason_text'>,
+  reading: RecordingReadReport
+): string | null {
+  return m.reason === 'lines_skipped' && describeMissingFrames(reading)
+    ? 'Frames are missing in the recording, and the message can be one of them.'
+    : m.reason_text;
+}
+
 export interface CycleNotice {
   id: string;
   tone: 'warn' | 'info' | 'ok';
@@ -171,6 +185,7 @@ export function buildCycleNotices(check: CycleCheck, summary: TrafficSummary): C
   const pauses = summary.reading.recording_pause_count;
   const split = check.messages.filter((m) => m.reason === 'split_by_pauses').length;
   const checked = counts.late + counts.within_limits;
+  const missing = describeMissingFrames(summary.reading);
 
   const noDbc = channelsWithoutDbc(check, summary);
   if (noDbc.length || !check.dbc_loaded) {
@@ -207,8 +222,9 @@ export function buildCycleNotices(check: CycleCheck, summary: TrafficSummary): C
       id: 'late-uncertain',
       tone: 'warn',
       title: 'Late results are uncertain.',
-      detail:
-        'Damaged lines were skipped. A frame in a skipped line leaves a long interval that was not on the bus.',
+      detail: missing
+        ? `${missing} A missing frame leaves a long interval that was not on the bus.`
+        : 'Damaged lines were skipped. A frame in a skipped line leaves a long interval that was not on the bus.',
     });
   }
   if (pauses > 0) {

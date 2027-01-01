@@ -20,12 +20,13 @@ import {
   unitKey,
   type J1939Identity,
 } from '../utils/j1939Diagnostics';
+import { LOG_FORMAT_LIST, LOG_SELECT_PROMPT } from '../utils/logImport';
 import { describeReadScope } from '../utils/logReadScope';
 import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
 import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
 import { AnalysisScopeInfo } from './AnalysisScopeInfo';
 import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
-import { RelativeTimesBanner, WrongTimeMark } from './RecordingReadNotices';
+import { RecordingSourceInfo, RelativeTimesBanner, WrongTimeMark } from './RecordingReadNotices';
 import './J1939Diagnostics.css';
 
 /** `unit` is the control unit that filters the result, '' for all of them. */
@@ -188,7 +189,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
               value={selectedFile}
               onChange={(e) => session.update({ file: e.target.value })}
             >
-              <option value="">— Select .asc / .blf / .csv —</option>
+              <option value="">{LOG_SELECT_PROMPT}</option>
               {/* The list is still loading after a return to this tab. */}
               {selectedFile && !logFiles.some((f) => f.filename === selectedFile) && (
                 <option value={selectedFile}>{selectedFile}</option>
@@ -234,7 +235,7 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
       {filesLoaded && logFiles.length === 0 && !filesError && !analyzing && !error && !result && (
         <div id="j1939-empty-logs" className="notice-banner notice-banner-warn text-xs">
           <strong>No recordings yet.</strong> Record a session in Transmit &amp; Logging, or import a
-          log file (.asc, .blf, .csv) in Recording Review.
+          log file ({LOG_FORMAT_LIST}) in Recording Review.
         </div>
       )}
 
@@ -264,6 +265,8 @@ export const J1939DiagnosticsPanel: React.FC<J1939DiagnosticsPanelProps> = ({
           {summary.truncation_reason || 'A resource limit was reached.'}
         </div>
       )}
+
+      <RecordingSourceInfo id="j1939-source-info" reading={reading} />
 
       <div role="status" className="j1939-notices">
         {notices.map((n) => (

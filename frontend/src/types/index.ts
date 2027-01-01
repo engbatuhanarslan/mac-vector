@@ -382,7 +382,7 @@ export interface RecordingReadReport {
   /** The file is cut off or still being written. */
   incomplete: boolean;
   incomplete_reason: string | null;
-  /** Damaged ASC lines. Comments, headers and events do not count. */
+  /** Damaged lines of a text file. Comments, headers and events do not count. */
   skipped_line_count: number;
   first_skipped_line: number | null;
   /** ASC times are relative to the previous event and not converted, so all times in the result are wrong. */
@@ -413,6 +413,14 @@ export interface RecordingSource {
   loss_report_count: number;
   /** Texts for the user. They do not make the result incomplete. */
   notes: string[];
+}
+
+export interface ReplayStartResponse {
+  active: boolean;
+  filename: string;
+  total_frames: number;
+  /** Frames that the replay leaves out, for example because lines are damaged. */
+  warning: string | null;
 }
 
 export interface TrafficSummary {
@@ -551,7 +559,7 @@ export interface CycleCheck {
   dbc_loaded: boolean;
   /** Some received messages are not in the list. */
   stream_limit_reached: boolean;
-  /** Damaged lines were skipped, so a late interval can be a lost line and not a late message. */
+  /** Frames are missing in the file, so a late interval can be a lost frame and not a late message. */
   late_uncertain: boolean;
   counts: Record<CycleCheckResult, number>;
   channels: { channel: string; dbc_message_count: number; dbc_messages_received: number }[];

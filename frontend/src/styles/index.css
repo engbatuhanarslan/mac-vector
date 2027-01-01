@@ -2997,6 +2997,17 @@ body,
   border-color: var(--accent-emerald-border);
 }
 
+/* Long notices stay readable: the border and background carry the color. */
+#replay-status,
+#replay-warning,
+#log-import-status,
+#uds-truncation-banner,
+#uds-source-info,
+[id^='compare-lost-data-'],
+[id^='compare-source-info-'] {
+  color: var(--text-primary);
+}
+
 .diag-callout {
   padding: 9px 11px;
   border-radius: var(--radius-sm);

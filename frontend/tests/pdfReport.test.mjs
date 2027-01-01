@@ -51,10 +51,10 @@ test('pdfReport helpers validate form inputs and build clean API requests', asyn
   assert.match(validatePdfReportForm(empty) ?? '', /Select a recorded/);
 
   const badTraversal = { ...empty, filename: '../secret.asc' };
-  assert.match(validatePdfReportForm(badTraversal) ?? '', /valid \.asc, \.blf, or \.csv/);
+  assert.match(validatePdfReportForm(badTraversal) ?? '', /valid \.asc, \.blf, \.csv, \.trc or \.log/);
 
   const badExt = { ...empty, filename: 'notes.txt' };
-  assert.match(validatePdfReportForm(badExt) ?? '', /valid \.asc, \.blf, or \.csv/);
+  assert.match(validatePdfReportForm(badExt) ?? '', /valid \.asc, \.blf, \.csv, \.trc or \.log/);
 
   const longTitle = {
     ...empty,
@@ -107,12 +107,14 @@ test('pdfReport helpers validate form inputs and build clean API requests', asyn
     { filename: 'a.asc', format: 'asc', size_bytes: 100, modified_at: 1 },
     { filename: 'b.BLF', format: 'blf', size_bytes: 2048, modified_at: 2 },
     { filename: 'c.csv', format: 'csv', size_bytes: 3000, modified_at: 3 },
+    { filename: 'd.trc', format: 'trc', size_bytes: 3000, modified_at: 3 },
+    { filename: 'e.log', format: 'log', size_bytes: 3000, modified_at: 3 },
     { filename: 'ignore.txt', format: 'txt', size_bytes: 10, modified_at: 4 },
     { filename: '../escape.asc', format: 'asc', size_bytes: 10, modified_at: 5 },
   ]);
   assert.deepEqual(
     filtered.map((f) => f.filename),
-    ['a.asc', 'b.BLF', 'c.csv']
+    ['a.asc', 'b.BLF', 'c.csv', 'd.trc', 'e.log']
   );
 
   assert.equal(formatLogFileSize(512), '512 B');
@@ -128,6 +130,8 @@ test('buildPdfReportFilename produces sanitized Electron-safe PDF basenames', as
     ['macvector_capture_20261231.asc', 'macvector_capture_20261231_report.pdf'],
     ['road test (EV) #2.blf', 'road_test_EV_2_report.pdf'],
     ['../../nested/path/Şarj Ölçümü.CSV', 'arj_l_m_report.pdf'],
+    ['peak.trc', 'peak_report.pdf'],
+    ['candump-2026-12-31.log', 'candump-2026-12-31_report.pdf'],
     ['   .csv', 'macvector_log_report.pdf'],
   ];
 

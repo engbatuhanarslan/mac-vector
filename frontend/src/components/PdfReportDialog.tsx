@@ -13,6 +13,7 @@ import {
   validatePdfReportForm,
   type PdfReportFormState,
 } from '../utils/pdfReport';
+import { LOG_FORMAT_LIST } from '../utils/logImport';
 import { saveExportBytes } from '../utils/signalExport';
 import { IconFileText, IconRefresh, IconX } from './Icons';
 import './PdfReportDialog.css';
@@ -195,7 +196,7 @@ export const PdfReportDialog: React.FC<PdfReportDialogProps> = ({
             <div className="pdf-report-field">
               <div className="pdf-report-label-row">
                 <label className="pdf-report-label" htmlFor="sel-pdf-report-file">
-                  Recorded CAN Log (.asc, .blf, .csv)
+                  Recorded CAN Log ({LOG_FORMAT_LIST})
                 </label>
                 <span className="pdf-report-counter">
                   {loadingFiles ? 'Refreshing…' : `${files.length} file${files.length === 1 ? '' : 's'}`}
@@ -243,8 +244,7 @@ export const PdfReportDialog: React.FC<PdfReportDialogProps> = ({
                 className="notice-banner notice-banner-warn"
                 role="status"
               >
-                No recorded <code>.asc</code>, <code>.blf</code>, or <code>.csv</code> log files were
-                found in the recordings folder. Record a session in <strong>Transmit &amp; Logging</strong>{' '}
+                No recorded log files ({LOG_FORMAT_LIST}) were found in the recordings folder. Record a session in <strong>Transmit &amp; Logging</strong>{' '}
                 first, then click <strong>Refresh</strong>.
               </div>
             )}

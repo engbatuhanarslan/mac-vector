@@ -6,7 +6,9 @@ import type {
   TrafficAnalysisResponse,
 } from '../types';
 import type { LogAnalysisErrorInfo } from '../utils/logAnalysisError';
-import { describeReadScope, isReadCompletely } from '../utils/logReadScope';
+import { LOG_FORMAT_LIST, LOG_SELECT_PROMPT } from '../utils/logImport';
+import { describeLostData, describeReadScope, isReadCompletely } from '../utils/logReadScope';
+import { describeUnknownDirections } from '../utils/recordingSource';
 import { createLogAnalysisSession, type LogAnalysisSession } from '../utils/logAnalysisSession';
 import {
   DEFAULT_CYCLE_TOLERANCE,
@@ -17,7 +19,7 @@ import type { RecordingGap } from '../utils/recordingReview';
 import { AnalysisScopeInfo } from './AnalysisScopeInfo';
 import { CycleCheckSection } from './CycleCheckSection';
 import { LogAnalysisErrorBanner } from './LogAnalysisErrorBanner';
-import { RelativeTimesBanner, WrongTimeMark } from './RecordingReadNotices';
+import { RecordingSourceInfo, RelativeTimesBanner, WrongTimeMark } from './RecordingReadNotices';
 import {
   buildTimelineSvgPath,
   buildTrafficIdsCsv,
@@ -239,7 +241,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
               value={selectedFile}
               onChange={(e) => session.update({ file: e.target.value })}
             >
-              <option value="">— Select .asc / .blf / .csv —</option>
+              <option value="">{LOG_SELECT_PROMPT}</option>
               {/* The list is still loading after a return to this tab. */}
               {selectedFile && !logFiles.some((f) => f.filename === selectedFile) && (
                 <option value={selectedFile}>{selectedFile}</option>
@@ -327,7 +329,7 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
       {/* Empty logs notice */}
       {logFiles.length === 0 && !loadingFiles && !analyzing && !filesError && !error && !result && (
         <div id="traffic-empty-logs" className="notice-banner notice-banner-warn text-xs">
-          No recorded local log files (.asc, .blf, .csv) are available yet. Record a session in
+          No recorded local log files ({LOG_FORMAT_LIST}) are available yet. Record a session in
           Transmit &amp; Logging first to run offline traffic profiling.
         </div>
       )}
@@ -364,10 +366,14 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
       {/* Truncation banner */}
       {result?.summary.truncated && (
         <div id="traffic-truncation-banner" className="notice-banner notice-banner-warn text-xs">
-          Analysis of “{result.summary.filename}” bounded/truncated:{' '}
+          {result.summary.reading.source && describeLostData(result.summary)
+            ? `The result for “${result.summary.filename}” is not complete:`
+            : `Analysis of “${result.summary.filename}” bounded/truncated:`}{' '}
           <strong>{result.summary.truncation_reason || 'Resource limit reached.'}</strong>
         </div>
       )}
+
+      <RecordingSourceInfo id="traffic-source-info" reading={reading} />
 
       {reading && reading.recording_pause_count > 0 && (
         <div id="traffic-recording-pauses" className="notice-banner text-xs">
@@ -395,6 +401,11 @@ export const TrafficAnalysisPanel: React.FC<TrafficAnalysisPanelProps> = ({
                   {result.summary.tx_frames.toLocaleString()}
                 </span>
               </div>
+              {describeUnknownDirections(reading) && (
+                <span id="traffic-unknown-directions" className="text-muted-xs">
+                  {describeUnknownDirections(reading)}
+                </span>
+              )}
             </div>
 
             <div className="pulse-kpi-card">

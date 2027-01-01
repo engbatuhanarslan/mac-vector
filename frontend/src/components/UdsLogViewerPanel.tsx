@@ -6,6 +6,9 @@ import type {
   UdsLogInspectResponse,
   UdsRecordStatus,
 } from '../types';
+import { LOG_FORMAT_LIST, LOG_SELECT_PROMPT } from '../utils/logImport';
+import { describeLostData } from '../utils/logReadScope';
+import { RecordingSourceInfo } from './RecordingReadNotices';
 import {
   filterUdsRecords,
   formatIsoTpBadge,
@@ -141,6 +144,8 @@ export const UdsLogViewerPanel: React.FC<UdsLogViewerPanelProps> = ({
     [result, query, statusFilter, roleFilter]
   );
 
+  const lostData = result?.reading ? describeLostData({ reading: result.reading }) : '';
+
   return (
     <div
       role="region"
@@ -202,7 +207,7 @@ export const UdsLogViewerPanel: React.FC<UdsLogViewerPanelProps> = ({
             value={selectedFile}
             onChange={(e) => setSelectedFile(e.target.value)}
           >
-            <option value="">— Select .asc / .blf / .csv —</option>
+            <option value="">{LOG_SELECT_PROMPT}</option>
             {logFiles.map((f) => (
               <option key={f.filename} value={f.filename}>
                 {f.filename} ({f.format.toUpperCase()})
@@ -280,7 +285,7 @@ export const UdsLogViewerPanel: React.FC<UdsLogViewerPanelProps> = ({
       {/* Empty log directory notice */}
       {logFiles.length === 0 && !error && !result && (
         <div className="notice-banner notice-banner-warn text-xs">
-          No recorded local log files (.asc, .blf, .csv) are available yet. Record a session in
+          No recorded local log files ({LOG_FORMAT_LIST}) are available yet. Record a session in
           Transmit &amp; Logging first to inspect UDS diagnostic traffic offline.
         </div>
       )}
@@ -295,12 +300,22 @@ export const UdsLogViewerPanel: React.FC<UdsLogViewerPanelProps> = ({
       {/* Truncation notice */}
       {result?.truncated && (
         <div id="uds-truncation-banner" className="notice-banner notice-banner-warn text-xs">
-          Output truncated for bounded analysis:{' '}
-          <strong>{result.truncation_reason || 'Limit reached.'}</strong>{' '}
-          (Limit: {result.limits.max_frames.toLocaleString()} frames /{' '}
-          {result.limits.max_records.toLocaleString()} records)
+          {lostData ? (
+            <>
+              The result is not complete: <strong>{result.truncation_reason}</strong>
+            </>
+          ) : (
+            <>
+              Output truncated for bounded analysis:{' '}
+              <strong>{result.truncation_reason || 'Limit reached.'}</strong>{' '}
+              (Limit: {result.limits.max_frames.toLocaleString()} frames /{' '}
+              {result.limits.max_records.toLocaleString()} records)
+            </>
+          )}
         </div>
       )}
+
+      <RecordingSourceInfo id="uds-source-info" reading={result?.reading} />
 
       {/* Summary & Filters */}
       {result && (
@@ -417,6 +432,7 @@ export const UdsLogViewerPanel: React.FC<UdsLogViewerPanelProps> = ({
               with Request <strong className="mono">{result.request_id_hex}</strong> and Response{' '}
               <strong className="mono">{result.response_id_hex}</strong> ({result.is_extended ? '29-bit' : '11-bit'}).
               Scanned {result.summary.scanned_frames.toLocaleString()} frame(s).
+              {lostData && ' Frames are missing in this recording, so there may have been UDS messages.'}
             </div>
           ) : filteredRecords.length === 0 ? (
             <div

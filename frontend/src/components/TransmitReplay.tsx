@@ -39,9 +39,13 @@ import {
 import type { ActiveCatalogSignal } from '../utils/activeSignalCatalog';
 import {
   formatLogByteSize,
+  LOG_FORMAT_CHOICE,
+  LOG_FORMAT_LIST,
   LOG_IMPORT_ACCEPT,
+  SUPPORTED_LOG_EXTENSIONS,
   validateLogImportFile,
 } from '../utils/logImport';
+import { ReplayNoticeBanner, type ReplayNotice } from './ReplayNoticeBanner';
 import { RecordingTriggerControl } from './RecordingTriggerControl';
 import { TxConfirmDialog } from './TxConfirmDialog';
 import { NOT_PROOF_OF_RECEPTION, TxMessageList, type RowRunOutcome, type TxNotice } from './TxMessageList';
@@ -212,6 +216,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     { filename: string; format: string; size_bytes: number; modified_at: number }[]
   >([]);
   const [replaySpeed, setReplaySpeed] = useState<number>(1.0);
+  const [replayChannel, setReplayChannel] = useState<string>('');
+  const [replayNotice, setReplayNotice] = useState<ReplayNotice | null>(null);
   const [importingLog, setImportingLog] = useState<boolean>(false);
   const [logImportNotice, setLogImportNotice] = useState<{
     text: string;
@@ -1054,17 +1060,21 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
     }
   };
 
+  // A channel that was removed meanwhile must not be used.
+  const selectedReplayChannel = replayChannel in channels ? replayChannel : '';
+
   const handleReplay = async (filename: string) => {
     try {
-      await api.startReplay(filename, replaySpeed);
-      setTxNotice({
+      const started = await api.startReplay(filename, replaySpeed, selectedReplayChannel || undefined);
+      setReplayNotice({
+        warning: started.warning,
         text: `Replaying ${filename} at ${replaySpeed}x speed into Trace & Graphics (offline replay, not transmitted on physical wire).`,
         kind: 'info',
       });
       await onStatusChange();
     } catch (err) {
-      setTxNotice({
-        text: `Replay error: ${err instanceof Error ? err.message : String(err)}`,
+      setReplayNotice({
+        text: err instanceof Error ? err.message : String(err),
         kind: 'error',
       });
     }
@@ -1551,7 +1561,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
       <section className="panel tx-recorder" aria-label="Bus Session Logging and Offline Replay" hidden={editorOpen}>
         <div className="panel-header">
           <div className="panel-title-group">
-            <h2 className="panel-title">Bus Logging (.asc / .blf / .csv) &amp; Offline Replay</h2>
+            <h2 className="panel-title">Bus Logging &amp; Offline Replay</h2>
             {status.recording && <span className="badge badge-coral">RECORDING</span>}
           </div>
           <div className="segmented-toggle" role="tablist" aria-label="Logging Analysis Mode">
@@ -1662,7 +1672,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 type="file"
                 accept={LOG_IMPORT_ACCEPT}
                 hidden
-                aria-label="Import external CAN log file (.asc, .blf, .csv)"
+                aria-label={`Import external CAN log file (${LOG_FORMAT_LIST})`}
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   e.target.value = '';
@@ -1675,9 +1685,9 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 className="btn btn-xs btn-primary"
                 disabled={importingLog}
                 onClick={() => logImportInputRef.current?.click()}
-                title="Import an external .asc, .blf, or .csv CAN log into the recordings folder"
+                title={`Import an external ${LOG_FORMAT_CHOICE} CAN log into the recordings folder`}
               >
-                {importingLog ? 'Importing…' : '↑ Import Log (.asc/.blf/.csv)'}
+                {importingLog ? 'Importing…' : `↑ Import Log (${SUPPORTED_LOG_EXTENSIONS.join('/')})`}
               </button>
               <label htmlFor="sel-replay-speed" className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                 Replay Speed:
@@ -1694,6 +1704,24 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                 <option value={2.0}>2.0x</option>
                 <option value={5.0}>5.0x</option>
               </select>
+              <label htmlFor="sel-replay-channel" className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                Replay Channel:
+              </label>
+              <select
+                id="sel-replay-channel"
+                name="replay_channel"
+                className="select mono"
+                value={selectedReplayChannel}
+                title="Replay every frame on its own channel, or the whole recording on one channel"
+                onChange={(e) => setReplayChannel(e.target.value)}
+              >
+                <option value="">As recorded</option>
+                {Object.keys(channels).map((ch) => (
+                  <option key={ch} value={ch}>
+                    All on {ch}
+                  </option>
+                ))}
+              </select>
               {status.replaying && (
                 <button
                   id="btn-stop-replay"
@@ -1701,6 +1729,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                   className="btn btn-stop btn-xs"
                   onClick={async () => {
                     await api.stopReplay();
+                    setReplayNotice(null);
                     await onStatusChange();
                   }}
                 >
@@ -1709,6 +1738,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               )}
             </div>
           </div>
+
+          <ReplayNoticeBanner notice={replayNotice} />
 
           {logImportNotice && (
             <div
@@ -1735,7 +1766,7 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
               {logFiles.length === 0 && (
                 <tr>
                   <td colSpan={4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '18px' }}>
-                    No log files yet. Start a recording above or click &quot;Import Log&quot; to load an external .asc, .blf, or .csv file.
+                    No log files yet. Start a recording above or click &quot;Import Log&quot; to load an external {LOG_FORMAT_CHOICE} file.
                   </td>
                 </tr>
               )}

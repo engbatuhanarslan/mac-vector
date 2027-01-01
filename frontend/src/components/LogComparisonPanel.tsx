@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { LogCompareResponse, LogFileMetadata } from '../types';
+import type { LogCompareEntry, LogCompareResponse, LogFileMetadata } from '../types';
 import { hexToRgba, isLightColor, type GraphicsDisplaySettings } from './graphicsConfig';
 import {
   buildLogCompareOverlayTraces,
@@ -10,9 +10,31 @@ import {
   type ComparedOverlayTrace,
 } from '../utils/logCompare';
 
+import { describeLostData } from '../utils/logReadScope';
+import { RecordingSourceInfo } from './RecordingReadNotices';
+
 interface LogComparisonPanelProps {
   settings: GraphicsDisplaySettings;
 }
+
+/** Missing frames and facts of each imported .trc or .log file. */
+export const LogCompareReadNotices: React.FC<{ logs: LogCompareEntry[] }> = ({ logs }) => (
+  <>
+    {logs.map((log, index) => {
+      const lostData = log.reading ? describeLostData({ reading: log.reading }) : '';
+      return (
+        <React.Fragment key={log.filename}>
+          {lostData && (
+            <div id={`compare-lost-data-${index}`} className="notice-banner notice-banner-warn text-xs">
+              <strong>{log.filename}: frames are missing.</strong> {lostData} A straight line can hide a gap.
+            </div>
+          )}
+          <RecordingSourceInfo id={`compare-source-info-${index}`} reading={log.reading} filename={log.filename} />
+        </React.Fragment>
+      );
+    })}
+  </>
+);
 
 export const LogComparisonPanel: React.FC<LogComparisonPanelProps> = ({ settings }) => {
   const [logFiles, setLogFiles] = useState<LogFileMetadata[]>([]);
@@ -326,6 +348,8 @@ export const LogComparisonPanel: React.FC<LogComparisonPanelProps> = ({ settings
           <strong className="mono">{truncatedFiles.join(', ')}</strong>.
         </div>
       )}
+
+      <LogCompareReadNotices logs={compareResult?.logs ?? []} />
 
       <div
         ref={wrapRef}

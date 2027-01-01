@@ -20,7 +20,7 @@ flowchart LR
         DBC["cantools DBC Studio Engine (Multi-DBC, 8x8 Bit Matrix, Multiplexing)"]
         J1939["SAE J1939 Decoder + TP Reassembler (BAM & RTS/CTS)"]
         TX["Interactive & Cyclic Transmit Scheduler"]
-        LOG["Bus Recorder & Offline Replayer (.asc, .blf, .csv)"]
+        LOG["Bus Recorder & Offline Replayer (.asc, .blf, .csv; reads .trc, .log)"]
         WS["REST + Batched Real-Time WebSocket Stream (/ws/stream)"]
     end
 
@@ -181,7 +181,7 @@ Sending on a physical interface also needs a `confirmation_token`. Without a mat
 | `POST` | `/api/logging/stop` | Stop recording and return file path & frame count |
 | `POST` | `/api/logging/upload` | Add an `.asc`, `.blf`, `.csv`, PEAK `.trc` (1.0 to 2.1) or candump `.log` file of up to 2 GB. `.trc` and `.log` content is checked and other text returns `400`. An existing filename returns `409` |
 | `GET` | `/api/logging/files` | List recorded and imported log files (`.asc`, `.blf`, `.csv`, `.trc`, `.log`) |
-| `GET` | `/api/logging/download/{filename}` | Download a recorded `.asc`, `.blf`, or `.csv` file |
+| `GET` | `/api/logging/download/{filename}` | Download a recorded or imported log file |
 | `POST` | `/api/replay/start` | Replay an existing or uploaded log into Trace & Graphics (with speed multiplier). A `.trc` or `.log` file with a channel that is not set up returns `400`, unless `channel_override` is set |
 | `POST` | `/api/replay/stop` | Stop active offline log replay |
 

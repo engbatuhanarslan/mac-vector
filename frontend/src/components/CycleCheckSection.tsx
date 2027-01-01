@@ -4,6 +4,7 @@ import {
   CYCLE_RESULT_LABELS,
   buildCycleNotices,
   describeCycleGap,
+  describeCycleReason,
   describeCycleSource,
   formatCycleMs,
   formatTolerance,
@@ -160,7 +161,9 @@ export const CycleCheckSection: React.FC<CycleCheckSectionProps> = ({ result, ou
                                 : `until ${formatReviewTime(summary.duration_s)}, the end of what was read`}
                             </div>
                           )}
-                          {m.reason_text && <div className="cycle-reason">{m.reason_text}</div>}
+                          {m.reason_text && (
+                            <div className="cycle-reason">{describeCycleReason(m, summary.reading)}</div>
+                          )}
                           {!worst && !m.reason_text && m.silent_at_end_ms === null && '—'}
                         </div>
                       </td>

@@ -1,5 +1,10 @@
-export const SUPPORTED_LOG_EXTENSIONS = ['.asc', '.blf', '.csv'] as const;
-export const LOG_IMPORT_ACCEPT = '.asc,.blf,.csv';
+/** Every format that can be opened. MacVector records only .asc, .blf and .csv. */
+export const SUPPORTED_LOG_EXTENSIONS = ['.asc', '.blf', '.csv', '.trc', '.log'] as const;
+export const LOG_IMPORT_ACCEPT = SUPPORTED_LOG_EXTENSIONS.join(',');
+export const LOG_FORMAT_LIST = SUPPORTED_LOG_EXTENSIONS.join(', ');
+/** For a sentence: ".asc, .blf, .csv, .trc or .log". */
+export const LOG_FORMAT_CHOICE = LOG_FORMAT_LIST.replace(/, (?=[^,]*$)/, ' or ');
+export const LOG_SELECT_PROMPT = `— Select ${SUPPORTED_LOG_EXTENSIONS.join(' / ')} —`;
 export const MAX_LOG_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2048 MiB (matches backend MAX_LOG_UPLOAD_BYTES)
 
 export type LogUploadErrorKind = 'conflict' | 'unsupported_type' | 'too_large' | 'unknown';
@@ -40,7 +45,7 @@ export function validateLogImportFile(
     return {
       valid: false,
       kind: 'unsupported_type',
-      error: 'Select a CAN log file (.asc, .blf, or .csv) to import.',
+      error: `Select a CAN log file (${LOG_FORMAT_CHOICE}) to import.`,
     };
   }
 
@@ -54,7 +59,7 @@ export function validateLogImportFile(
     return {
       valid: false,
       kind: 'unsupported_type',
-      error: `Unsupported file type "${baseName}". Only .asc, .blf, and .csv CAN log files can be imported.`,
+      error: `Unsupported file type "${baseName}". Only ${LOG_FORMAT_CHOICE} CAN log files can be imported.`,
     };
   }
 
@@ -101,8 +106,8 @@ export function formatLogUploadHttpError(
     return new LogUploadError(
       'unsupported_type',
       trimmedDetail
-        ? `Unsupported or invalid log file: ${trimmedDetail} (allowed: .asc, .blf, .csv).`
-        : `Unsupported file type for "${filename}". Only .asc, .blf, and .csv log files are allowed.`,
+        ? `"${filename}" was not imported: ${trimmedDetail}`
+        : `Unsupported file type for "${filename}". Only ${LOG_FORMAT_CHOICE} log files are allowed.`,
       400
     );
   }

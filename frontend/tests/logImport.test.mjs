@@ -4,20 +4,20 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { loadTsModule } from './loadTsModule.mjs';
 
-test('logImport validation accepts .asc, .blf, and .csv and rejects unsupported types and oversized files', async () => {
+test('logImport validation accepts every readable format and rejects unsupported types and oversized files', async () => {
   const { validateLogImportFile, MAX_LOG_UPLOAD_BYTES } = await loadTsModule(
     'src/utils/logImport.ts'
   );
 
-  for (const okName of ['drive.asc', 'TRACE.BLF', 'bench_01.csv', 'path/to/log.CSV']) {
+  for (const okName of ['drive.asc', 'TRACE.BLF', 'bench_01.csv', 'path/to/log.CSV', 'peak.TRC', 'candump-2026-12-31_101500.log']) {
     assert.deepEqual(validateLogImportFile({ name: okName, size: 1024 }), { valid: true });
   }
 
-  for (const badName of ['', 'noext', '.csv', 'script.sh', 'page.html', 'trip.csv.exe']) {
+  for (const badName of ['', 'noext', '.csv', 'script.sh', 'page.html', 'trip.csv.exe', 'notes.txt', '.log']) {
     const res = validateLogImportFile({ name: badName, size: 128 });
     assert.equal(res.valid, false, `Expected ${badName} to fail`);
     assert.equal(res.kind, 'unsupported_type');
-    assert.match(res.error, /\.asc, \.blf, and \.csv|\.asc, \.blf, or \.csv/i);
+    assert.match(res.error, /\.asc, \.blf, \.csv, \.trc or \.log/);
   }
 
   const tooBig = validateLogImportFile(
@@ -50,7 +50,12 @@ test('formatLogUploadHttpError produces clear messages for 409 conflict, 400 uns
   );
   assert.equal(unsupported.kind, 'unsupported_type');
   assert.equal(unsupported.status, 400);
-  assert.match(unsupported.message, /\.asc, \.blf, \.csv/i);
+  assert.equal(unsupported.message, `"run.sh" was not imported: Invalid recording filename: 'run.sh'`);
+
+  // A .log file is an allowed type, so only the reason of the server is true.
+  const reason = 'The file is not a candump recording. MacVector reads .log files only in the candump log format.';
+  assert.equal(formatLogUploadHttpError(400, reason, 'app.log').message, `"app.log" was not imported: ${reason}`);
+  assert.match(formatLogUploadHttpError(400, null, 'run.sh').message, /\.asc, \.blf, \.csv, \.trc or \.log/);
 
   const tooLarge = formatLogUploadHttpError(
     413,
@@ -63,7 +68,7 @@ test('formatLogUploadHttpError produces clear messages for 409 conflict, 400 uns
   assert.match(tooLarge.message, /2048 MB/);
 });
 
-test('TransmitReplay SSR renders external log import button and file input for .asc, .blf, .csv', async () => {
+test('TransmitReplay SSR renders external log import button and file input for every readable format', async () => {
   const { TransmitReplay } = await loadTsModule('src/components/TransmitReplay.tsx');
   const html = renderToStaticMarkup(
     React.createElement(TransmitReplay, {
@@ -89,8 +94,14 @@ test('TransmitReplay SSR renders external log import button and file input for .
 
   assert.match(html, /id="btn-import-log-file"/);
   assert.match(html, /id="input-import-log-file"/);
-  assert.match(html, /accept="\.asc,\.blf,\.csv"/);
+  assert.match(html, /accept="\.asc,\.blf,\.csv,\.trc,\.log"/);
   assert.match(html, /Import Log/);
+  // Recording writes three formats only.
+  const output = html.match(/<select[^>]*id="sel-log-format".*?<\/select>/s)?.[0] ?? '';
+  assert.match(output, /asc.*blf.*csv/is);
+  assert.doesNotMatch(output, /trc|value="log"/i);
+  // The channel choice for a recording with channels that are not set up.
+  assert.match(html, /id="sel-replay-channel".*As recorded.*All on (<!-- -->)?CAN1/s);
 });
 
 test('api.uploadLogFile posts multipart FormData to /api/logging/upload and maps 409/400/413 responses', async () => {
