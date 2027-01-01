@@ -96,11 +96,12 @@ In **Transmit & Logging** (⌘5), choose ASC, BLF or CSV and select **Start Reco
 
 MacVector never replaces a recording. If you enter a filename that is already in use, choose another one.
 
-![Transmit and Logging with a saved, idle virtual CAN1 message on the left and manual and triggered recording controls on the right](docs/screenshots/transmit-logging.png)
+![Transmit and Logging with five messages on virtual CAN1, four of them running, above the recording controls](docs/screenshots/transmit-logging.png)
 
 - **Replay a recording** from the file list at the selected speed. Keep the matching DBCs loaded to decode signals.
 - **Compare two runs** in **Graphics Plotter → Compare 2 Logs**. Select two different files and choose signals to overlay by elapsed time. Each file can contain up to 512 MiB and 20 million frames. The plot shows up to 200 series per file and 2,000 points per series. Longer series retain their endpoints and the minimum and maximum in each group of samples.
-- **Prepare a transmission** in **DBC Signals Mode** or **Raw Hex Mode**. **Add to TX List** saves the definition without sending it. With measurement running, send once or start a periodic cycle. Stop the cycle before editing its row.
+- **Add messages to send** with **New message**, from a DBC or as raw data. Saving a message does not send it. Change a name or cycle time in the list, or select **Edit** for the rest. Stop a running message before you change it.
+- **Send several messages** by selecting them and choosing **Start selected**, with measurement running. Cyclic messages start and the others are sent once. If one fails, the rest still start and the result names the failed one. **Stop all** stops every cyclic message. On a real CAN bus, one dialog lists every selected message and nothing is sent until you confirm it.
 
 ## Connect hardware
 

@@ -101,7 +101,8 @@ mac-vector/
 │           ├── TraceWindow.tsx      # Virtualized Scroll & Overwrite modes, J1939 PGN/TP view, signal expansion, regex filter
 │           ├── GraphicsWindow.tsx   # 60 FPS Canvas oscilloscope, multi-Y-axis, pan/zoom, Cursor A/B Δt & ΔY, PNG/CSV export
 │           ├── CanDbStudio.tsx      # CANdb++ equivalent: Nodes/Messages/Signals/Enums/Attributes + 8x8 Bit Matrix + Editor
-│           └── TransmitReplay.tsx   # Raw Hex & Physical Signal/Enum periodic TX + .asc/.blf/.csv Recorder & Offline Replay
+│           ├── TxMessageList.tsx    # Messages to send: select, start, stop, edit in place (start rules in utils/txBatch.ts)
+│           └── TransmitReplay.tsx   # Message editor (DBC signals or raw data) + .asc/.blf/.csv Recorder & Offline Replay
 ├── electron/
 │   ├── main.cjs                     # macOS native BrowserWindow, Menu Bar, native dialogs, bundled Python sidecar lifecycle
 │   ├── preload.cjs                  # Secure contextBridge IPC for macOS file dialogs & menu shortcuts

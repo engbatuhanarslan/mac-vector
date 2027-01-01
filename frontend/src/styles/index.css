@@ -3187,25 +3187,6 @@ body,
   color: var(--accent-coral);
 }
 
-/* Transmit & Logging Split Grid */
-.split-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  gap: 12px;
-  min-width: 0;
-  min-height: 0;
-  flex: 1;
-}
-.split-grid .panel-title-group { flex-wrap: wrap; }
-.split-grid .form-field, .split-grid .input, .split-grid .select { min-width: 0; }
-.split-grid .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-@media (max-width: 1240px) {
-  .split-grid { grid-template-columns: 1fr; grid-template-rows: auto auto; overflow: auto; }
-  .split-grid .panel-body { flex: auto; }
-  .split-grid .panel { overflow: visible; }
-}
-
 .bus-config .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .bus-config .form-field, .bus-config .input, .bus-config .select { min-width: 0; }
 .bus-config .select { max-width: 100%; text-overflow: ellipsis; }
