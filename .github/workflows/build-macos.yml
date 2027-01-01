@@ -47,6 +47,10 @@ jobs:
           backend/.venv/bin/pip install -e "backend[dev]"
           backend/.venv/bin/pytest backend/tests -v
 
+      - name: Cyclic transmit timing on the virtual bus (report only)
+        continue-on-error: true
+        run: backend/.venv/bin/python scripts/measure_cyclic_tx.py
+
       - name: Verify native DBC, J1939, log, WS and TX parity
         env:
           MACVECTOR_REQUIRE_PHASE2_RUST: "1"

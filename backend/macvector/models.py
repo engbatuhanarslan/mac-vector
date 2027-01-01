@@ -6,6 +6,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+class FeatureAvailability(BaseModel):
+    available: bool
+    reason: str | None = None
+
+
+class PlatformCapabilities(BaseModel):
+    platform: Literal["macos", "linux", "windows"]
+    scripts: FeatureAvailability
+    ets2: FeatureAvailability
+
+
 class HardwareInterfaceInfo(BaseModel):
     interface: str
     title: str

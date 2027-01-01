@@ -950,27 +950,30 @@ def test_ws_stream_multi_client_fanout_and_snapshot_schema(tmp_path: Path) -> No
                 ):
                     assert key in snap["stats"]
 
-            # Collect batches from both clients until each receives live simulator frames
-            frames1: list[dict[str, Any]] = []
-            frames2: list[dict[str, Any]] = []
-            for _ in range(10):
-                b1 = ws1.receive_json()
-                b2 = ws2.receive_json()
-                assert b1["type"] == "frame_batch"
-                assert b2["type"] == "frame_batch"
-                frames1.extend(b1["frames"])
-                frames2.extend(b2["frames"])
-                if frames1 and frames2:
-                    break
-            assert len(frames1) > 0, "Client 1 received no frames"
-            assert len(frames2) > 0, "Client 2 received no frames"
-            # Shared seqs seen by both clients must have identical frame payloads
-            by_seq1 = {f["seq"]: f for f in frames1}
-            by_seq2 = {f["seq"]: f for f in frames2}
-            overlap = set(by_seq1) & set(by_seq2)
-            assert len(overlap) > 0, "Expected overlapping fan-out frames between clients"
-            for seq in overlap:
-                assert by_seq1[seq] == by_seq2[seq]
+            # Each client batches on its own clock, and ws1 may have batches waiting that are older
+            # than ws2's subscription. Read until both streams cover the same run of frames.
+            streams: list[dict[int, dict[str, Any]]] = [{}, {}]
+            deadline = time.monotonic() + 30.0
+            shared = 0
+            while shared < 20:
+                assert time.monotonic() < deadline, f"Clients shared only {shared} frames in 30 s"
+                # Read the client that is behind, so neither backlog grows without being read.
+                behind = min((0, 1), key=lambda i: max(streams[i], default=-1))
+                batch = (ws1, ws2)[behind].receive_json()
+                assert batch["type"] == "frame_batch"
+                for frame in batch["frames"]:
+                    assert frame["seq"] not in streams[behind], "A client received a frame twice"
+                    streams[behind][frame["seq"]] = frame
+                if all(streams):
+                    first = max(min(stream) for stream in streams)
+                    last = min(max(stream) for stream in streams)
+                    shared = max(0, last - first + 1)
+
+            # From the later subscription on, both clients get every frame, with identical payloads.
+            for seq in range(first, last + 1):
+                assert seq in streams[0], f"Client 1 missed frame {seq}"
+                assert seq in streams[1], f"Client 2 missed frame {seq}"
+                assert streams[0][seq] == streams[1][seq]
         client.post("/api/measurement/stop").raise_for_status()
 
 

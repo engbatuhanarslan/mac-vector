@@ -4,10 +4,12 @@ import type {
   AutomationScriptSummary,
   AutomationScriptTemplate,
   LogFileMetadata,
+  PlatformCapabilities,
   ScriptDiagnostic,
   ScriptRunResponse,
   ScriptValidateResponse,
 } from '../types';
+import { getFeatureAvailability } from '../utils/platformGuidance';
 import {
   applyDeletedScriptToDraft,
   applyLoadedScriptToDraft,
@@ -33,6 +35,7 @@ import './ScriptEditorPanel.css';
 export interface ScriptEditorPanelProps {
   draft?: ScriptDraftState;
   onChangeDraft?: React.Dispatch<React.SetStateAction<ScriptDraftState>>;
+  platformCapabilities?: PlatformCapabilities;
   initialScripts?: AutomationScriptSummary[];
   initialTemplates?: AutomationScriptTemplate[];
   initialLogFiles?: LogFileMetadata[];
@@ -46,6 +49,7 @@ export interface ScriptEditorPanelProps {
 export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
   draft: controlledDraft,
   onChangeDraft,
+  platformCapabilities,
   initialScripts,
   initialTemplates,
   initialLogFiles,
@@ -333,6 +337,8 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
     }
   };
 
+  const scriptsAvailability = getFeatureAvailability(platformCapabilities, 'scripts');
+  const scriptsAvailable = scriptsAvailability.available;
   const statusBadge = runResult ? formatRunStatusBadge(runResult.status) : null;
   const pendingSummary = pendingAction ? describePendingScriptAction(pendingAction) : null;
 
@@ -458,6 +464,20 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
       </aside>
 
       <div className="script-main-column">
+        {!scriptsAvailable && (
+          <div
+            id="script-platform-unavailable-notice"
+            role="status"
+            className="script-unsaved-banner"
+          >
+            <span className="script-unsaved-text">
+              <strong>Script execution unavailable:</strong>{' '}
+              {scriptsAvailability.reason ||
+                'Automation scripts are not available on this platform.'}
+            </span>
+          </div>
+        )}
+
         {pendingAction && pendingSummary && (
           <div
             id="script-unsaved-confirm"
@@ -554,7 +574,8 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
               type="button"
               className="btn btn-sm btn-start"
               onClick={() => void handleRun()}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || !scriptsAvailable}
+              title={!scriptsAvailable ? scriptsAvailability.reason ?? undefined : undefined}
             >
               <IconPlay size={12} />
               <span>{busyAction === 'run' ? 'Running…' : 'Run Script'}</span>
@@ -676,6 +697,8 @@ export const ScriptEditorPanel: React.FC<ScriptEditorPanelProps> = ({
             <pre id="script-stdout-console" className="script-stdout-console">
               {runResult
                 ? runResult.stdout || '(No stdout output)'
+                : !scriptsAvailable
+                ? scriptsAvailability.reason || 'Script execution is unavailable on this platform.'
                 : 'Click Validate or Run Script to execute inside the read-only sandbox.'}
             </pre>
           </div>

@@ -13,6 +13,7 @@ import pytest
 from macvector.automation import runner
 from macvector.automation.runner import ReadOnlyScriptContext, run_script, validate_script
 from macvector.can_bus.manager import WorkspaceSessionCoordinator
+from _platform import REQUIRES_MACOS_SCRIPT_SANDBOX
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -35,9 +36,9 @@ def _run(code: str, timeout_s: float = 5.0, **overrides) -> dict:
 @pytest.mark.parametrize(
     "code",
     [
-        "import json\njson.codecs.open('{path}').read()",
+        "import json\njson.codecs.open({path}).read()",
         "import json\njson.codecs.sys.modules['os'].system('true')",
-        "from json import codecs\ncodecs.open('{path}').read()",
+        "from json import codecs\ncodecs.open({path}).read()",
         "import statistics\nstatistics.sys.modules",
         "import re\nre.enum.sys.modules",
     ],
@@ -45,9 +46,36 @@ def _run(code: str, timeout_s: float = 5.0, **overrides) -> dict:
 def test_imported_modules_do_not_lead_to_other_modules(code: str, tmp_path: Path) -> None:
     secret = tmp_path / "secret.txt"
     secret.write_text("do-not-read")
-    result = _run(code.replace("{path}", str(secret)))
+    result = _run(code.replace("{path}", repr(str(secret))))
     assert result["status"] == "runtime_error", result
     assert "do-not-read" not in json.dumps(result)
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="Non-macOS refusal test: macOS has the active script sandbox.",
+)
+def test_script_is_refused_and_never_executes_without_macos_sandbox() -> None:
+    callbacks_called: list[str] = []
+
+    def _spy_channels() -> list[dict]:
+        callbacks_called.append("list_channels")
+        return [{"id": "CAN1"}]
+
+    result = _run(
+        "mv.log('must not execute')\n"
+        "mv.emit_metric('ran', 1)\n"
+        "mv.emit_alert('info', 'ran')\n"
+        "mv.list_channels()\n",
+        list_channels=_spy_channels,
+    )
+    assert result["status"] == "runtime_error", result
+    assert "sandbox" in (result["error"] or "").lower()
+    assert "macos" in (result["error"] or "").lower()
+    assert result["stdout"] == ""
+    assert result["metrics"] == []
+    assert result["alerts"] == []
+    assert callbacks_called == []
 
 
 @pytest.mark.parametrize("attribute", ["_call", "_log_fn", "_module", "__class__"])
@@ -55,6 +83,7 @@ def test_private_attributes_are_blocked(attribute: str) -> None:
     assert validate_script(f"x = mv.{attribute}")["valid"] is False
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_namedtuple_api_stays_available() -> None:
     code = (
         "from collections import namedtuple\n"
@@ -65,6 +94,7 @@ def test_namedtuple_api_stays_available() -> None:
     assert (result["status"], result["stdout"]) == ("ok", "5\n"), result
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_sandboxed_process_has_no_os_access(tmp_path: Path) -> None:
     """Check the boundary itself, assuming a script already broke out of the Python namespace."""
     secret = tmp_path / "secret.txt"
@@ -118,6 +148,7 @@ def test_script_is_refused_when_the_sandbox_cannot_start(monkeypatch: pytest.Mon
     assert result["stdout"] == ""
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_child_does_not_inherit_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MACVECTOR_API_TOKEN", "secret-token")
     seen: dict = {}
@@ -132,6 +163,7 @@ def test_child_does_not_inherit_the_environment(monkeypatch: pytest.MonkeyPatch)
     assert set(seen) == {"LANG", "LC_CTYPE"}
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 @pytest.mark.parametrize(
     "code",
     [
@@ -149,6 +181,7 @@ def test_script_that_ignores_the_deadline_is_killed(code: str) -> None:
     assert time.monotonic() - started < 10
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_deadline_also_stops_a_log_scan_in_the_backend(tmp_path: Path) -> None:
     recordings = tmp_path / "recordings"
     recordings.mkdir()
@@ -176,6 +209,7 @@ def test_deadline_also_stops_a_log_scan_in_the_backend(tmp_path: Path) -> None:
     assert pulled > 0
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_log_frames_arrive_complete_and_in_order() -> None:
     def _frames(_name, _channel, limit):
         return ({"n": n} for n in range(limit))
@@ -192,6 +226,7 @@ def test_log_frames_arrive_complete_and_in_order() -> None:
     assert result["stdout"] == "True\n[(0, 0), (1, 1), (2, 2)]\n1203\n"
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_backend_errors_keep_their_type_in_the_script() -> None:
     def _missing(_name, _channel, _limit):
         raise FileNotFoundError("Recording not found: x.csv")
@@ -208,6 +243,7 @@ def test_backend_errors_keep_their_type_in_the_script() -> None:
     assert result["error_line"] == 5
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_standard_library_works_inside_the_sandbox() -> None:
     code = """
 import collections, datetime, decimal, fractions, functools, itertools, json, math, re, statistics
@@ -241,6 +277,7 @@ mv.log(math.floor(statistics.median([1, 2, 9])))
     ]
 
 
+@REQUIRES_MACOS_SCRIPT_SANDBOX
 def test_output_limits_and_non_finite_metrics() -> None:
     code = (
         "for i in range(500):\n    mv.emit_metric('m', i)\n    mv.emit_alert('info', 'a')\n"

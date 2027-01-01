@@ -50,6 +50,12 @@ def test_existing_recording_is_kept_and_reported(client: TestClient, recordings:
     {"format": "csv", "filename": "taken.csv"},
     {"format": "csv", "filename": "bad\0name"},
     {"format": "csv", "filename": "x" * 300},
+    {"format": "csv", "filename": "CON"},
+    {"format": "csv", "filename": "nul.csv"},
+    {"format": "csv", "filename": "COM1"},
+    {"format": "csv", "filename": "trip:stream.csv"},
+    {"format": "csv", "filename": "trip.csv "},
+    {"format": "csv", "filename": "trip."},
 ])
 def test_refused_start_leaves_the_current_recording_running(
     client: TestClient, recordings: Path, body: dict[str, str]
@@ -127,7 +133,23 @@ def test_upload_never_replaces_a_file(client: TestClient, recordings: Path) -> N
     assert client.post("/api/logging/stop").json()["error"] is None
 
 
-@pytest.mark.parametrize("name", ["run.sh", "page.html", "noext", ".csv", "trip.csv.exe"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "run.sh",
+        "page.html",
+        "noext",
+        ".csv",
+        "trip.csv.exe",
+        "CON.csv",
+        "NUL.asc",
+        "COM1.blf",
+        "trip:stream.csv",
+        "trip.csv ",
+        "trip.csv.",
+        "trip..csv",
+    ],
+)
 def test_upload_accepts_only_log_files(client: TestClient, recordings: Path, name: str) -> None:
     assert upload(client, name).status_code == 400
     assert list(recordings.iterdir()) == []

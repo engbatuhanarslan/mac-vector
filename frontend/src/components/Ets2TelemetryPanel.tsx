@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { Ets2TelemetryStatus } from '../types';
+import type { Ets2TelemetryStatus, PlatformCapabilities } from '../types';
+import {
+  getFeatureAvailability,
+  resolvePlatform,
+} from '../utils/platformGuidance';
 import {
   ETS2_GAUGE_START_DEG,
   ETS2_GAUGE_SWEEP_DEG,
@@ -34,6 +38,7 @@ import './Ets2TelemetryPanel.css';
 
 interface Ets2TelemetryPanelProps {
   isVisible?: boolean;
+  platformCapabilities?: PlatformCapabilities;
   initialStatus?: Ets2TelemetryStatus;
   pollIntervalMs?: number;
 }
@@ -166,9 +171,13 @@ function formatRequestError(err: unknown): string {
 
 export const Ets2TelemetryPanel: React.FC<Ets2TelemetryPanelProps> = ({
   isVisible = true,
+  platformCapabilities,
   initialStatus,
   pollIntervalMs = ETS2_POLL_INTERVAL_MS,
 }) => {
+  const ets2Availability = getFeatureAvailability(platformCapabilities, 'ets2');
+  const ets2Available = ets2Availability.available;
+  const platform = resolvePlatform(platformCapabilities);
   const [status, setStatus] = useState<Ets2TelemetryStatus>(
     () => initialStatus ?? createInitialEts2Status()
   );
@@ -368,7 +377,8 @@ export const Ets2TelemetryPanel: React.FC<Ets2TelemetryPanelProps> = ({
             type="button"
             className="btn btn-sm btn-start"
             onClick={handleStart}
-            disabled={busyAction !== null || status.running}
+            disabled={busyAction !== null || status.running || !ets2Available}
+            title={!ets2Available ? ets2Availability.reason ?? undefined : undefined}
           >
             <IconPlay size={13} />
             <span>{busyAction === 'start' ? 'Starting…' : 'Start Receiver'}</span>
@@ -442,7 +452,22 @@ export const Ets2TelemetryPanel: React.FC<Ets2TelemetryPanelProps> = ({
         </div>
       )}
 
-      {(status.state === 'waiting' || status.state === 'stopped') && (
+      {!ets2Available && (
+        <div
+          id="ets2-platform-unavailable-notice"
+          className="ets2-notice is-warn"
+          role="status"
+        >
+          <IconInfo size={15} />
+          <div>
+            <strong>ETS2 Telemetry Unavailable:</strong>{' '}
+            {ets2Availability.reason ||
+              'ETS2 telemetry receiver is not available on this platform.'}
+          </div>
+        </div>
+      )}
+
+      {ets2Available && (status.state === 'waiting' || status.state === 'stopped') && (
         <div id="ets2-setup-notice" className="ets2-notice is-info" role="status">
           <IconInfo size={15} />
           <div>
@@ -452,7 +477,11 @@ export const Ets2TelemetryPanel: React.FC<Ets2TelemetryPanelProps> = ({
                 : 'Receiver is stopped.'}
             </strong>{' '}
             Live ETS2 telemetry requires a compatible local SCS Telemetry SDK producer
-            writing to the user-private Unix socket above (or{' '}
+            writing to the{' '}
+            {platform === 'macos'
+              ? 'user-private Unix socket above'
+              : 'local telemetry socket above'}{' '}
+            (or{' '}
             <code>scripts/ets2_fixture_sender.py</code> for local fixture testing). This
             channel is strictly read-only and separate from raw CAN traffic.
           </div>

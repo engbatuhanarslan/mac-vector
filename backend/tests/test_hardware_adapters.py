@@ -118,7 +118,10 @@ async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
                         group_bin + loopback,
                     )
                 except OSError as exc:
-                    if exc.errno != errno.EADDRINUSE:
+                    if exc.errno not in (
+                        errno.EADDRINUSE,
+                        getattr(errno, "WSAEADDRINUSE", 10048),
+                    ) and getattr(exc, "winerror", None) != 10048:
                         raise
             except Exception:
                 sock.close()
@@ -129,13 +132,14 @@ async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
         GeneralPurposeUdpMulticastBus, "_create_socket", _create_loopback_socket
     )
 
+    group = "239.74.163.3" if fd else "239.74.163.2"
     coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
     coord.upsert_channel(
         ChannelConfig(
             id="CAN1",
             enabled=True,
             interface="udp_multicast",
-            hardware_channel="239.74.163.2",
+            hardware_channel=group,
             bitrate=500_000,
             fd=fd,
             data_bitrate=2_000_000,
@@ -147,13 +151,13 @@ async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
     q = coord.subscribe()
     sender = can.Bus(
         interface="udp_multicast",
-        channel="239.74.163.2",
+        channel=group,
         hop_limit=0,
         fd=fd,
     )
     try:
         snap = await coord.start_measurement()
-        assert snap["channels"]["CAN1"]["status"] == "connected"
+        assert snap["channels"]["CAN1"]["status"] == "connected", snap["channels"]["CAN1"]
 
         payload = bytes(range(12)) if fd else b"\x11\x22\x33\x44\x55\x66\x77\x88"
         arb_id = 0x321 if fd else 0x123
@@ -184,6 +188,66 @@ async def test_udp_multicast_coordinator_receives_frame_classic_and_fd(
     finally:
         coord.unsubscribe(q)
         sender.shutdown()
+        await coord.stop_measurement()
+
+
+@pytest.mark.asyncio
+async def test_notifier_falls_back_to_thread_when_loop_lacks_add_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate Windows ProactorEventLoop where loop.add_reader raises NotImplementedError."""
+    loop = asyncio.get_running_loop()
+
+    def _no_add_reader(*_args: Any, **_kwargs: Any) -> None:
+        raise NotImplementedError("ProactorEventLoop does not support add_reader")
+
+    monkeypatch.setattr(loop, "add_reader", _no_add_reader)
+
+    class _FdFakeBus(_FakeBus):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._emitted = False
+
+        def fileno(self) -> int:
+            return 42
+
+        def _recv_internal(self, timeout: float | None = None):
+            if not self._emitted:
+                self._emitted = True
+                return (
+                    can.Message(
+                        timestamp=123.0,
+                        arbitration_id=0x246,
+                        data=b"\xAA\xBB",
+                        is_extended_id=False,
+                    ),
+                    False,
+                )
+            return None, False
+
+    coord = WorkspaceSessionCoordinator(sample_dbc_dir=tmp_path, recordings_dir=tmp_path)
+    coord.channels["CAN2"].enabled = False
+    coord.upsert_channel(
+        ChannelConfig(
+            id="CAN1",
+            enabled=True,
+            interface="udp_multicast",
+            hardware_channel="239.74.163.2",
+            bitrate=500_000,
+            fd=False,
+            simulator_profile="none",
+        )
+    )
+    q = coord.subscribe()
+    try:
+        with patch("macvector.can_bus.manager.can.Bus", side_effect=lambda **kw: _FdFakeBus(**kw)):
+            snap = await coord.start_measurement()
+            assert snap["channels"]["CAN1"]["status"] == "connected", snap["channels"]["CAN1"]
+            rec = await asyncio.wait_for(q.get(), timeout=2.0)
+            assert rec.arbitration_id == 0x246
+            assert rec.data_hex == "AA BB"
+    finally:
+        coord.unsubscribe(q)
         await coord.stop_measurement()
 
 
@@ -399,6 +463,12 @@ def test_iscan_label_library_check_and_macos_support(
     by_name_linux = {item.interface: item for item in hw_mod.discover_hardware_interfaces()}
     assert by_name_linux["iscan"].driver_available is True
     assert by_name_linux["iscan"].macos_supported is False
+    assert "iscandrv" in find_calls
+    assert "ntcan" not in find_calls
+
+    find_calls.clear()
+    ok, _note = hw_mod._check_iscan()
+    assert ok is True
     assert find_calls == ["iscandrv"]
 
 
@@ -826,3 +896,46 @@ def test_hardware_interface_info_exposes_supports_fd_from_single_source() -> Non
         assert by_name[iface].supports_fd is True, f"Expected supports_fd=True for {iface}"
     for iface in ("gs_usb", "canalystii", "slcan", "iscan"):
         assert by_name[iface].supports_fd is False, f"Expected supports_fd=False for {iface}"
+
+
+@pytest.mark.parametrize("os_name", ["Linux", "Windows"])
+def test_hardware_notes_adapt_to_linux_and_windows_without_brew(
+    os_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hw_mod.platform, "system", lambda: os_name)
+    monkeypatch.setattr(hw_mod, "_detect_serial_ports", lambda: [])
+    monkeypatch.setattr(hw_mod, "_detect_channels_safe", lambda iface: [])
+    monkeypatch.setattr(hw_mod, "_check_module", lambda name: name in ("serial", "usb", "gs_usb", "canalystii", "msgpack"))
+    monkeypatch.setattr(hw_mod, "_check_libusb_backend", lambda: False)
+    monkeypatch.setattr(hw_mod, "_enumerate_gs_usb_devices", lambda: [])
+    monkeypatch.setattr(hw_mod, "_enumerate_canalystii_devices", lambda: [])
+
+    # Force PCAN unavailable so we verify the install hint per OS.
+    with patch("can.interfaces.pcan.basic.PCANBasic", side_effect=OSError("missing")):
+        by_name = {item.interface: item for item in hw_mod.discover_hardware_interfaces()}
+
+    for info in by_name.values():
+        assert "brew" not in info.notes.lower(), (os_name, info.interface, info.notes)
+        assert "/dev/cu." not in info.notes, (os_name, info.interface, info.notes)
+
+    # macos_supported stays compatible across OSes.
+    assert by_name["pcan"].macos_supported is True
+    assert by_name["socketcan"].macos_supported is False
+    assert by_name["iscan"].macos_supported is False
+
+    if os_name == "Windows":
+        assert "COM" in by_name["slcan"].notes
+        assert "PCAN-Basic" in by_name["pcan"].notes
+        assert "MacCAN" not in by_name["pcan"].title
+        assert by_name["socketcan"].driver_available is False
+    else:
+        assert "/dev/ttyACM0" in by_name["slcan"].notes
+        assert "peak_usb" in by_name["pcan"].notes
+        assert "SocketCAN" in by_name["pcan"].notes
+        assert by_name["socketcan"].driver_available is True
+
+        # With libusb ready on Linux, gs_usb and CANalyst-II include udev permission hints.
+        monkeypatch.setattr(hw_mod, "_check_libusb_backend", lambda: True)
+        ready_linux = {item.interface: item for item in hw_mod.discover_hardware_interfaces()}
+        assert "udev" in ready_linux["gs_usb"].notes.lower()
+        assert "udev" in ready_linux["canalystii"].notes.lower()

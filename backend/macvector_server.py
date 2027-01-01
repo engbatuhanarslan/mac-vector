@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import signal
 import sys
+import threading
 
 if __name__ == "__main__" and sys.argv[1:] == ["--script-worker"]:
     # The packaged engine starts itself as the sandboxed script process.
@@ -27,6 +29,23 @@ def _bundle_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def _stop_when_stdin_closes() -> None:
+    """Stop the server when the desktop app closes our input or exits.
+
+    Windows has no SIGTERM: ending the process from outside skips the shutdown that finishes a
+    recording. Reads the descriptor directly, because a blocked sys.stdin breaks interpreter exit.
+    """
+    def watch() -> None:
+        try:
+            while os.read(0, 4096):
+                pass
+        except OSError:
+            pass
+        signal.raise_signal(signal.SIGINT)
+
+    threading.Thread(target=watch, name="MacVector stdin watch", daemon=True).start()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MacVector Automotive CAN & J1939 Engine")
     parser.add_argument("--host", default=os.environ.get("MACVECTOR_HOST", "127.0.0.1"))
@@ -35,9 +54,13 @@ def main() -> None:
     parser.add_argument("--sample-dbc-dir", default=None)
     parser.add_argument("--recordings-dir", default=None)
     parser.add_argument("--static-dir", default=None)
+    parser.add_argument("--stop-on-stdin-close", action="store_true", help="Shut down cleanly when standard input closes")
     args = parser.parse_args()
     if not is_loopback_host(args.host) and not os.environ.get(TOKEN_ENV):
         parser.error(f"--host {args.host} is reachable from the network. Set {TOKEN_ENV} first.")
+
+    if args.stop_on_stdin_close:
+        _stop_when_stdin_closes()
 
     root = _bundle_root()
     sample_dir = Path(args.sample_dbc_dir) if args.sample_dbc_dir else (root / "sample_dbc")
@@ -51,7 +74,16 @@ def main() -> None:
         static_dir=static_dir if static_dir.exists() else None,
         auto_start_measurement=args.autostart,
     )
-    uvicorn.run(fastapi_app, host=args.host, port=args.port, log_level="info", proxy_headers=False)
+    uvicorn.run(
+        fastapi_app,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        proxy_headers=False,
+        # Outside macOS the desktop app waits for the engine and then ends it. An open request
+        # must not use up that time, because the recording is finished after the requests.
+        timeout_graceful_shutdown=None if sys.platform == "darwin" else 5,
+    )
 
 
 if __name__ == "__main__":

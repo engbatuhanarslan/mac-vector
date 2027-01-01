@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from macvector.api.server import create_app
+from _platform import REQUIRES_ETS2_UNIX_SOCKET
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEED = "Vehicle.Speed"
@@ -101,6 +102,7 @@ def capture_lifecycle():
         return snapshots
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_lifecycle_and_vss():
     samples = capture_lifecycle()
     for name, speed, rpm in [
@@ -123,6 +125,7 @@ def test_lifecycle_and_vss():
     assert samples["reset"]["running"] is True
 
 
+@REQUIRES_ETS2_UNIX_SOCKET
 def test_invalid_input_preserves_last_good_sample():
     with session() as (client, tx, path):
         other = path.parent.parent / "other.sock"

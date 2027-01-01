@@ -202,10 +202,11 @@ function assertAllowedUpdateUrl(rawUrl) {
  */
 function resolveAppBundlePath(execPath) {
   if (typeof execPath !== 'string' || !execPath.trim()) return null;
-  let current = path.resolve(execPath);
+  // Bundle paths are macOS paths, also when the tests run on Windows.
+  let current = path.posix.resolve(execPath);
   while (true) {
     if (current.endsWith('.app')) return current;
-    const parent = path.dirname(current);
+    const parent = path.posix.dirname(current);
     if (parent === current) return null;
     current = parent;
   }

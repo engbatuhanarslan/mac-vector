@@ -25,6 +25,7 @@ from ..j1939.decoder import (
     TP_CTRL_RTS,
     build_j1939_id,
 )
+from ..timing import sleep_for
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -331,7 +332,7 @@ class AutomotiveTrafficSimulator:
                 ]),
                 is_extended=True,
             )
-            await asyncio.sleep(0.015)
+            await sleep_for(0.015)
             # Peer responds with CTS
             self._send(
                 cts_id,
@@ -347,11 +348,11 @@ class AutomotiveTrafficSimulator:
                 ]),
                 is_extended=True,
             )
-            await asyncio.sleep(0.015)
+            await sleep_for(0.015)
             for seq in range(1, ec1_pkts + 1):
                 chunk = ec1_payload[(seq - 1) * 7 : seq * 7].ljust(7, b"\xFF")
                 self._send(dt_id, bytes([seq]) + chunk, is_extended=True)
-                await asyncio.sleep(0.020)
+                await sleep_for(0.020)
             # Peer sends EndOfMsgAck
             self._send(
                 cts_id,

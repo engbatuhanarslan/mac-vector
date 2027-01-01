@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +29,7 @@ MAX_DATAGRAM_BYTES = 4096
 MAX_HISTORY_SAMPLES = 600
 DEFAULT_STALE_TIMEOUT_S = 2.0
 SOCKET_FILENAME = "telemetry.sock"
+ETS2_WINDOWS_UNAVAILABLE_ERROR = "ETS2 telemetry receiver is not available on Windows yet."
 
 VSS_VEHICLE_SPEED_PATH = "Vehicle.Speed"
 VSS_ENGINE_SPEED_PATH = "Vehicle.Powertrain.CombustionEngine.Speed"
@@ -305,6 +307,11 @@ class Ets2TelemetryReceiver:
 
             self._error = None
             self._stop_event.clear()
+
+            if sys.platform == "win32":
+                self._error = ETS2_WINDOWS_UNAVAILABLE_ERROR
+                self._running = False
+                return self._snapshot_locked()
 
             sock: socket.socket | None = None
             try:

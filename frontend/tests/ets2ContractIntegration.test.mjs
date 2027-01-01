@@ -1,16 +1,39 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { loadTsModule } from './loadTsModule.mjs';
 
-test('real ETS2 socket and FastAPI status drive panel SSR, gauges and history', async () => {
+function resolveBackendPython(backendDir) {
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(backendDir, '.venv', 'Scripts', 'python.exe'),
+        path.join(backendDir, '.venv', 'bin', 'python'),
+      ]
+    : [
+        path.join(backendDir, '.venv', 'bin', 'python'),
+        path.join(backendDir, '.venv', 'Scripts', 'python.exe'),
+      ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+test('real ETS2 socket and FastAPI status drive panel SSR, gauges and history', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('ETS2 AF_UNIX datagram receiver is not available on Windows yet');
+    return;
+  }
   const backend = fileURLToPath(new URL('../../backend/', import.meta.url));
-  const python = backend + '.venv/bin/python';
-  const samples = JSON.parse(execFileSync(existsSync(python) ? python : 'python3',
+  const python = resolveBackendPython(backend);
+  const samples = JSON.parse(execFileSync(python,
     ['tests/test_ets2_e2e_validation.py'], { cwd: backend, encoding: 'utf8', timeout: 30000 }));
   const { Ets2TelemetryPanel } = await loadTsModule('src/components/Ets2TelemetryPanel.tsx');
   const { formatEts2Speed, formatEts2Rpm, computeSpeedGauge, computeRpmGauge, buildEts2Sparkline } =

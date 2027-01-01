@@ -59,6 +59,7 @@ make -C bridge/ets2 all                               # ETS2 plugin and harness
 - User scripts are untrusted code. They run in a separate process with a deny-by-default macOS sandbox, and must not run at all when it cannot start. Any change to `runner.py` or `worker.py` needs tests that try to escape it.
 
 **Electron**
+- On Linux and Windows the app waits for the engine before it quits, so a recording is finished. Never end the engine with a signal on Windows: use `--stop-on-stdin-close`.
 - Keep `contextIsolation: true` and `nodeIntegration: false`. New IPC handlers call `assertValidIpcSender` first.
 - The updater must fail closed: an unsigned build, missing manifest, hash mismatch or wrong architecture means no install.
 
@@ -86,7 +87,7 @@ make -C bridge/ets2 all                               # ETS2 plugin and harness
 1. Fetch, check local and remote branches, then branch from the latest `origin/main`. Continue the same branch for unfinished work.
 2. Name it `feature/<topic>`. CI does not run on pushes to `fix/**` or `docs/**` branches.
 3. Use a separate worktree when others share the checkout. Commit only related files, never `.obsidian/`.
-4. Push and wait for both macOS jobs (arm64 and Intel).
+4. Push and wait for both macOS jobs (arm64 and Intel) and the Linux and Windows package jobs.
 5. If tests and CI pass, merge to `main`, push, and check the remote commit. Otherwise keep the branch and report the blocker.
 6. Never force push. Ask before deleting branches or worktrees.
 

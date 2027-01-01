@@ -3,7 +3,9 @@ import type {
   ChannelStats,
   EngineStatusSnapshot,
   HardwareInterfaceInfo,
+  PlatformCapabilities,
 } from '../types';
+import { formatShortcut, resolvePlatform } from './platformGuidance';
 
 export type BusTransportKind = 'virtual' | 'network_bridge' | 'physical';
 
@@ -74,18 +76,30 @@ export function isStaleVirtualChannelName(hardwareChannel: string): boolean {
   return trimmed.startsWith('vcan_');
 }
 
-export function getHardwareChannelPlaceholder(interfaceName: string): string {
+export function getHardwareChannelPlaceholder(
+  interfaceName: string,
+  capabilities?: PlatformCapabilities | null,
+): string {
+  const platform = resolvePlatform(capabilities);
   switch (interfaceName) {
     case 'pcan':
-      return 'e.g. PCAN_USBBUS1 (requires MacCAN PCBUSB)';
+      if (platform === 'macos') return 'e.g. PCAN_USBBUS1 (requires MacCAN PCBUSB)';
+      if (platform === 'windows') return 'e.g. PCAN_USBBUS1 (requires PCAN-Basic)';
+      if (platform === 'linux') return 'e.g. PCAN_USBBUS1 or can0 via SocketCAN';
+      return 'e.g. PCAN_USBBUS1';
     case 'slcan':
-      return 'e.g. /dev/cu.usbmodemCAN0';
+      if (platform === 'macos') return 'e.g. /dev/cu.usbmodemCAN0';
+      if (platform === 'windows') return 'e.g. COM3';
+      if (platform === 'linux') return 'e.g. /dev/ttyACM0';
+      return 'e.g. USB-serial port';
     case 'gs_usb':
       return 'e.g. 0 (USB device index)';
     case 'canalystii':
       return 'e.g. 0 or 1 (CAN channel on device 0)';
     case 'iscan':
-      return 'Not supported on macOS (Windows/Linux only)';
+      if (platform === 'macos') return 'Not supported on macOS (Windows/Linux only)';
+      if (platform === 'windows' || platform === 'linux') return 'Requires iscandrv library';
+      return 'Windows/Linux only (requires iscandrv)';
     case 'udp_multicast':
       return 'e.g. 239.74.163.2';
     case 'socketcan':
@@ -150,7 +164,7 @@ export function summarizeChannelConnection(
       stateLabel: 'MEASUREMENT STOPPED',
       badgeClass: 'badge-amber',
       canTransmit: false,
-      reasonIfBlocked: `Measurement is stopped. Start measurement (⌘R) and verify ${cfg.id} connects before transmitting.`,
+      reasonIfBlocked: `Measurement is stopped. Start measurement (${formatShortcut('R', status.platform_capabilities)}) and verify ${cfg.id} connects before transmitting.`,
     };
   }
 

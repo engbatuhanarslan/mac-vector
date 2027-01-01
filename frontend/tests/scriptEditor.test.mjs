@@ -127,7 +127,17 @@ test('PulseSidebar SSR: exposes Scripts view with #tab-scripts and Cmd+7 shortcu
       onToggleCollapsed: () => {},
       theme: 'dark',
       onToggleTheme: () => {},
-      status: { running: false, recording: false, replaying: false, channels: {} },
+      status: {
+        running: false,
+        recording: false,
+        replaying: false,
+        channels: {},
+        platform_capabilities: {
+          platform: 'macos',
+          scripts: { available: true, reason: null },
+          ets2: { available: true, reason: null },
+        },
+      },
       activeTab: 'scripts',
       onSelectTab: () => {},
       onToggleMeasurement: () => {},
@@ -148,6 +158,27 @@ test('PulseSidebar SSR: exposes Scripts view with #tab-scripts and Cmd+7 shortcu
   assert.match(html, /id="tab-scripts"/);
   assert.match(html, /Scripts/);
   assert.match(html, /⌘7/);
+});
+
+test('ScriptEditorPanel SSR: disables Run Script and displays reason when scripts are unavailable', async () => {
+  const { ScriptEditorPanel } = await loadTsModule('src/components/ScriptEditorPanel.tsx');
+  const reason = 'Automation scripts are available on macOS only until a Linux sandbox is added.';
+  const html = renderToStaticMarkup(
+    React.createElement(ScriptEditorPanel, {
+      platformCapabilities: {
+        platform: 'linux',
+        scripts: { available: false, reason },
+        ets2: { available: false, reason: 'ETS2 unavailable.' },
+      },
+      initialScripts: [],
+      initialTemplates: [],
+      initialLogFiles: [],
+    })
+  );
+
+  assert.match(html, /id="script-platform-unavailable-notice"/);
+  assert.ok(html.includes(reason));
+  assert.match(html, /id="btn-script-run"[^>]*disabled=""/);
 });
 
 test('scriptEditor draft preservation: tracks dirty state across edits, saves, templates, and remounts', async () => {

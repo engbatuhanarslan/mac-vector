@@ -5,15 +5,22 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-function startup(loadError, { realStart = false, isPackaged = false, env = {} } = {}) {
+function startup(loadError, { realStart = false, isPackaged = false, env = {}, platform = process.platform, venv = null, stopTimeout = null } = {}) {
   const spawns = [];
   const healthRequests = [];
   const windows = [];
   const errors = [];
-  const child = new EventEmitter();
+  const handlers = {};
+  const menus = [];
+  let quits = 0;
+  const child = Object.assign(new EventEmitter(), {
+    pid: 4242, exitCode: null, signalCode: null, signals: [],
+    kill(signal) { this.killed = true; this.signals.push(signal); },
+  });
   class BrowserWindow extends EventEmitter {
-    constructor({ show = true }) {
+    constructor({ show = true, icon }) {
       super();
+      this.icon = icon;
       this.visible = show;
       this.webContents = Object.assign(new EventEmitter(), {
         id: windows.length + 1,
@@ -32,24 +39,33 @@ function startup(loadError, { realStart = false, isPackaged = false, env = {} } 
   }
   const electron = {
     BrowserWindow, ipcMain: { handle() {} },
-    app: { isPackaged, whenReady: () => new Promise(() => {}), on() {}, quit() {}, getPath: () => '/tmp' },
+    app: {
+      isPackaged, name: 'MacVector', whenReady: () => new Promise(() => {}), getPath: () => '/tmp',
+      on: (name, handler) => { handlers[name] = handler; }, quit: () => { quits += 1; },
+    },
+    Menu: { buildFromTemplate: template => template, setApplicationMenu: menu => menus.push(menu) },
     dialog: { showErrorBox: (_, message) => errors.push(message) },
   };
-  const source = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
-  const done = vm.runInNewContext(source + (realStart ? '\nlaunch();' : `
+  let source = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
+  if (stopTimeout) source = source.replace(/(ENGINE_STOP_TIMEOUT_MS = )\d+/, `$1${stopTimeout}`);
+  const done = vm.runInNewContext(source + (realStart ? '\nbuildAppMenu();\nlaunch();' : `
     startPythonBackend = () => {
       backendProcess = child;
       return waitForBackend(8765, child);
     };
     launch();
   `), {
-    __dirname, child, setTimeout, clearTimeout, URL,
-    process: Object.assign(Object.create(process), { env: { ...env }, resourcesPath: '/app' }),
+    __dirname, child, setTimeout, clearTimeout, URL, console: { error() {} },
+    process: Object.create(process, Object.getOwnPropertyDescriptors({ platform, env: { ...env }, resourcesPath: '/app' })),
     require: name => {
       if (name === 'electron') return electron;
+      if (name === 'fs' && venv) return { ...fs, existsSync: file => file === venv };
       if (name === 'child_process') return { ...require(name), spawn: (cmd, args, options) => {
-        spawns.push({ cmd, args, env: options.env });
-        return Object.assign(child, { stdout: new EventEmitter(), stderr: new EventEmitter() });
+        spawns.push({ cmd, args, env: options.env, options });
+        const stdin = Object.assign(new EventEmitter(), { ended: false, end() { this.ended = true; } });
+        return Object.assign(child, {
+          stdin: options.stdio[0] === 'pipe' ? stdin : null, stdout: new EventEmitter(), stderr: new EventEmitter(),
+        });
       }};
       if (name === 'http') return { get: (request, respond) => {
         healthRequests.push(request);
@@ -59,7 +75,7 @@ function startup(loadError, { realStart = false, isPackaged = false, env = {} } 
       return require(name);
     },
   });
-  return { child, windows, errors, done, spawns, healthRequests };
+  return { child, windows, errors, done, spawns, healthRequests, handlers, menus, quitCount: () => quits };
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -162,6 +178,106 @@ test('the dev server origin is allowed in development only', async () => {
   assert.equal(dev.spawns[0].env.MACVECTOR_ALLOWED_ORIGINS, 'http://127.0.0.1:5173');
   const packaged = await openWorkspace({ env, isPackaged: true });
   assert.equal(packaged.spawns[0].env.MACVECTOR_ALLOWED_ORIGINS, undefined);
+});
+
+const repoRoot = path.resolve(__dirname, '..');
+
+test('development uses the virtual environment Python of each system', async () => {
+  for (const [platform, relative, fallback] of [
+    ['darwin', 'backend/.venv/bin/python', 'python3'],
+    ['linux', 'backend/.venv/bin/python', 'python3'],
+    ['win32', 'backend/.venv/Scripts/python.exe', 'python'],
+  ]) {
+    const venv = path.join(repoRoot, relative);
+    assert.equal((await openWorkspace({ platform, venv })).spawns[0].cmd, venv);
+    assert.equal((await openWorkspace({ platform, venv: '/missing' })).spawns[0].cmd, fallback);
+  }
+});
+
+test('packaged builds start the bundled engine without a console window', async () => {
+  for (const [platform, name] of [
+    ['darwin', 'macvector-engine'], ['linux', 'macvector-engine'], ['win32', 'macvector-engine.exe'],
+  ]) {
+    const { spawns } = await openWorkspace({ platform, isPackaged: true });
+    assert.equal(spawns[0].cmd, path.join('/app', 'backend', 'macvector-engine', name));
+    assert.equal(spawns[0].options.windowsHide, true);
+  }
+});
+
+function quit(app) {
+  let prevented = false;
+  app.handlers['before-quit']();
+  app.handlers['will-quit']({ preventDefault: () => { prevented = true; } });
+  return prevented;
+}
+
+test('quitting on macOS signals the engine and does not wait', async () => {
+  const app = await openWorkspace({ platform: 'darwin' });
+  assert.equal(app.spawns[0].options.stdio[0], 'ignore');
+  assert.ok(!app.spawns[0].args.includes('--stop-on-stdin-close'));
+  assert.equal(quit(app), false);
+  assert.deepEqual(app.child.signals, ['SIGTERM']);
+});
+
+test('quitting on Linux and Windows waits until the engine has finished', async () => {
+  for (const platform of ['linux', 'win32']) {
+    const app = await openWorkspace({ platform });
+    assert.equal(app.spawns[0].args.includes('--stop-on-stdin-close'), platform === 'win32');
+    assert.equal(quit(app), true, platform);
+    // On Windows any signal ends the engine at once and loses the recording.
+    assert.deepEqual(app.child.signals, platform === 'win32' ? [] : ['SIGTERM']);
+    if (platform === 'win32') assert.equal(app.child.stdin.ended, true);
+    await tick();
+    assert.equal(app.quitCount(), 0, 'must not quit while the engine is still writing');
+    app.child.emit('exit', 0, null);
+    await tick();
+    assert.equal(app.quitCount(), 1);
+    assert.equal(quit(app), false, 'the second quit goes through');
+  }
+});
+
+test('an engine that does not stop in time is ended, so quitting never hangs', async () => {
+  for (const platform of ['linux', 'win32']) {
+    const app = await openWorkspace({ platform, stopTimeout: 5 });
+    assert.equal(quit(app), true);
+    while (!app.quitCount()) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(app.child.signals.at(-1), 'SIGKILL');
+  }
+});
+
+test('quitting does not wait for an engine that has already ended', async () => {
+  for (const platform of ['linux', 'win32']) {
+    const app = await openWorkspace({ platform });
+    app.child.exitCode = 1;
+    assert.equal(quit(app), false);
+  }
+});
+
+test('Linux and Windows get Quit and About, and no update item', async () => {
+  const items = menu => menu.flatMap(({ submenu }) => [...submenu]);
+  for (const platform of ['linux', 'win32']) {
+    const { menus: [menu] } = await openWorkspace({ platform });
+    assert.deepEqual(menu.map(({ label }) => label).join(), 'File,Measurement,Workspace,Help');
+    assert.ok(items(menu).some(({ role }) => role === 'quit'));
+    assert.ok(items(menu).some(({ role }) => role === 'about'));
+    assert.ok(!items(menu).some(({ label = '' }) => /update/i.test(label)));
+  }
+  const { menus: [mac] } = await openWorkspace({ platform: 'darwin' });
+  assert.deepEqual(mac.map(({ label }) => label).join(), 'MacVector,File,Measurement,Workspace');
+  assert.ok(items(mac).some(({ label = '' }) => /update/i.test(label)));
+});
+
+test('windows have an icon where the system does not provide one', async () => {
+  for (const [platform, isPackaged, expected] of [
+    ['darwin', true, undefined], ['darwin', false, undefined], ['win32', true, undefined],
+    ['win32', false, 'assets/win/MacVector.ico'], ['linux', true, 'assets/linux/icons/256x256.png'],
+  ]) {
+    const { windows } = await openWorkspace({ platform, isPackaged });
+    for (const { icon } of windows) {
+      assert.equal(icon, expected && path.join(repoRoot, expected));
+      if (icon) assert.ok(fs.existsSync(icon));
+    }
+  }
 });
 
 function runPreload(querySelector) {

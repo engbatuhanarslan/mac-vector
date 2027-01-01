@@ -61,6 +61,7 @@ from ..models import (
 from ..project import CURRENT_PROJECT_VERSION, EmbeddedDbc, Project
 from ..protocol_base import BusProtocolFamily, BusTransport, RawBusEvent
 from ..sim.traffic import AutomotiveTrafficSimulator
+from ..timing import sleep_for, sleep_until
 from .hardware import CAN_FD_SUPPORTED_INTERFACES as _CAN_FD_SUPPORTED_INTERFACES
 from .monitor import LiveBusMonitor
 from .tx_confirmation import CONFIRMATION_TTL_S, UNCONFIRMED_INTERFACES, TxConfirmations
@@ -312,6 +313,48 @@ def _classify_tx_error(exc: Exception, bus_status: int | None = None) -> tuple[s
     return "hard", f"Transmit failed: {msg}"
 
 
+def _loop_supports_add_reader(loop: asyncio.AbstractEventLoop, fd: int) -> bool:
+    """Return True if ``loop.add_reader`` works for ``fd`` (False on Windows ProactorEventLoop)."""
+    if type(loop).add_reader is asyncio.BaseEventLoop.add_reader:
+        return False
+    try:
+        loop.add_reader(fd, lambda: None)
+    except NotImplementedError:
+        return False
+    loop.remove_reader(fd)
+    return True
+
+
+def _no_fileno() -> int:
+    raise NotImplementedError("Event loop does not support add_reader")
+
+
+def _create_notifier(
+    bus: can.BusABC,
+    reader: can.AsyncBufferedReader,
+    loop: asyncio.AbstractEventLoop,
+) -> can.Notifier:
+    """Create a stock python-can Notifier, using its thread reader when add_reader is unavailable."""
+    try:
+        fd = bus.fileno()
+    except NotImplementedError:
+        fd = -1
+
+    if fd >= 0 and not _loop_supports_add_reader(loop, fd):
+        had_attr = "fileno" in bus.__dict__
+        orig_fileno = bus.__dict__.get("fileno")
+        bus.fileno = _no_fileno  # type: ignore[method-assign]
+        try:
+            return can.Notifier(bus, [reader], timeout=0.2, loop=loop)
+        finally:
+            if had_attr:
+                bus.__dict__["fileno"] = orig_fileno
+            else:
+                bus.__dict__.pop("fileno", None)
+
+    return can.Notifier(bus, [reader], timeout=0.2, loop=loop)
+
+
 class PythonCanChannelTransport(BusTransport):
     """python-can backed implementation of BusTransport using AsyncBufferedReader."""
 
@@ -368,7 +411,7 @@ class PythonCanChannelTransport(BusTransport):
         with self._bus_lock:
             self._bus = bus
         self._reader = can.AsyncBufferedReader()
-        self._notifier = can.Notifier(bus, [self._reader], timeout=0.2, loop=loop)
+        self._notifier = _create_notifier(bus, self._reader, loop)
         self._rx_task = asyncio.create_task(self._consume_loop())
 
         if (
@@ -2231,6 +2274,7 @@ class WorkspaceSessionCoordinator:
                 if st is not None:
                     st.tx_attempt_count += 1
 
+                send_started = time.perf_counter()
                 try:
                     await transport.send_frame(
                         arbitration_id=job.info.arbitration_id,
@@ -2281,12 +2325,12 @@ class WorkspaceSessionCoordinator:
                             min(consecutive_failures - 1, len(_CYCLIC_TX_BACKOFF_SCHEDULE_S) - 1)
                         ],
                     )
-                    await asyncio.sleep(backoff_s)
+                    await sleep_for(backoff_s)
                     continue
 
                 if job.info.channel in self._bus_off_channels:
                     break
-                await asyncio.sleep(interval_s)
+                await sleep_until(send_started + interval_s)
         finally:
             job.info.active = False
 

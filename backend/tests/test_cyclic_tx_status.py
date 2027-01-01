@@ -163,7 +163,8 @@ def test_cyclic_retry_respects_requested_period(bench):
     job_id = start_job(client, period_ms=400)
     wait_for(lambda: len(writes), lambda count: count >= 2)
     client.delete(f"/api/transmit/jobs/{job_id}").raise_for_status()
-    assert writes[1] - writes[0] >= 0.39
+    # Windows monotonic clock advances in ~15.6 ms steps and asyncio may wake one step early.
+    assert writes[1] - writes[0] >= 0.4 - max(0.01, time.get_clock_info("monotonic").resolution)
 
 
 def test_busheavy_does_not_silently_stop_accepted_writes(bench):

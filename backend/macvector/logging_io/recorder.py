@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import ctypes
 import logging
+import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -18,6 +21,7 @@ from typing import Any, BinaryIO, Callable, Iterator, Literal
 import can
 
 from ..j1939 import decoder as j1939
+from ..timing import sleep_for, sleep_until
 
 _LOG = logging.getLogger(__name__)
 
@@ -52,6 +56,96 @@ _Row = tuple[float, str, str, int, bytes, bool, bool, bool, bool, bool, bool]
 
 
 LOG_FORMATS = ("asc", "blf", "csv")
+
+MAX_FILENAME_BYTES = 255
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_FORBIDDEN_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _validate_recording_filename(name: str) -> str:
+    """Validate a recording basename against POSIX and Windows filename rules."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        raise ValueError(f"Invalid recording filename: {name!r}")
+    if _FORBIDDEN_FILENAME_RE.search(name):
+        raise ValueError(f"Invalid recording filename: {name!r}")
+    if name.endswith((" ", ".")):
+        raise ValueError(f"Recording filename cannot end with a space or dot: {name!r}")
+    if len(name) > MAX_FILENAME_BYTES or len(name.encode("utf-8")) > MAX_FILENAME_BYTES:
+        raise ValueError(f"Recording filename is too long (max {MAX_FILENAME_BYTES} bytes)")
+    parsed = Path(name)
+    if parsed.name != name:
+        raise ValueError(f"Invalid recording filename: {name!r}")
+    if parsed.suffix.lstrip(".").lower() not in LOG_FORMATS:
+        raise ValueError(f"Invalid recording filename: {name!r}")
+    stem = parsed.stem
+    if not stem or stem.endswith((" ", ".")):
+        raise ValueError(f"Invalid recording filename: {name!r}")
+    reserved_base = name.split(".", 1)[0].rstrip(" ").upper()
+    if reserved_base in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"Reserved recording filename is not allowed: {name!r}")
+    return name
+
+
+def _create_exclusive_no_follow(path: Path, display_name: str) -> None:
+    """Atomically create a new regular file at ``path``, refusing existing files and symlinks."""
+    if path.is_symlink():
+        raise RecordingExistsError(
+            f"A recording named '{display_name}' already exists. Choose another name."
+        )
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        create_file.restype = ctypes.c_void_p
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+
+        generic_write = 0x40000000
+        create_new = 1
+        file_attribute_normal = 0x00000080
+        file_flag_open_reparse_point = 0x00200000
+        invalid_handle = ctypes.c_void_p(-1).value
+
+        handle = create_file(
+            str(path),
+            generic_write,
+            0,
+            None,
+            create_new,
+            file_attribute_normal | file_flag_open_reparse_point,
+            None,
+        )
+        if handle == invalid_handle:
+            err = ctypes.get_last_error()
+            if err in (80, 183):  # ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+                raise RecordingExistsError(
+                    f"A recording named '{display_name}' already exists. Choose another name."
+                )
+            raise ctypes.WinError(err)
+        close_handle(handle)
+        return
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o666)
+    except FileExistsError as exc:
+        raise RecordingExistsError(
+            f"A recording named '{display_name}' already exists. Choose another name."
+        ) from exc
+    os.close(fd)
 
 
 class RecordingExistsError(ValueError):
@@ -184,6 +278,10 @@ class BusSessionLogger:
 
     def _reserve_name(self, ext: str, filename: str | None, prefix: str) -> Path:
         if filename:
+            if not isinstance(filename, str) or ":" in filename:
+                raise ValueError(f"Invalid recording filename: {filename!r}")
+            if filename.endswith((" ", ".")):
+                raise ValueError(f"Recording filename cannot end with a space or dot: {filename!r}")
             name = Path(filename if filename.endswith(f".{ext}") else f"{filename}.{ext}").name
             return self._create_new(name)
         stem = f"{prefix}_{datetime.now():%Y%m%d_%H%M%S_%f}"
@@ -198,19 +296,15 @@ class BusSessionLogger:
 
     def _create_new(self, name: str) -> Path:
         """Create an empty file for this name. An existing file or link is never opened."""
-        if "\0" in name or Path(name).suffix.lstrip(".").lower() not in LOG_FORMATS:
-            raise ValueError(f"Invalid recording filename: {name!r}")
-        path = self.recordings_dir / name
-        try:
-            path.open("xb").close()
-        except FileExistsError as exc:
-            raise RecordingExistsError(
-                f"A recording named '{name}' already exists. Choose another name."
-            ) from exc
+        clean_name = _validate_recording_filename(name)
+        path = self.recordings_dir / clean_name
+        _create_exclusive_no_follow(path, clean_name)
         return path
 
     def import_file(self, filename: str, source: BinaryIO) -> Path:
         """Copy an uploaded log into the recordings directory under a name that is still free."""
+        if not isinstance(filename, str) or not filename or ":" in filename:
+            raise ValueError(f"Invalid recording filename: {filename!r}")
         path = self._create_new(Path(filename).name)
         try:
             with path.open("wb") as target:
@@ -413,14 +507,20 @@ class OfflineLogReplayer:
         speed: float,
         channel_override: str | None,
     ) -> None:
-        prev_ts = None
+        prev_ts: float | None = None
+        last_emit: float | None = None
         try:
             while batch := await asyncio.to_thread(lambda: list(islice(frames, 512))):
                 for item in batch:
                     ts = item["timestamp"]
                     if prev_ts is not None and ts > prev_ts:
-                        await asyncio.sleep(min((ts - prev_ts) / max(speed, 0.1), 0.5))
+                        gap_s = min((ts - prev_ts) / max(speed, 0.1), 0.5)
+                        if last_emit is not None:
+                            await sleep_until(last_emit + gap_s)
+                        else:
+                            await sleep_for(gap_s)
                     prev_ts = ts
+                    last_emit = time.perf_counter()
                     item["timestamp"] = time.time()
                     if channel_override:
                         item["channel"] = channel_override

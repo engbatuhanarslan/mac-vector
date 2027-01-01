@@ -13,6 +13,7 @@ import {
   normalizeActiveWindowSeconds,
   type ActiveCatalogSignal,
 } from '../utils/activeSignalCatalog';
+import { formatShortcut } from '../utils/platformGuidance';
 import {
   computeDerivedSeriesFromBuffers,
   inferDerivedUnit,
@@ -2407,7 +2408,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                   </div>
                 ) : status && !status.running && !status.replaying ? (
                   <div className="text-muted-xs">
-                    Measurement is stopped. Press <strong className="mono">Start Measurement (⌘R)</strong> or run an
+                    Measurement is stopped. Press{' '}
+                    <strong className="mono">
+                      Start Measurement ({formatShortcut('R', status?.platform_capabilities)})
+                    </strong>{' '}
+                    or run an
                     offline replay to discover live signals on the bus.
                   </div>
                 ) : !hasAnyBoundDbc ? (
