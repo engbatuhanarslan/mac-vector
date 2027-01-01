@@ -1,0 +1,570 @@
+"""Tests for passive offline SAE J1939 fault and network diagnostics (ASC and BLF)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import can
+from fastapi.testclient import TestClient
+import pytest
+
+from macvector.api.server import create_app
+from macvector.dbc.engine import DbcEngine
+from macvector.j1939.decoder import (
+    PGN_TP_CM,
+    PGN_TP_DT,
+    TP_CTRL_BAM,
+    TP_CTRL_CTS,
+    TP_CTRL_EOM_ACK,
+    TP_CTRL_RTS,
+    build_j1939_id,
+)
+from macvector.logging_io.j1939_diagnostics import (
+    MAX_J1939_LOG_FILE_BYTES,
+    PGN_ACL,
+    PGN_DM1,
+    PGN_DM2,
+    analyze_j1939_log,
+    decode_dm_payload,
+    decode_j1939_lamps,
+    decode_j1939_name,
+)
+
+SAMPLE_DIR = Path(__file__).resolve().parents[2] / "sample_dbc"
+T0 = 1_700_000_000.0
+
+# Hand-calculated 8-byte little-endian NAME:
+# identity=0x12345 (74565), mfg=0x2A5 (677), ecu_inst=5, fn_inst=19, fn=60 (0x3C),
+# reserved=0, veh_sys=42 (0x2A), veh_sys_inst=6, industry_group=2, arb_addr=True
+NAME_A_BYTES = bytes.fromhex("45 23 A1 54 9D 3C 54 A6")
+NAME_A_HEX = "0xA6543C9D54A12345"
+
+# Second distinct NAME for address conflict tests:
+# identity=1, mfg=2, ecu_inst=0, fn_inst=0, fn=0, reserved=0, veh_sys=0, veh_sys_inst=0, ig=0, arb=False
+# low32 = (2 << 21) | 1 = 0x00400001 -> LE: 01 00 40 00 00 00 00 00
+NAME_B_BYTES = bytes.fromhex("01 00 40 00 00 00 00 00")
+NAME_B_HEX = "0x0000000000400001"
+
+
+def _write_can_log(path: Path, messages: list[can.Message]) -> Path:
+    writer = can.ASCWriter(str(path)) if path.suffix == ".asc" else can.BLFWriter(str(path))
+    for msg in sorted(messages, key=lambda m: m.timestamp):
+        writer.on_message_received(msg)
+    writer.stop()
+    return path
+
+
+def _msg(
+    rel_s: float,
+    arb_id: int,
+    data: bytes,
+    *,
+    channel: int = 0,
+    is_extended: bool = True,
+    is_error: bool = False,
+) -> can.Message:
+    if is_error:
+        return can.Message(timestamp=T0 + rel_s, is_error_frame=True, channel=channel)
+    return can.Message(
+        timestamp=T0 + rel_s,
+        arbitration_id=arb_id,
+        is_extended_id=is_extended,
+        data=data,
+        dlc=len(data),
+        channel=channel,
+    )
+
+
+def _bam_messages(
+    start_rel_s: float,
+    sa: int,
+    pgn: int,
+    payload: bytes,
+    *,
+    channel: int = 0,
+    spacing_s: float = 0.05,
+    skip_seqs: set[int] | None = None,
+) -> list[can.Message]:
+    num_pkts = math.ceil(len(payload) / 7)
+    cm_id = build_j1939_id(pgn=PGN_TP_CM, sa=sa, priority=7, da=0xFF)
+    dt_id = build_j1939_id(pgn=PGN_TP_DT, sa=sa, priority=7, da=0xFF)
+    cm_data = bytes([
+        TP_CTRL_BAM,
+        len(payload) & 0xFF,
+        (len(payload) >> 8) & 0xFF,
+        num_pkts,
+        0xFF,
+        pgn & 0xFF,
+        (pgn >> 8) & 0xFF,
+        (pgn >> 16) & 0xFF,
+    ])
+    out = [_msg(start_rel_s, cm_id, cm_data, channel=channel)]
+    skip = skip_seqs or set()
+    for seq in range(1, num_pkts + 1):
+        if seq in skip:
+            continue
+        chunk = payload[(seq - 1) * 7 : seq * 7].ljust(7, b"\xFF")
+        out.append(_msg(start_rel_s + seq * spacing_s, dt_id, bytes([seq]) + chunk, channel=channel))
+    return out
+
+
+def _rts_cts_messages(
+    start_rel_s: float,
+    sa: int,
+    da: int,
+    pgn: int,
+    payload: bytes,
+    *,
+    channel: int = 0,
+    spacing_s: float = 0.02,
+) -> list[can.Message]:
+    num_pkts = math.ceil(len(payload) / 7)
+    rts_id = build_j1939_id(pgn=PGN_TP_CM, sa=sa, priority=7, da=da)
+    cts_id = build_j1939_id(pgn=PGN_TP_CM, sa=da, priority=7, da=sa)
+    dt_id = build_j1939_id(pgn=PGN_TP_DT, sa=sa, priority=7, da=da)
+    rts_data = bytes([
+        TP_CTRL_RTS,
+        len(payload) & 0xFF,
+        (len(payload) >> 8) & 0xFF,
+        num_pkts,
+        num_pkts,
+        pgn & 0xFF,
+        (pgn >> 8) & 0xFF,
+        (pgn >> 16) & 0xFF,
+    ])
+    cts_data = bytes([
+        TP_CTRL_CTS,
+        num_pkts,
+        1,
+        0xFF,
+        0xFF,
+        pgn & 0xFF,
+        (pgn >> 8) & 0xFF,
+        (pgn >> 16) & 0xFF,
+    ])
+    out = [
+        _msg(start_rel_s, rts_id, rts_data, channel=channel),
+        _msg(start_rel_s + spacing_s * 0.5, cts_id, cts_data, channel=channel),
+    ]
+    for seq in range(1, num_pkts + 1):
+        chunk = payload[(seq - 1) * 7 : seq * 7].ljust(7, b"\xFF")
+        out.append(_msg(start_rel_s + seq * spacing_s, dt_id, bytes([seq]) + chunk, channel=channel))
+    eom_data = bytes([
+        TP_CTRL_EOM_ACK,
+        len(payload) & 0xFF,
+        (len(payload) >> 8) & 0xFF,
+        num_pkts,
+        0xFF,
+        pgn & 0xFF,
+        (pgn >> 8) & 0xFF,
+        (pgn >> 16) & 0xFF,
+    ])
+    out.append(_msg(start_rel_s + (num_pkts + 1) * spacing_s, cts_id, eom_data, channel=channel))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Hand-calculated byte layout unit checks
+# ---------------------------------------------------------------------------
+
+
+def test_hand_calculated_name_and_lamps_and_dtc_bytes() -> None:
+    name = decode_j1939_name(NAME_A_BYTES)
+    assert name is not None
+    assert name["name_hex"] == NAME_A_HEX
+    assert name["raw_hex"] == "4523A1549D3C54A6"
+    assert name["identity_number"] == 0x12345
+    assert name["manufacturer_code"] == 0x2A5
+    assert name["ecu_instance"] == 5
+    assert name["function_instance"] == 19
+    assert name["function"] == 60
+    assert name["reserved"] == 0
+    assert name["vehicle_system"] == 42
+    assert name["vehicle_system_instance"] == 6
+    assert name["industry_group"] == 2
+    assert name["arbitrary_address_capable"] is True
+
+    # Lamps: byte0 = 0b11_01_00_10 = 0xD2, byte1 = 0b11_01_00_11 = 0xD3
+    lamps = decode_j1939_lamps(0xD2, 0xD3)
+    assert lamps == {
+        "protect": "reserved",
+        "amber_warning": "off",
+        "red_stop": "on",
+        "malfunction_indicator": "not_available",
+        "protect_flash": "not_available",
+        "amber_warning_flash": "slow",
+        "red_stop_flash": "fast",
+        "malfunction_indicator_flash": "not_available",
+    }
+
+    # SPN 520192 (0x7F000), FMI 3, OC 5, CM 0 -> 00 F0 E3 05, trailing FF FF
+    lamps_out, dtcs, err = decode_dm_payload(bytes.fromhex("D2 D3 00 F0 E3 05 FF FF"))
+    assert err is None and lamps_out == lamps and len(dtcs) == 1
+    assert dtcs[0].spn == 520192
+    assert dtcs[0].fmi == 3
+    assert dtcs[0].occurrence_count == 5
+    assert dtcs[0].conversion_method == 0
+    assert dtcs[0].spn_ambiguous is False
+    assert dtcs[0].raw_dtc_hex == "00F0E305"
+
+    # SPN 110 (0x6E), FMI 16 (0x10), OC 127 -> None (not available), CM 0 -> 6E 00 10 7F
+    _, dtcs2, err2 = decode_dm_payload(bytes.fromhex("04 FF 6E 00 10 7F FF FF"))
+    assert err2 is None and len(dtcs2) == 1
+    assert dtcs2[0].spn == 110
+    assert dtcs2[0].fmi == 16
+    assert dtcs2[0].occurrence_count is None
+
+    # Conversion method 1 -> ambiguous SPN, raw bytes preserved
+    _, dtcs3, err3 = decode_dm_payload(bytes.fromhex("04 FF 12 34 24 82 FF FF"))
+    assert err3 is None and len(dtcs3) == 1
+    assert dtcs3[0].spn is None
+    assert dtcs3[0].spn_ambiguous is True
+    assert dtcs3[0].conversion_method == 1
+    assert dtcs3[0].fmi == 4
+    assert dtcs3[0].occurrence_count == 2
+    assert dtcs3[0].raw_dtc_hex == "12342482"
+
+
+# ---------------------------------------------------------------------------
+# End-to-end ASC & BLF scenarios
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_single_frame_dm1_and_no_fault_and_11bit_ignored(tmp_path: Path, fmt: str) -> None:
+    """Single-frame DM1 fault, no-fault DM1 on another ECU, and ignored 11-bit frames."""
+    acl_sa00 = build_j1939_id(pgn=PGN_ACL, sa=0x00, priority=6, da=0xFF)
+    dm1_sa00 = build_j1939_id(pgn=PGN_DM1, sa=0x00, priority=6)
+    dm1_sa03 = build_j1939_id(pgn=PGN_DM1, sa=0x03, priority=6)
+
+    msgs = [
+        # 11-bit standard frame must be ignored
+        _msg(0.0, 0x123, bytes.fromhex("04 FF 00 F0 E3 05 FF FF"), is_extended=False),
+        # SA 0x00 claims NAME_A then reports single-frame DM1 (SPN 520192, FMI 3, OC 5)
+        _msg(0.1, acl_sa00, NAME_A_BYTES),
+        _msg(0.2, dm1_sa00, bytes.fromhex("D2 D3 00 F0 E3 05 FF FF")),
+        # SA 0x03 sends no-fault DM1 (all-zero DTC + 0xFF padding), no ACL -> identity unknown
+        _msg(0.3, dm1_sa03, bytes.fromhex("00 FF 00 00 00 00 FF FF")),
+    ]
+    path = _write_can_log(tmp_path / f"single.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert res["summary"]["ignored_standard_frames"] == 1
+    assert res["summary"]["j1939_frames"] == 3
+    assert res["summary"]["control_unit_count"] == 2
+    assert res["summary"]["fault_count"] == 1
+    assert res["summary"]["truncated"] is False
+
+    units = {u["source_address"]: u for u in res["control_units"]}
+    assert units[0x00]["identity_known"] is True
+    assert units[0x00]["current_name"]["name_hex"] == NAME_A_HEX
+    assert units[0x00]["dm1_seen"] is True
+    assert units[0x00]["active_fault_count"] == 1
+
+    # SA 0x03: DM1 seen, 0 faults, identity unknown
+    assert units[0x03]["identity_known"] is False
+    assert units[0x03]["current_name"] is None
+    assert units[0x03]["dm1_seen"] is True
+    assert units[0x03]["dm1_count"] == 1
+    assert units[0x03]["active_fault_count"] == 0
+
+    fault = res["faults"][0]
+    assert fault["channel"] == "CAN1"
+    assert fault["source_address"] == 0x00
+    assert fault["dm_type"] == "DM1"
+    assert fault["spn"] == 520192
+    assert fault["fmi"] == 3
+    assert fault["occurrence_count"] == 5
+    assert fault["state"] == "last_seen"
+    assert fault["cleared_at"] is None
+    assert fault["first_seen_name"]["name_hex"] == NAME_A_HEX
+    assert fault["lamps"]["red_stop"] == "on"
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_bam_rts_cts_interleaved_units_and_error_frames_between_packets(
+    tmp_path: Path, fmt: str
+) -> None:
+    """Two faults by BAM, DM2 by RTS/CTS, two units interleaved, error frames between packets."""
+    # SA 0x00 BAM DM1 with 2 faults: (SPN 520192, FMI 3, OC 5) and (SPN 110, FMI 16, OC 127->None)
+    bam_payload = bytes.fromhex("04 FF 00 F0 E3 05 6E 00 10 7F")
+    bam_msgs = _bam_messages(1.0, sa=0x00, pgn=PGN_DM1, payload=bam_payload, spacing_s=0.1)
+
+    # SA 0x17 RTS/CTS DM2 to DA 0xF9 with 2 faults: (SPN 190, FMI 0, OC 1) and CM=1 (12 34 24 82)
+    rts_payload = bytes.fromhex("00 FF BE 00 00 01 12 34 24 82")
+    rts_msgs = _rts_cts_messages(1.03, sa=0x17, da=0xF9, pgn=PGN_DM2, payload=rts_payload, spacing_s=0.05)
+
+    # Error frames inserted right between TP.DT packets must be counted and never disrupt reassembly
+    err_msgs = [_msg(1.07, 0, b"", is_error=True), _msg(1.15, 0, b"", is_error=True)]
+
+    path = _write_can_log(tmp_path / f"multi.{fmt}", bam_msgs + rts_msgs + err_msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert res["summary"]["error_frames"] == 2
+    assert res["summary"]["incomplete_transfer_count"] == 0
+    assert res["summary"]["dm1_message_count"] == 1
+    assert res["summary"]["dm2_message_count"] == 1
+    assert res["summary"]["fault_count"] == 4
+
+    dm1_faults = [f for f in res["faults"] if f["dm_type"] == "DM1"]
+    assert {(f["spn"], f["fmi"], f["occurrence_count"]) for f in dm1_faults} == {
+        (520192, 3, 5),
+        (110, 16, None),
+    }
+
+    dm2_faults = [f for f in res["faults"] if f["dm_type"] == "DM2"]
+    assert len(dm2_faults) == 2
+    by_cm = {f["conversion_method"]: f for f in dm2_faults}
+    assert by_cm[0]["spn"] == 190 and by_cm[0]["fmi"] == 0 and by_cm[0]["state"] == "snapshot"
+    assert by_cm[1]["spn"] is None
+    assert by_cm[1]["spn_ambiguous"] is True
+    assert by_cm[1]["raw_dtc_hex"] == "12342482"
+    assert by_cm[1]["fmi"] == 4
+    assert by_cm[1]["occurrence_count"] == 2
+    assert by_cm[1]["state"] == "snapshot"
+
+    # DM2 appears as snapshot events, not intervals
+    dm2_tl = [ev for ev in res["timeline"] if ev["kind"] == "dm2_snapshot"]
+    assert len(dm2_tl) == 2
+    assert all(ev["end_time"] is None and ev["state"] == "snapshot" for ev in dm2_tl)
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_same_address_on_two_channels_isolated(tmp_path: Path, fmt: str) -> None:
+    """Same SA 0x00 on CAN1 and CAN2 must remain completely separate."""
+    acl_id = build_j1939_id(pgn=PGN_ACL, sa=0x00, priority=6, da=0xFF)
+    dm1_id = build_j1939_id(pgn=PGN_DM1, sa=0x00, priority=6)
+    msgs = [
+        _msg(0.1, acl_id, NAME_A_BYTES, channel=0),
+        _msg(0.2, dm1_id, bytes.fromhex("04 FF 6E 00 10 01 FF FF"), channel=0),
+        _msg(0.15, acl_id, NAME_B_BYTES, channel=1),
+        _msg(0.25, dm1_id, bytes.fromhex("10 FF BE 00 00 02 FF FF"), channel=1),
+    ]
+    path = _write_can_log(tmp_path / f"two_channels.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert res["summary"]["channels_seen"] == ["CAN1", "CAN2"]
+    assert len(res["control_units"]) == 2
+    units_by_ch = {u["channel"]: u for u in res["control_units"]}
+    assert units_by_ch["CAN1"]["current_name"]["name_hex"] == NAME_A_HEX
+    assert units_by_ch["CAN2"]["current_name"]["name_hex"] == NAME_B_HEX
+    assert units_by_ch["CAN1"]["has_address_conflict"] is False
+    assert units_by_ch["CAN2"]["has_address_conflict"] is False
+
+    faults_by_ch = {f["channel"]: f for f in res["faults"]}
+    assert faults_by_ch["CAN1"]["spn"] == 110
+    assert faults_by_ch["CAN1"]["first_seen_name"]["name_hex"] == NAME_A_HEX
+    assert faults_by_ch["CAN2"]["spn"] == 190
+    assert faults_by_ch["CAN2"]["first_seen_name"]["name_hex"] == NAME_B_HEX
+
+    # Channel filter returns only CAN2
+    can2_only = analyze_j1939_log(path, filename=path.name, channel="CAN2")
+    assert len(can2_only["control_units"]) == 1
+    assert can2_only["control_units"][0]["channel"] == "CAN2"
+    assert can2_only["summary"]["channels_seen"] == ["CAN1", "CAN2"]
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_fault_appears_clears_returns_and_dm1_stops(tmp_path: Path, fmt: str) -> None:
+    """Fault appears, clears on later DM1, returns with higher OC, then DM1 stops."""
+    dm1_id = build_j1939_id(pgn=PGN_DM1, sa=0x00, priority=6)
+    eec1_id = build_j1939_id(pgn=61444, sa=0x00, priority=3)
+    msgs = [
+        _msg(1.0, dm1_id, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),  # appears OC=1
+        _msg(2.0, dm1_id, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),  # still active
+        _msg(3.0, dm1_id, bytes.fromhex("00 FF 00 00 00 00 FF FF")),  # cleared!
+        _msg(5.0, dm1_id, bytes.fromhex("04 FF 6E 00 10 02 FF FF")),  # returns OC=2
+        _msg(10.0, eec1_id, bytes(8)),  # DM1 stopped; other traffic continues
+    ]
+    path = _write_can_log(tmp_path / f"lifecycle.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert len(res["faults"]) == 1
+    f = res["faults"][0]
+    assert f["message_count"] == 3
+    assert f["occurrence_count"] == 2
+    assert [c["occurrence_count"] for c in f["occurrence_changes"]] == [1, 2]
+    assert f["state"] == "last_seen"
+    assert f["cleared_at"] is None
+
+    intervals = [ev for ev in res["timeline"] if ev["kind"] == "fault_interval"]
+    assert len(intervals) == 2
+    assert intervals[0]["state"] == "cleared"
+    assert intervals[0]["start_rel_s"] == pytest.approx(0.0, abs=1e-3)
+    assert intervals[0]["last_seen_rel_s"] == pytest.approx(1.0, abs=1e-3)
+    assert intervals[0]["end_rel_s"] == pytest.approx(2.0, abs=1e-3)
+
+    assert intervals[1]["state"] == "last_seen"
+    assert intervals[1]["start_rel_s"] == pytest.approx(4.0, abs=1e-3)
+    assert intervals[1]["last_seen_rel_s"] == pytest.approx(4.0, abs=1e-3)
+    assert intervals[1]["end_time"] is None
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_address_change_conflict_and_cannot_claim(tmp_path: Path, fmt: str) -> None:
+    """Address change (same NAME moves SA), address conflict (two NAMEs on one SA), cannot-claim (SA 254)."""
+    acl_sa10 = build_j1939_id(pgn=PGN_ACL, sa=0x10, priority=6, da=0xFF)
+    acl_sa11 = build_j1939_id(pgn=PGN_ACL, sa=0x11, priority=6, da=0xFF)
+    acl_sa254 = build_j1939_id(pgn=PGN_ACL, sa=254, priority=6, da=0xFF)
+    dm1_sa10 = build_j1939_id(pgn=PGN_DM1, sa=0x10, priority=6)
+
+    msgs = [
+        _msg(1.0, acl_sa10, NAME_A_BYTES),  # NAME_A claims 0x10
+        _msg(1.5, dm1_sa10, bytes.fromhex("04 FF 6E 00 10 01 FF FF")),  # fault while NAME_A holds 0x10
+        _msg(2.0, acl_sa10, NAME_B_BYTES),  # NAME_B claims 0x10 -> address conflict!
+        _msg(2.5, dm1_sa10, bytes.fromhex("10 FF BE 00 00 01 FF FF")),  # fault while NAME_B holds 0x10
+        _msg(3.0, acl_sa11, NAME_A_BYTES),  # NAME_A moves to 0x11 -> address change!
+        _msg(4.0, acl_sa254, NAME_B_BYTES),  # SA 254 -> cannot claim!
+    ]
+    path = _write_can_log(tmp_path / f"acl.{fmt}", msgs)
+    res = analyze_j1939_log(path, filename=path.name)
+
+    units = {u["source_address"]: u for u in res["control_units"]}
+    assert units[0x10]["has_address_conflict"] is True
+    assert [h["name_hex"] for h in units[0x10]["name_history"]] == [NAME_A_HEX, NAME_B_HEX]
+    assert units[0x11]["current_name"]["name_hex"] == NAME_A_HEX
+    assert units[254]["cannot_claim"] is True
+    assert units[254]["name_history"][0]["cannot_claim"] is True
+
+    # Each fault links to the NAME valid at first sight
+    faults_by_spn = {f["spn"]: f for f in res["faults"]}
+    assert faults_by_spn[110]["first_seen_name"]["name_hex"] == NAME_A_HEX
+    assert faults_by_spn[190]["first_seen_name"]["name_hex"] == NAME_B_HEX
+
+    tl_kinds = [ev["kind"] for ev in res["timeline"]]
+    assert "address_claimed" in tl_kinds
+    assert "address_conflict" in tl_kinds
+    assert "address_changed" in tl_kinds
+    assert "cannot_claim" in tl_kinds
+    changed_ev = next(ev for ev in res["timeline"] if ev["kind"] == "address_changed")
+    assert changed_ev["previous_source_address"] == 0x10
+    assert changed_ev["source_address"] == 0x11
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_malformed_length_and_missing_packet_incomplete_transfer(tmp_path: Path, fmt: str) -> None:
+    """Malformed DM1 length is reported without guessing; missing TP packet counts as incomplete."""
+    dm1_sa00 = build_j1939_id(pgn=PGN_DM1, sa=0x00, priority=6)
+    # 5-byte DM1 (lamps + 3 incomplete bytes) must be reported malformed and not clear active fault
+    valid_dm1 = _msg(1.0, dm1_sa00, bytes.fromhex("04 FF 6E 00 10 01 FF FF"))
+    malformed_dm1 = _msg(2.0, dm1_sa00, bytes.fromhex("04 FF 6E 00 10"))
+
+    # Missing packet 2 of 2 in a BAM DM1 from SA 0x0B -> incomplete transfer
+    incomplete_bam = _bam_messages(
+        3.0,
+        sa=0x0B,
+        pgn=PGN_DM1,
+        payload=bytes.fromhex("04 FF 00 F0 E3 05 6E 00 10 01"),
+        skip_seqs={2},
+    )
+
+    path = _write_can_log(tmp_path / f"bad.{fmt}", [valid_dm1, malformed_dm1, *incomplete_bam])
+    res = analyze_j1939_log(path, filename=path.name)
+
+    assert res["summary"]["malformed_message_count"] == 1
+    assert len(res["malformed_messages"]) == 1
+    assert res["malformed_messages"][0]["source_address"] == 0x00
+    assert res["malformed_messages"][0]["length"] == 5
+
+    # Active fault on SA 0x00 was NOT falsely cleared by the malformed DM1
+    assert len(res["faults"]) == 1
+    assert res["faults"][0]["state"] == "last_seen"
+
+    units = {u["source_address"]: u for u in res["control_units"]}
+    assert units[0x00]["malformed_messages"] == 1
+    assert units[0x0B]["incomplete_transfers"] == 1
+    assert res["summary"]["incomplete_transfer_count"] == 1
+
+
+@pytest.mark.parametrize("fmt", ["asc", "blf"])
+def test_limits_truncation_and_optional_dbc_spn_name(tmp_path: Path, fmt: str) -> None:
+    """Frame limit and timeline limit set truncated=True; DBC SPN name used only when loaded."""
+    dm1_id = build_j1939_id(pgn=PGN_DM1, sa=0x00, priority=6)
+    msgs = [
+        _msg(float(i), dm1_id, bytes.fromhex("04 FF 6E 00 10 01 FF FF"))
+        for i in range(10)
+    ]
+    path = _write_can_log(tmp_path / f"limits.{fmt}", msgs)
+
+    # Frame cap
+    trunc_frames = analyze_j1939_log(path, filename=path.name, max_frames=4)
+    assert trunc_frames["summary"]["truncated"] is True
+    assert trunc_frames["summary"]["total_frames"] == 4
+    assert "4 CAN frames" in (trunc_frames["summary"]["truncation_reason"] or "")
+
+    # Timeline cap (using distinct DM2 snapshots)
+    dm2_id = build_j1939_id(pgn=PGN_DM2, sa=0x00, priority=6)
+    dm2_msgs = [
+        _msg(float(i), dm2_id, bytes.fromhex("00 FF 6E 00 10 01 FF FF"))
+        for i in range(6)
+    ]
+    dm2_path = _write_can_log(tmp_path / f"tl_cap.{fmt}", dm2_msgs)
+    trunc_tl = analyze_j1939_log(dm2_path, filename=dm2_path.name, max_timeline_events=3)
+    assert trunc_tl["summary"]["truncated"] is True
+    assert len(trunc_tl["timeline"]) == 3
+    assert "Timeline limited to 3" in (trunc_tl["summary"]["truncation_reason"] or "")
+
+    # Optional DBC SPN name lookup (no SAE tables bundled)
+    dbc_text = """VERSION ""
+NS_ :
+\tBA_DEF_
+\tBA_
+\tBA_DEF_DEF_
+BS_:
+BU_: ECU
+BO_ 2566844926 ET1: 8 ECU
+ SG_ EngineCoolantTemp : 0|8@1+ (1,-40) [-40|210] "C" ECU
+BA_DEF_ SG_ "SPN" INT 0 524287;
+BA_DEF_DEF_ "SPN" 0;
+BA_ "SPN" SG_ 2566844926 EngineCoolantTemp 110;
+"""
+    engine = DbcEngine()
+    dbc_id = engine.load_dbc_string(dbc_text, "spn110.dbc", dbc_id="spn110").dbc_id
+    with_dbc = analyze_j1939_log(
+        path,
+        filename=path.name,
+        channel_dbc_ids={"CAN1": [dbc_id]},
+        dbc_engine=engine,
+    )
+    assert with_dbc["faults"][0]["spn"] == 110
+    assert with_dbc["faults"][0]["spn_name"] == "EngineCoolantTemp"
+
+    without_dbc = analyze_j1939_log(path, filename=path.name)
+    assert without_dbc["faults"][0]["spn"] == 110
+    assert without_dbc["faults"][0]["spn_name"] is None
+
+
+def test_j1939_analyze_api_endpoint_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """POST /api/logging/j1939/analyze validates filename, size, and returns diagnostics."""
+    app = create_app(sample_dbc_dir=SAMPLE_DIR, recordings_dir=tmp_path)
+    dm1_id = build_j1939_id(pgn=PGN_DM1, sa=0x00, priority=6)
+    _write_can_log(
+        tmp_path / "api_j1939.asc",
+        [_msg(0.1, dm1_id, bytes.fromhex("04 FF 00 F0 E3 05 FF FF"))],
+    )
+
+    with TestClient(app) as client:
+        resp = client.post("/api/logging/j1939/analyze", json={"filename": "api_j1939.asc"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["summary"]["filename"] == "api_j1939.asc"
+        assert body["summary"]["fault_count"] == 1
+        assert body["faults"][0]["spn"] == 520192
+        assert body["faults"][0]["fmi"] == 3
+
+        # Missing file -> 404
+        missing = client.post("/api/logging/j1939/analyze", json={"filename": "does_not_exist.asc"})
+        assert missing.status_code == 404
+
+        # Path traversal -> 400
+        traversal = client.post("/api/logging/j1939/analyze", json={"filename": "../secret.asc"})
+        assert traversal.status_code == 400
+
+        # Exceeds 512 MiB limit -> 400
+        monkeypatch.setattr(
+            "macvector.logging_io.j1939_diagnostics.MAX_J1939_LOG_FILE_BYTES", 10
+        )
+        too_big = client.post("/api/logging/j1939/analyze", json={"filename": "api_j1939.asc"})
+        assert too_big.status_code == 400
+        assert "512 MiB" in too_big.json()["detail"]

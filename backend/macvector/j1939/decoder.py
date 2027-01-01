@@ -57,6 +57,7 @@ WELL_KNOWN_PGNS: dict[int, str] = {
     59904: "RQST (PGN Request)",
     60928: "ACL (Address Claimed)",
     65226: "DM1 (Active Diagnostic Trouble Codes)",
+    65227: "DM2 (Previously Active Diagnostic Trouble Codes)",
 }
 
 

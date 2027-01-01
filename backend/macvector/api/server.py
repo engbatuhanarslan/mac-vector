@@ -55,6 +55,7 @@ from ..models import (
     ChannelConfig,
     DbcTextUploadRequest,
     DecodedSignalValue,
+    J1939DiagnosticsRequest,
     LoggingCompareRequest,
     LoggingPdfReportRequest,
     LoggingStartRequest,
@@ -696,6 +697,24 @@ def create_app(
                 bucket_count=req.bucket_count,
                 max_frames=req.max_frames,
                 max_anomalies=req.max_anomalies,
+                channel_dbc_ids=channel_dbc_ids,
+                dbc_engine=dbc_snapshot,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/logging/j1939/analyze")
+    async def analyze_j1939_log_endpoint(req: J1939DiagnosticsRequest) -> dict[str, Any]:
+        channel_dbc_ids, dbc_snapshot = coordinator.snapshot_compare_context()
+        try:
+            return await asyncio.to_thread(
+                coordinator.analyze_j1939_log,
+                filename=req.filename,
+                channel=req.channel,
+                max_frames=req.max_frames,
+                max_timeline_events=req.max_timeline_events,
                 channel_dbc_ids=channel_dbc_ids,
                 dbc_engine=dbc_snapshot,
             )

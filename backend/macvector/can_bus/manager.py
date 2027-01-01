@@ -30,6 +30,11 @@ from ..j1939.decoder import J1939TransportReassembler
 from ..logging_io.comparison import compare
 from ..logging_io.pdf_report import generate_pdf_report_from_log
 from ..logging_io.recorder import BusSessionLogger, OfflineLogReplayer
+from ..logging_io.j1939_diagnostics import (
+    DEFAULT_MAX_FRAMES as DEFAULT_J1939_MAX_FRAMES,
+    DEFAULT_MAX_TIMELINE_EVENTS,
+    analyze_j1939_log,
+)
 from ..logging_io.traffic_analysis import (
     DEFAULT_BUCKET_COUNT,
     DEFAULT_MAX_ANOMALIES,
@@ -1466,6 +1471,34 @@ class WorkspaceSessionCoordinator:
             bucket_count=bucket_count,
             max_frames=max_frames,
             max_anomalies=max_anomalies,
+            channel_dbc_ids=active_bindings,
+            dbc_engine=active_dbc,
+        )
+
+    def analyze_j1939_log(
+        self,
+        *,
+        filename: str,
+        channel: str | None = None,
+        max_frames: int = DEFAULT_J1939_MAX_FRAMES,
+        max_timeline_events: int = DEFAULT_MAX_TIMELINE_EVENTS,
+        channel_dbc_ids: dict[str, list[str]] | None = None,
+        dbc_engine: DbcEngine | None = None,
+    ) -> dict[str, Any]:
+        """Passively analyze SAE J1939 control units, DM1/DM2 faults, and timeline."""
+        path = self.logger.resolve_recording_path(filename)
+        active_bindings = (
+            channel_dbc_ids
+            if channel_dbc_ids is not None
+            else {ch_id: list(cfg.dbc_ids) for ch_id, cfg in self.channels.items()}
+        )
+        active_dbc = dbc_engine if dbc_engine is not None else self.dbc_engine
+        return analyze_j1939_log(
+            path,
+            filename=path.name,
+            channel=channel,
+            max_frames=max_frames,
+            max_timeline_events=max_timeline_events,
             channel_dbc_ids=active_bindings,
             dbc_engine=active_dbc,
         )
