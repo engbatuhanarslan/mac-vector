@@ -32,6 +32,8 @@ interface BusConfigPanelProps {
   channels: Record<string, ChannelConfig>;
   status: EngineStatusSnapshot;
   interfaces: HardwareInterfaceInfo[];
+  /** Message of the last hardware scan if it failed. `interfaces` then holds the last good scan. */
+  hardwareScanError?: string | null;
   dbcs: DbcSummary[];
   onSaveChannel: (cfg: ChannelConfig) => Promise<void>;
   onLoadSampleDbc: (sample: 'powertrain_ev' | 'j1939_heavy_duty', bindChannel?: string) => Promise<void>;
@@ -49,6 +51,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
   channels,
   status,
   interfaces,
+  hardwareScanError = null,
   dbcs,
   onSaveChannel,
   onLoadSampleDbc,
@@ -66,7 +69,6 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
   const pendingTargetChannelRef = useRef<string | undefined>(undefined);
 
   const channelList = Object.values(channels);
-  const [scanError, setScanError] = useState(false);
   const [reconnecting, setReconnecting] = useState<string | null>(null);
   const refreshRef = useRef(onRefreshHardware);
   refreshRef.current = onRefreshHardware;
@@ -77,9 +79,8 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
       if (!document.hidden) {
         try {
           await refreshRef.current();
-          if (!cancelled) setScanError(false);
         } catch {
-          if (!cancelled) setScanError(true);
+          // The owner keeps the error in hardwareScanError.
         }
       }
       if (!cancelled) timer = window.setTimeout(scan, 3000);
@@ -454,6 +455,19 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
             </button>
           </div>
 
+          {hardwareScanError && (
+            <div id="hardware-scan-error" role="alert" className="diag-callout diag-callout-error">
+              <strong>Hardware scan failed.</strong>
+              <div>
+                {hardwareScanError}{' '}
+                {interfaces.length > 0
+                  ? 'The adapters shown are from the last successful scan.'
+                  : 'No adapter information is available yet.'}{' '}
+                Channels and DBCs are not affected. The scan repeats automatically.
+              </div>
+            </div>
+          )}
+
           {pcanInfo && (
             <div
               className={`diag-callout ${
@@ -467,7 +481,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <strong className="mono">PEAK PCAN-USB (pcan)</strong>
                 <span className="text-muted-xs" role="status">
-                  {scanError ? 'Scan failed · last known devices shown' : 'Auto-scan every 3 s'}
+                  {hardwareScanError ? 'Scan failed · last known devices shown' : 'Auto-scan every 3 s'}
                 </span>
                 {!!openPcan.length && <span className="badge badge-emerald">Open: {openPcan.join(', ')}</span>}
                 <span className={`badge ${pcanInfo.driver_available ? 'badge-emerald' : 'badge-coral'}`}>
@@ -801,6 +815,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       value={cfg.interface}
                       onChange={(e) => handleInterfaceSwitch(cfg, e.target.value)}
                     >
+                      {!selectedHw && <option value={cfg.interface}>{cfg.interface} [not scanned]</option>}
                       {interfaces.map((hw) => {
                         const detLabel =
                           hw.interface === 'virtual'
@@ -825,7 +840,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       Adapter / Device Channel{' '}
                       {cfg.interface !== 'virtual' && (
                         <span className="mono" style={{ color: isCurrentDetected ? 'var(--accent-emerald)' : 'var(--accent-amber)' }}>
-                          ({st?.status === 'connected' ? 'open' : detectedChannels.length > 0 ? `${detectedChannels.length} detected` : 'none detected'})
+                          ({st?.status === 'connected' ? 'open' : detectedChannels.length > 0 ? `${detectedChannels.length} detected` : selectedHw ? 'none detected' : 'not scanned'})
                         </span>
                       )}
                     </label>
@@ -1162,6 +1177,13 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
               </tr>
             </thead>
             <tbody>
+              {interfaces.length === 0 && (
+                <tr>
+                  <td colSpan={7}>
+                    {hardwareScanError ? 'Unknown, the hardware scan failed.' : 'Scanning for hardware…'}
+                  </td>
+                </tr>
+              )}
               {interfaces.map((hw) => {
                 const isVirtual = hw.interface === 'virtual';
                 const isBridge = hw.interface === 'udp_multicast';

@@ -138,6 +138,7 @@ import {
   updateOverwriteMapBatch,
 } from './utils/streamIngestion';
 import { formatStreamDropNotice } from './utils/hardwareStatusUi';
+import { errorText, loadInitialMetadata, type WorkspaceMetadata } from './utils/initialMetadata';
 
 const CATALOG_LAST_SEEN_REFRESH_INTERVAL_MS = 500;
 const WORKSPACE_AUTOSAVE_DEBOUNCE_MS = 250;
@@ -307,6 +308,8 @@ export const App: React.FC = () => {
   );
   const [channels, setChannels] = useState<Record<string, ChannelConfig>>({});
   const [interfaces, setInterfaces] = useState<HardwareInterfaceInfo[]>([]);
+  /** Message of the last hardware scan if it failed. `interfaces` then holds the last good scan. */
+  const [hardwareScanError, setHardwareScanError] = useState<string | null>(null);
   const [vssMappings, setVssMappings] = useState<DbcVssMapping[]>(
     () => initialAutosave?.vssMappings ?? []
   );
@@ -949,23 +952,20 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const loadInitialMetadata = useCallback(async () => {
-    void loadPlatformCapabilities();
+  const refreshHardware = useCallback(async () => {
     try {
-      const [chRes, hwRes, dbcList] = await Promise.all([
-        api.getChannels(),
-        api.getHardwareInterfaces(),
-        api.listDbcs(),
-      ]);
-      const detailEntries = await Promise.all(
-        dbcList.map(async (d) => [d.dbc_id, await api.getDbcDetail(d.dbc_id)] as const)
-      );
-      const nextDetails: Record<string, DbcDetail> = {};
-      for (const [id, det] of detailEntries) {
-        nextDetails[id] = det;
-      }
+      setInterfaces(await api.getHardwareInterfaces());
+      setHardwareScanError(null);
+    } catch (err) {
+      setHardwareScanError(errorText(err));
+      throw err;
+    }
+  }, []);
+
+  const applyWorkspaceMetadata = useCallback(
+    ({ channels: nextChannels, status: nextStatus, dbcs: nextDbcs, dbcDetails: nextDetails }: WorkspaceMetadata) => {
       const storage = getSafeLocalStorage();
-      const scope = computeDashboardScope(chRes.configs, nextDetails);
+      const scope = computeDashboardScope(nextChannels, nextDetails);
       const pendingDash = pendingAutosaveDashboardRef.current;
       pendingAutosaveDashboardRef.current = null;
       const reconciledDashboard = reconcileAutosavedDashboardForScope({
@@ -978,19 +978,20 @@ export const App: React.FC = () => {
         scopeKey: scope.storageKey,
         layout: reconciledDashboard,
       });
-      setChannels(chRes.configs);
-      setStatus(chRes.status);
-      setInterfaces(hwRes);
-      setDbcs(dbcList);
+      setChannels(nextChannels);
+      setStatus(nextStatus);
+      setDbcs(nextDbcs);
       setDbcDetails(nextDetails);
-    } catch {
-      // Backend still warming up
-    }
-  }, [loadPlatformCapabilities]);
+    },
+    []
+  );
 
   useEffect(() => {
-    loadInitialMetadata();
-  }, [loadInitialMetadata]);
+    void loadPlatformCapabilities();
+    void loadInitialMetadata({ ...api, refreshHardware }, applyWorkspaceMetadata, (message) =>
+      pushActivity('error', `Hardware scan failed: ${message}`)
+    );
+  }, [loadPlatformCapabilities, refreshHardware, applyWorkspaceMetadata, pushActivity]);
 
   // Retry GET /api/health during startup until platform_capabilities arrives.
   useEffect(() => {
@@ -2047,8 +2048,12 @@ export const App: React.FC = () => {
           onToggleMeasurement={handleToggleMeasurement}
           onClearBuffers={handleRequestClearBuffers}
           onRefreshHardware={async () => {
-            setInterfaces(await api.getHardwareInterfaces());
-            pushActivity('info', 'Refreshed hardware interfaces');
+            try {
+              await refreshHardware();
+              pushActivity('info', 'Refreshed hardware interfaces');
+            } catch (err) {
+              pushActivity('error', `Hardware scan failed: ${errorText(err)}`);
+            }
           }}
           graphicsWindowSec={activeGraphicsView.timeWindowSec}
           onChangeGraphicsWindowSec={handleChangeGraphicsTimeWindow}
@@ -2571,9 +2576,8 @@ export const App: React.FC = () => {
               setStatus(result);
               return result;
             }}
-            onRefreshHardware={async () => {
-              setInterfaces(await api.getHardwareInterfaces());
-            }}
+            hardwareScanError={hardwareScanError}
+            onRefreshHardware={refreshHardware}
           />
         )}
         </main>
