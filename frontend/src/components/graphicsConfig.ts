@@ -107,7 +107,7 @@ export const GRAPHICS_THEME_PRESETS: GraphicsThemePreset[] = [
   },
   {
     id: 'vector-light',
-    name: 'Vector Light',
+    name: 'Light',
     canvasBgColor: '#f8fafc',
     gridColor: '#64748b',
     gridOpacity: 0.25,

@@ -63,7 +63,7 @@ def _extract_visible_summary(html_str: str) -> tuple[str, list[str], list[str], 
         ux_Friction_notes.append(
             "UX Friction: Trace filter requires remembering exact numeric J1939 PGNs (e.g., 61444 or 65260); one-click J1939 PGN / TP quick-filter chips next to the filter box would speed up diagnostics."
         )
-    if "CANdb++ Studio" in text and "Load Sample" not in text and "powertrain_ev.dbc" in text:
+    if "DBC Studio" in text and "Load Sample" not in text and "powertrain_ev.dbc" in text:
         if not any("bitcell" in c or "byte" in text.lower() for c in clickables):
             ux_Friction_notes.append(
                 "UX Friction: 8x8 bit matrix cells should clearly expose clickable signal spans in the DOM."
@@ -135,15 +135,15 @@ def _choose_automotive_action(payload: dict[str, Any]) -> dict[str, Any]:
                 "description": "Clicking 'Start Measurement' in the top toolbar to activate the virtual CAN and SAE J1939 buses.",
             }
 
-    # Workflow A: CANdb++ DBC loading & 8x8 bit-layout inspection
+    # Workflow A: DBC loading & 8x8 bit-layout inspection
     if "dbc" in intent or "bit layout" in intent or "candb" in intent:
-        if "CANdb++ Studio — DBC Viewer" not in page_text and "navigating to candb++" not in mem_blob:
-            tab = _find_target(clickables, "candb_studio", "candb", exclude=used_targets)
+        if "DBC Studio — Viewer" not in page_text and "navigating to dbc studio" not in mem_blob:
+            tab = _find_target(clickables, "dbc_studio", "candb", exclude=used_targets)
             if tab:
                 return {
                     "action": "click",
                     "target": tab,
-                    "description": f"Navigating to CANdb++ Studio tab '{tab}' to inspect loaded DBC messages and 8x8 bit layout.",
+                    "description": f"Navigating to DBC Studio tab '{tab}' to inspect loaded DBC messages and 8x8 bit layout.",
                 }
         if "selecting dbc message" not in mem_blob:
             msg_btn = _find_target(clickables, "abs_wheelspeeds", "bms_cellmuxdiag", exclude=used_targets)
@@ -159,7 +159,7 @@ def _choose_automotive_action(payload: dict[str, Any]) -> dict[str, Any]:
                 return {
                     "action": "click",
                     "target": cell_btn,
-                    "description": f"Inspecting signal '{cell_btn}' inside the CANdb++ 8x8 byte/bit matrix.",
+                    "description": f"Inspecting signal '{cell_btn}' inside the DBC 8x8 byte/bit matrix.",
                 }
         if "testing clean .dbc export" not in mem_blob:
             exp_btn = _find_target(clickables, "export_save_dbc", exclude=used_targets)
@@ -167,7 +167,7 @@ def _choose_automotive_action(payload: dict[str, Any]) -> dict[str, Any]:
                 return {
                     "action": "click",
                     "target": exp_btn,
-                    "description": f"Testing clean .dbc export via '{exp_btn}' from CANdb++ Studio.",
+                    "description": f"Testing clean .dbc export via '{exp_btn}' from DBC Studio.",
                 }
         return {"action": "terminate", "description": "Completed DBC inspection, 8x8 bit layout verification, and export."}
 
@@ -292,7 +292,7 @@ def handle_local_automotive_chat(messages: list[dict[str, Any]], json_mode: bool
             f"Senior automotive engineer with {exp} of hands-on vehicle network integration, ECU bring-up, "
             f"and bus diagnostics experience specializing in {bus}.\n"
             f"Tooling Habits:\n"
-            f"Daily power user of Vector CANalyzer, CANoe, and CANdb++ on Windows bench PCs, now evaluating "
+            f"Daily power user of commercial CAN analysis tools on Windows bench PCs, now evaluating "
             f"MacVector natively on an Apple Silicon MacBook Pro for lab and in-vehicle testing.\n"
             f"UX Expectations:\n"
             f"Expects zero-friction keyboard shortcuts, immediate bus load/error visibility, fast J1939 PGN "
@@ -338,7 +338,7 @@ def handle_local_automotive_chat(messages: list[dict[str, Any]], json_mode: bool
         data = json.loads(user_content)
         mems = " ".join(data.get("memories", []))
         insights = [
-            "MacVector provides immediate Bus Load %, FPS, and Error telemetry in the persistent header, matching Vector CANalyzer's situational awareness.",
+            "MacVector provides immediate Bus Load %, FPS, and Error telemetry in the persistent header, matching commercial CAN analyzers' situational awareness.",
         ]
         if "UX Friction:" in mems:
             for line in re.findall(r"UX Friction:[^.\"]+\.", mems):
@@ -352,7 +352,7 @@ def handle_local_automotive_chat(messages: list[dict[str, Any]], json_mode: bool
     if "entering a stage called 'wondering,'" in sys_prompt:
         return json.dumps({
             "thoughts": [
-                "Having native macOS Apple Silicon CAN + J1939 support without spinning up a Windows VM for Vector XL DLLs saves huge bench setup time."
+                "Having native macOS Apple Silicon CAN + J1939 support without spinning up a Windows VM for vendor drivers saves huge bench setup time."
             ]
         })
 
@@ -421,7 +421,7 @@ def handle_local_automotive_chat(messages: list[dict[str, Any]], json_mode: bool
                     "reason": (
                         "Based on my interaction trace, core CAN/J1939 tasks succeeded cleanly, though minor quick-filter/shortcut affordances were noted."
                         if has_friction
-                        else "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+                        else "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
                     ),
                 })
             else:

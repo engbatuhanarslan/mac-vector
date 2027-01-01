@@ -2,7 +2,7 @@
 
 **Trace CAN traffic, decode SAE J1939 messages and plot signals on macOS.** MacVector includes two virtual buses, so you can explore an electric powertrain and a heavy-duty engine without a CAN adapter.
 
-[Run from source](#run-from-source) · [Follow an engine speed signal](#follow-an-engine-speed-signal) · [Analyze a recording](#analyze-a-recording) · [Connect hardware](#connect-hardware) · [Build the desktop app](#build-the-desktop-app) · [Contribute](#contribute)
+[Download](#download) · [Run from source](#run-from-source) · [Follow an engine speed signal](#follow-an-engine-speed-signal) · [Analyze a recording](#analyze-a-recording) · [Connect hardware](#connect-hardware) · [Build the desktop app](#build-the-desktop-app) · [Contribute](#contribute)
 
 ![MacVector in light mode with the CAN trace and live speed plots side by side](docs/screenshots/workspace.png)
 
@@ -15,7 +15,7 @@
 | **Trace Monitor** (⌘1) | Filter, freeze and expand CAN, CAN FD and J1939 frames |
 | **Graphics Plotter** (⌘2) | Plot signals, measure with cursors and compare two recordings |
 | **Split: Trace + Graphics** (⌘3) | Watch frames and plots side by side |
-| **CANdb++ Studio** (⌘4) | View and edit DBC files, and find changing bits that no signal covers |
+| **DBC Studio** (⌘4) | View and edit DBC files, and find changing bits that no signal covers |
 | **Transmit & Logging** (⌘5) | Send messages, record, replay and read UDS traffic in a recording |
 | **Signal Dashboard** (⌘6) | Show live signal values as cards |
 | **Scripts** (⌘7) | Check live statistics and recordings with read-only Python scripts (macOS only) |
@@ -26,6 +26,22 @@
 | **Bus & Hardware Config** | Set up channels, adapters and DBC files |
 
 On Linux and Windows, use Ctrl instead of ⌘. The **+** next to **Trace Monitor** and **Graphics Plotter** adds another view with its own filters or signals.
+
+## Download
+
+Get the package for your computer from the [latest release](https://github.com/engbatuhanarslan/mac-vector/releases/latest). You don't need Python, Node.js or a CAN adapter.
+
+| Computer | Package |
+| --- | --- |
+| Mac with Apple silicon | `MacVector-<version>-arm64.dmg` |
+| Mac with an Intel processor | `MacVector-<version>-x64.dmg` |
+| Windows 10 or newer (x64) | `MacVector-Setup-<version>-x64.exe` |
+| Ubuntu 22.04, Debian 12 or newer (x64) | `MacVector-<version>-amd64.deb` |
+| Other Linux systems (x64) | `MacVector-<version>-x86_64.AppImage` |
+
+**First start on a Mac:** the app is not notarized by Apple, so macOS blocks it the first time. Drag MacVector to **Applications** and open it once. Close the warning, then go to **System Settings → Privacy & Security** and click **Open Anyway** next to the MacVector message.
+
+On Windows, the installer shows an unknown publisher warning because it is not signed. The Windows and Linux packages are new and [have not been tried on real PCs yet](#linux-and-windows-x64), so reports are welcome.
 
 ## Run from source
 
@@ -75,7 +91,7 @@ Open **Trace Monitor** (⌘1), select **PGN 61444 (EEC1)** under **Quick Presets
 
 ### 2. Check how the bytes become rpm
 
-Open **CANdb++ Studio** (⌘4), choose `j1939_heavy_duty.dbc`, select **EEC1** and click an **EngineSpeed** cell. The highlighted rows are bytes 3 and 4, counting from zero.
+Open **DBC Studio** (⌘4), choose `j1939_heavy_duty.dbc`, select **EEC1** and click an **EngineSpeed** cell. The highlighted rows are bytes 3 and 4, counting from zero.
 
 ![The EEC1 bit matrix highlights EngineSpeed at start bit 24, with length 16, Intel byte order and a scale of 0.125](docs/screenshots/dbc-engine-speed.png)
 
@@ -241,7 +257,7 @@ MACVECTOR_ARCH=arm64 ./scripts/build_macos_app.sh
 MACVECTOR_ARCH=x64 ./scripts/build_macos_app.sh
 ```
 
-The script packages the interface, Python engine and sample DBCs under `release/` and checks the app bundle. To update your installed standalone app, replace `/Applications/MacVector.app` with the newly built `MacVector.app` from `release/`. Set `MACVECTOR_DMG=0` to skip the disk image. The [GitHub Actions workflow](https://github.com/engbatuhanarslan/mac-vector/actions/workflows/build-macos.yml) builds both architectures in separate jobs and uploads the disk images as workflow artifacts. The default configuration skips code signing. **MacVector → Check for Updates…** can install an update only in a [signed build](docs/SIGNED_AUTO_UPDATES.md). An unsigned build can only check for a newer release.
+The script packages the interface, Python engine and sample DBCs under `release/` and checks the app bundle. To update your installed standalone app, replace `/Applications/MacVector.app` with the newly built `MacVector.app` from `release/`. Set `MACVECTOR_DMG=0` to skip the disk image. The [GitHub Actions workflow](https://github.com/engbatuhanarslan/mac-vector/actions/workflows/build-macos.yml) builds both architectures in separate jobs and uploads the disk images as workflow artifacts. The default configuration signs the app ad hoc, without an Apple certificate. **MacVector → Check for Updates…** can install an update only in a [signed build](docs/SIGNED_AUTO_UPDATES.md). An unsigned build can only check for a newer release.
 
 To keep the MacVector icon on the disk image file in Finder, open the workflow artifact’s `.dmg.zip` with macOS Archive Utility. Downloading the raw `.dmg` can strip the file icon. The mounted disk and the app retain their icons either way.
 

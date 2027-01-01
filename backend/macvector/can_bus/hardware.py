@@ -1,6 +1,6 @@
 """macOS-compatible python-can hardware & driver discovery.
 
-Explicitly avoids Windows-only Vector XL DLLs and enumerates native macOS
+Explicitly avoids Windows-only vendor DLLs and enumerates native macOS
 and cross-platform python-can backends:
 - virtual (Built-in Virtual CAN + Automotive Traffic Simulator)
 - slcan (Serial / USB-CDC LAWICEL, CANable, Cantact via /dev/cu.* on macOS)

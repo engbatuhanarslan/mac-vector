@@ -599,7 +599,7 @@ BO_ 600 Custom_Cmd: 8 ECU_TX
 
             assert client.post("/api/measurement/start").status_code == 200
 
-            # 1. Mutate the signal scaling/offset in CANdb++ Studio so encoded bytes for TargetSpeed=100 change
+            # 1. Mutate the signal scaling/offset in DBC Studio so encoded bytes for TargetSpeed=100 change
             upd_sig = client.put(
                 f"/api/dbc/{dbc_id}/messages/600/signals/TargetSpeed",
                 json={

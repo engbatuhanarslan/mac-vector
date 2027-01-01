@@ -455,7 +455,7 @@ def create_app(
     async def get_recent_frames(limit: int = 300) -> list[dict[str, Any]]:
         return [f.model_dump() for f in coordinator.get_recent_frames(limit=min(limit, 2000))]
 
-    # ---------------- CANdb++ DBC Endpoints ----------------
+    # ---------------- DBC Endpoints ----------------
 
     @app.get("/api/dbc")
     async def list_dbcs() -> list[dict[str, Any]]:

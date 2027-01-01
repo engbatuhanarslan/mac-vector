@@ -231,7 +231,7 @@ export const TRACE_COLUMN_PRESETS: TraceColumnPreset[] = [
   },
   {
     id: 'vector_overwrite',
-    name: 'Vector Overwrite',
+    name: 'Classic Overwrite',
     description: 'Channel, CAN ID, Cycle Time, Count, and Data first',
     order: [
       'sig',

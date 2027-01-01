@@ -81,7 +81,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <div>
             <h1 className="brand-title">MacVector</h1>
             <span className="brand-subtitle">
-              CAN · CAN FD · SAE J1939 · CANdb++ Studio
+              CAN · CAN FD · SAE J1939 · DBC Studio
             </span>
           </div>
         </div>
@@ -255,9 +255,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             className={`nav-tab ${activeTab === 'candb' ? 'active' : ''}`}
             onClick={() => onSelectTab('candb')}
-            title={`CANdb++ Studio (${formatShortcut('4', status.platform_capabilities, 'text')})`}
+            title={`DBC Studio (${formatShortcut('4', status.platform_capabilities, 'text')})`}
           >
-            CANdb++ Studio <span className="kbd-hint">{formatShortcut('4', status.platform_capabilities)}</span>
+            DBC Studio <span className="kbd-hint">{formatShortcut('4', status.platform_capabilities)}</span>
           </button>
           <button
             id="tab-transmit"

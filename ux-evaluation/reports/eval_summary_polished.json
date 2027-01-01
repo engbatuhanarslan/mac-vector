@@ -8,14 +8,14 @@
   "sessions": [
     {
       "role": "Embedded CAN Firmware Engineer (Dr. Marcus Vance)",
-      "intent": "Open CANdb++ Studio, inspect the loaded powertrain_ev.dbc database, select ABS_WheelSpeeds to inspect its 8x8 Motorola bit layout matrix and signal definitions, and export the .dbc file.",
+      "intent": "Open DBC Studio, inspect the loaded powertrain_ev.dbc database, select ABS_WheelSpeeds to inspect its 8x8 Motorola bit layout matrix and signal definitions, and export the .dbc file.",
       "trace_dir": "uxagent/runs/2026-12-18_23-26-57_83ba",
       "steps_executed": 5,
       "actions": [
-        "{\"action\": \"click\", \"target\": \"candb_studio_4\", \"description\": \"Navigating to CANdb++ Studio tab 'candb_studio_4' to inspect loaded DBC messages and 8x8 bit layout.\"}",
+        "{\"action\": \"click\", \"target\": \"dbc_studio_4\", \"description\": \"Navigating to DBC Studio tab 'dbc_studio_4' to inspect loaded DBC messages and 8x8 bit layout.\"}",
         "{\"action\": \"click\", \"target\": \"abs_wheelspeeds_0x30\", \"description\": \"Selecting DBC message 'abs_wheelspeeds_0x30' to inspect its Motorola 8x8 bit-layout matrix.\"}",
-        "{\"action\": \"click\", \"target\": \"inspect_edit\", \"description\": \"Inspecting signal 'inspect_edit' inside the CANdb++ 8x8 byte/bit matrix.\"}",
-        "{\"action\": \"click\", \"target\": \"export_save_dbc\", \"description\": \"Testing clean .dbc export via 'export_save_dbc' from CANdb++ Studio.\"}",
+        "{\"action\": \"click\", \"target\": \"inspect_edit\", \"description\": \"Inspecting signal 'inspect_edit' inside the DBC 8x8 byte/bit matrix.\"}",
+        "{\"action\": \"click\", \"target\": \"export_save_dbc\", \"description\": \"Testing clean .dbc export via 'export_save_dbc' from DBC Studio.\"}",
         "{\"action\": \"terminate\", \"description\": \"Completed DBC inspection, 8x8 bit layout verification, and export.\"}"
       ],
       "screenshots": [
@@ -36,22 +36,22 @@
           {
             "question_id": "sus_1_frequent_use",
             "value": "5",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "sus_2_complexity",
             "value": "2",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "sus_3_ease_of_use",
             "value": "5",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "sus_4_confidence",
             "value": "5",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "ux_improvement_feedback",
@@ -91,22 +91,22 @@
           {
             "question_id": "sus_1_frequent_use",
             "value": "5",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "sus_2_complexity",
             "value": "2",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "sus_3_ease_of_use",
             "value": "5",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "sus_4_confidence",
             "value": "5",
-            "reason": "Every CAN, J1939 PGN, 8x8 CANdb++, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
+            "reason": "Every CAN, J1939 PGN, 8x8 DBC, oscilloscope delta, and periodic TX workflow was immediately discoverable with one-click presets and shortcut badges."
           },
           {
             "question_id": "ux_improvement_feedback",

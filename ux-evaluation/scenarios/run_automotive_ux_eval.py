@@ -3,7 +3,7 @@
 
 Executes UXAgent's Persona Generator, Universal Web Connector (Playwright + parser.js),
 and Post-Run SUS Questionnaire across three Automotive Engineer Personas performing
-four realistic CAN / CANdb++ / J1939 / Graphics / Periodic Transmit tasks.
+four realistic CAN / DBC / J1939 / Graphics / Periodic Transmit tasks.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ AUTOMOTIVE_SCENARIOS = [
             {"name": "Primary Protocol", "choices": [{"name": "High-Speed CAN 500k & Motorola/Multiplexed DBC Design", "weight": 1}]},
         ],
         "intent": (
-            "Open CANdb++ Studio, inspect the loaded powertrain_ev.dbc database, select ABS_WheelSpeeds "
+            "Open DBC Studio, inspect the loaded powertrain_ev.dbc database, select ABS_WheelSpeeds "
             "to inspect its 8x8 Motorola bit layout matrix and signal definitions, and export the .dbc file."
         ),
     },

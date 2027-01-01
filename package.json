@@ -2,7 +2,7 @@
   "name": "mac-vector",
   "productName": "MacVector",
   "version": "1.0.0",
-  "description": "MacVector: CAN, CAN FD, SAE J1939 & CANdb++ analysis powered by python-can and cantools",
+  "description": "MacVector: CAN, CAN FD, SAE J1939 & DBC analysis powered by python-can and cantools",
   "main": "electron/main.cjs",
   "homepage": "https://github.com/engbatuhanarslan/mac-vector",
   "author": "MacVector Automotive Engineering",
@@ -24,6 +24,7 @@
     "appId": "com.macvector.automotive.analyzer",
     "productName": "MacVector",
     "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "afterPack": "./scripts/adhoc_sign_mac.cjs",
     "artifactBuildCompleted": "./scripts/set_dmg_icon.cjs",
     "directories": {
       "output": "release"
@@ -85,7 +86,7 @@
             "CFBundleTypeRole": "Editor"
           },
           {
-            "CFBundleTypeName": "Vector CAN Trace Log",
+            "CFBundleTypeName": "CAN Trace Log",
             "CFBundleTypeExtensions": ["asc", "blf", "csv"],
             "CFBundleTypeRole": "Viewer"
           }

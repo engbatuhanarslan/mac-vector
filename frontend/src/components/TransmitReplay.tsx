@@ -1615,8 +1615,8 @@ export const TransmitReplay: React.FC<TransmitReplayProps> = ({
                   value={logFormat}
                   onChange={(e) => setLogFormat(e.target.value as 'asc' | 'blf' | 'csv')}
                 >
-                  <option value="asc">.asc — Vector ASCII Log Format</option>
-                  <option value="blf">.blf — Vector Binary Logging Format</option>
+                  <option value="asc">.asc — ASCII Log Format</option>
+                  <option value="blf">.blf — Binary Logging Format</option>
                   <option value="csv">.csv — Comma-Separated Frame Log</option>
                 </select>
               </div>

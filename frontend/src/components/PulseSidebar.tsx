@@ -224,7 +224,7 @@ export const PulseSidebar: React.FC<PulseSidebarProps> = ({
     {
       id: 'candb',
       domId: 'tab-candb',
-      label: 'CANdb++ Studio',
+      label: 'DBC Studio',
       shortcut: kbd('4'),
       icon: <IconDatabase size={15} />,
       badge: dbcCount > 0 ? dbcCount : undefined,

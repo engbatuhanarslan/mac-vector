@@ -404,10 +404,10 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
   };
 
   return (
-    <section className="panel" aria-label="CANdb++ Database Inspector and Bit-Layout Editor">
+    <section className="panel" aria-label="DBC Database Inspector and Bit-Layout Editor">
       <div className="panel-header">
         <div className="panel-title-group">
-          <h2 className="panel-title">CANdb++ Studio — DBC Viewer, 8×8 Bit Matrix & Signal Editor</h2>
+          <h2 className="panel-title">DBC Studio — Viewer, 8×8 Bit Matrix & Signal Editor</h2>
           {currentDbc && (
             <span className="badge badge-teal mono">
               {currentDbc.messages.length} Messages · {currentDbc.nodes.length} ECUs
@@ -662,7 +662,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
           )}
         </aside>
 
-        {/* Center Pane: Vector CANdb++ 8x8 Byte/Bit Matrix + Signals Table */}
+        {/* Center Pane: DBC 8x8 Byte/Bit Matrix + Signals Table */}
         <div className="candb-center">
           {statusMsg && (
             <div
@@ -719,7 +719,7 @@ export const CanDbStudio: React.FC<CanDbStudioProps> = ({
                 <div className="text-xs" style={{ fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
                   Bit-Layout Matrix ({activeMessage.bit_matrix.num_bytes} × 8 Byte/Bit Grid — Click any signal cell to inspect/edit)
                 </div>
-                <table className="bit-matrix-table" aria-label="CANdb++ 8x8 Bit Layout Matrix">
+                <table className="bit-matrix-table" aria-label="DBC 8x8 Bit Layout Matrix">
                   <thead>
                     <tr>
                       <th>Byte</th>

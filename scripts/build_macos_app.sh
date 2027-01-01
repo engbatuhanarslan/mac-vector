@@ -117,6 +117,14 @@ if [ "$HOST_OS" = "Darwin" ] && [ "$SIGNING_ENABLED" = "1" ]; then
   fi
 else
   echo "==> [4/5] Unsigned build mode (skipping Developer ID codesign & notarization)."
+  if [ "$HOST_OS" = "Darwin" ]; then
+    # scripts/adhoc_sign_mac.cjs signs the app ad hoc. Without a valid signature, macOS
+    # calls a downloaded app damaged and offers no way to open it.
+    for app_bundle in release/mac*/MacVector.app; do
+      [ -d "$app_bundle" ] || continue
+      codesign --verify --deep --strict --verbose=2 "$app_bundle"
+    done
+  fi
 fi
 
 echo "==> [5/5] Generating Update Manifests & Verifying MacVector.app Bundle Integrity..."

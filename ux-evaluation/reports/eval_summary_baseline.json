@@ -10,14 +10,14 @@
   "sessions": [
     {
       "role": "Embedded CAN Firmware Engineer (Dr. Marcus Vance)",
-      "intent": "Open CANdb++ Studio, inspect the loaded powertrain_ev.dbc database, select ABS_WheelSpeeds to inspect its 8x8 Motorola bit layout matrix and signal definitions, and export the .dbc file.",
+      "intent": "Open DBC Studio, inspect the loaded powertrain_ev.dbc database, select ABS_WheelSpeeds to inspect its 8x8 Motorola bit layout matrix and signal definitions, and export the .dbc file.",
       "trace_dir": "uxagent/runs/2026-12-18_23-14-54_4a21",
       "steps_executed": 5,
       "actions": [
-        "{\"action\": \"click\", \"target\": \"candb_studio\", \"description\": \"Navigating to CANdb++ Studio tab 'candb_studio' to inspect loaded DBC messages and 8x8 bit layout.\"}",
+        "{\"action\": \"click\", \"target\": \"dbc_studio\", \"description\": \"Navigating to DBC Studio tab 'dbc_studio' to inspect loaded DBC messages and 8x8 bit layout.\"}",
         "{\"action\": \"click\", \"target\": \"abs_wheelspeeds_0x30\", \"description\": \"Selecting DBC message 'abs_wheelspeeds_0x30' to inspect its Motorola 8x8 bit-layout matrix.\"}",
-        "{\"action\": \"click\", \"target\": \"inspect_edit\", \"description\": \"Inspecting signal 'inspect_edit' inside the CANdb++ 8x8 byte/bit matrix.\"}",
-        "{\"action\": \"click\", \"target\": \"export_save_dbc\", \"description\": \"Testing clean .dbc export via 'export_save_dbc' from CANdb++ Studio.\"}",
+        "{\"action\": \"click\", \"target\": \"inspect_edit\", \"description\": \"Inspecting signal 'inspect_edit' inside the DBC 8x8 byte/bit matrix.\"}",
+        "{\"action\": \"click\", \"target\": \"export_save_dbc\", \"description\": \"Testing clean .dbc export via 'export_save_dbc' from DBC Studio.\"}",
         "{\"action\": \"terminate\", \"description\": \"Completed DBC inspection, 8x8 bit layout verification, and export.\"}"
       ],
       "screenshots": [

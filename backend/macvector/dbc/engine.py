@@ -1,10 +1,10 @@
-"""CANdb++ Equivalent DBC Engine powered by cantools.
+"""DBC engine powered by cantools.
 
 Supports:
 - Loading multiple .dbc files from disk or string content
 - Binding one or multiple DBCs to CAN channels
 - Standard 11-bit, Extended 29-bit, CAN FD, and SAE J1939 PGN-based message lookup & SPN decoding
-- Vector CANdb++ 8x8 (and N x 8) bit-layout matrix calculation for Intel (little_endian) & Motorola (big_endian)
+- DBC 8x8 (and N x 8) bit-layout matrix calculation for Intel (little_endian) & Motorola (big_endian)
 - Inspecting & editing Nodes, Messages, Signals, Value Tables (Enums), Attributes, Comments, and Multiplexing
 - Multiplex-aware bit-overlap validation and clean .dbc export via cantools
 """
@@ -59,7 +59,7 @@ def compute_signal_bits(start_bit: int, length: int, byte_order: str, max_bytes:
 
 
 def build_bit_matrix(message: Message) -> dict[str, Any]:
-    """Build a Vector CANdb++ N x 8 byte/bit matrix representation for a message."""
+    """Build a DBC N x 8 byte/bit matrix representation for a message."""
     num_bytes = max(8, message.length)
     # Only render up to 64 bytes in matrix view
     display_bytes = min(num_bytes, 64)
@@ -195,7 +195,7 @@ class LoadedDbc:
 
 
 class DbcEngine:
-    """Manages loaded DBC databases, channel bindings, decoding, encoding, and CANdb++ editing."""
+    """Manages loaded DBC databases, channel bindings, decoding, encoding, and DBC editing."""
 
     def __init__(self) -> None:
         self._databases: OrderedDict[str, LoadedDbc] = OrderedDict()
@@ -401,7 +401,7 @@ class DbcEngine:
         return None
 
     def serialize_database_detail(self, dbc_id: str) -> dict[str, Any]:
-        """Return full Vector CANdb++ schema (Nodes, Messages, Signals, Value Tables, Attributes, Comments, 8x8 Matrices)."""
+        """Return full DBC schema (Nodes, Messages, Signals, Value Tables, Attributes, Comments, 8x8 Matrices)."""
         loaded = self._databases.get(dbc_id)
         if loaded is None:
             raise KeyError(f"Unknown DBC ID: {dbc_id}")

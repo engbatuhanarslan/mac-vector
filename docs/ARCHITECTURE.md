@@ -2,7 +2,7 @@
 
 ## 1. Architectural Overview
 
-**MacVector** is a native macOS automotive bus analysis suite (comparable to **Vector CANalyzer / CANoe + CANdb++**) engineered for **Apple Silicon (`arm64`) and Intel (`x86_64`)** macOS desktops while maintaining zero dependency on Windows-only Vector XL DLLs and 100% compatibility with **`neuhai/UXAgent`**'s Universal Web Connector.
+**MacVector** is a native macOS automotive bus analysis suite (comparable to commercial CAN analysis and database tools) engineered for **Apple Silicon (`arm64`) and Intel (`x86_64`)** macOS desktops while maintaining zero dependency on Windows-only vendor DLLs and 100% compatibility with **`neuhai/UXAgent`**'s Universal Web Connector.
 
 ```mermaid
 flowchart LR
@@ -28,7 +28,7 @@ flowchart LR
         CFG["Bus & Hardware Config Manager"]
         TRC["Virtualized Trace Window (Scroll & Overwrite)"]
         GRP["60 FPS Canvas Graphics Oscilloscope"]
-        CDB["CANdb++ Inspector & 8x8 Bit-Layout Editor"]
+        CDB["DBC Inspector & 8x8 Bit-Layout Editor"]
         TXU["Transmit & Replay Console"]
     end
 
@@ -94,7 +94,7 @@ mac-vector/
 │   ├── vite.config.ts
 │   └── src/
 │       ├── main.tsx
-│       ├── App.tsx                  # Dockable/split + tabbed Vector-style workspace & macOS shortcut dispatcher
+│       ├── App.tsx                  # Dockable/split + tabbed workspace & macOS shortcut dispatcher
 │       ├── types/index.ts           # TypeScript mirror of backend IPC models
 │       ├── api/client.ts            # REST client + high-frequency ring-buffered WebSocket frame consumer
 │       ├── styles/index.css         # Dark-mode automotive instrument design system (Vanilla CSS, zero purple)
@@ -103,7 +103,7 @@ mac-vector/
 │           ├── BusConfigPanel.tsx   # Multi-channel CAN1/CAN2 setup, bitrate/FD, hardware detection, DBC bindings
 │           ├── TraceWindow.tsx      # Virtualized Scroll & Overwrite modes, J1939 PGN/TP view, signal expansion, regex filter
 │           ├── GraphicsWindow.tsx   # 60 FPS Canvas oscilloscope, multi-Y-axis, pan/zoom, Cursor A/B Δt & ΔY, PNG/CSV export
-│           ├── CanDbStudio.tsx      # CANdb++ equivalent: Nodes/Messages/Signals/Enums/Attributes + 8x8 Bit Matrix + Editor
+│           ├── CanDbStudio.tsx      # DBC database: Nodes/Messages/Signals/Enums/Attributes + 8x8 Bit Matrix + Editor
 │           ├── TxMessageList.tsx    # Messages to send: select, start, stop, edit in place (start rules in utils/txBatch.ts)
 │           └── TransmitReplay.tsx   # Message editor (DBC signals or raw data) + .asc/.blf/.csv Recorder & Offline Replay
 ├── electron/
@@ -129,7 +129,7 @@ mac-vector/
 ## 3. Technology Stack Rationale
 
 1. **Python 3.12 Backend (`python-can` + `cantools` + `FastAPI` + `uvicorn`):**
-   - Native support for macOS CAN adapters (`pcan`, `slcan`, `gs_usb`, `canalystii`, `socketcan`/`udp_multicast`, `virtual`) without Windows Vector XL DLLs.
+   - Native support for macOS CAN adapters (`pcan`, `slcan`, `gs_usb`, `canalystii`, `socketcan`/`udp_multicast`, `virtual`) without Windows-only vendor DLLs.
    - `cantools` handles industry-standard `.dbc` parsing, Intel/Motorola endianness, signed/float scaling, multiplexed signals, value tables, and `.dbc` serialization.
    - `python-can`'s `ASCWriter`/`ASCReader`, `BLFWriter`/`BLFReader`, and `CSVWriter` provide genuine Vector-compatible `.asc` and `.blf` binary logging out of the box.
 2. **Vite + React + TypeScript + Vanilla CSS Frontend:**
@@ -168,7 +168,7 @@ Sending on a physical interface also needs a `confirmation_token`. Without a mat
 | `GET` | `/api/dbc` | List loaded `.dbc` databases and summary counts (nodes, messages, signals) |
 | `POST` | `/api/dbc/upload` | Upload/load a `.dbc` file (multipart or raw text + filename) and optionally bind to a channel |
 | `POST` | `/api/dbc/load-sample` | Load bundled `powertrain_ev.dbc` or `j1939_heavy_duty.dbc` |
-| `GET` | `/api/dbc/{dbc_id}` | Full CANdb++ schema: nodes, messages, signals, value tables, attributes, comments, 8x8 bit matrix |
+| `GET` | `/api/dbc/{dbc_id}` | Full DBC schema: nodes, messages, signals, value tables, attributes, comments, 8x8 bit matrix |
 | `PUT` | `/api/dbc/{dbc_id}/messages/{frame_id}/signals/{signal_name}` | Edit signal definition (start bit, length, byte order, signed/float, scale, offset, min/max, unit, mux, comment) with overlap validation |
 | `POST` | `/api/dbc/{dbc_id}/messages/{frame_id}/signals` | Add a new signal to a DBC message |
 | `GET` | `/api/dbc/{dbc_id}/export` | Export modified `.dbc` file text cleanly |

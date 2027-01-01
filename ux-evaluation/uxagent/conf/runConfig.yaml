@@ -15,13 +15,13 @@ demographics:
       - { name: "14 years", weight: 1 }
   - name: "Primary Protocol"
     choices:
-      - { name: "High-Speed CAN 500k & CANdb++ DBC Design", weight: 1 }
+      - { name: "High-Speed CAN 500k & DBC Design", weight: 1 }
       - { name: "SAE J1939 250k PGN & Multi-Packet BAM/RTS-CTS TP", weight: 1 }
       - { name: "EV Powertrain Calibration, Oscilloscope Plotting & Cyclic TX", weight: 1 }
 
 general_intent: >-
   Evaluate MacVector on macOS by starting virtual CAN & SAE J1939 traffic, inspecting DBC bit
-  layouts in CANdb++, filtering J1939 PGNs in Overwrite mode, measuring dual-signal deltas in
+  layouts in DBC, filtering J1939 PGNs in Overwrite mode, measuring dual-signal deltas in
   Graphics, and transmitting a periodic CAN message.
 
 example_persona: |
@@ -29,7 +29,7 @@ example_persona: |
   Background:
     10 years developing ECU CAN/CAN-FD communication stacks and maintaining vehicle .dbc files.
   Tooling Habits:
-    Power user of Vector CANalyzer and CANdb++ looking for a native Apple Silicon macOS replacement.
+    Power user of commercial CAN analysis tools looking for a native Apple Silicon macOS replacement.
   UX Expectations:
     Demands clear 8x8 Intel/Motorola bit-layout visualization, fast J1939 PGN filtering, and responsive 60 FPS signal plotting.
 
@@ -50,7 +50,7 @@ questionnaire:
       options: ["1", "2", "3", "4", "5"]
     - id: sus_3_ease_of_use
       type: multiple_choice
-      prompt: "Switching between Trace Overwrite mode, Graphics cursor delta measurement, CANdb++ 8x8 matrix, and Periodic Transmit felt intuitive. (1 = Strongly disagree, 5 = Strongly agree)"
+      prompt: "Switching between Trace Overwrite mode, Graphics cursor delta measurement, DBC 8x8 matrix, and Periodic Transmit felt intuitive. (1 = Strongly disagree, 5 = Strongly agree)"
       options: ["1", "2", "3", "4", "5"]
     - id: sus_4_confidence
       type: multiple_choice

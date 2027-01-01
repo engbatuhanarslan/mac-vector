@@ -54,7 +54,7 @@ Configure these repository secrets in **GitHub → Settings → Secrets and vari
 | `APPLE_TEAM_ID` | 10-character Apple Developer Team ID. |
 
 ### Unsigned Fallback Behavior (Normal CI / PRs)
-- When `CSC_LINK` or `CSC_KEY_PASSWORD` is absent (e.g., standard `feature/**`, `main`, or PR runs), `scripts/build_macos_app.sh` automatically sets `CSC_IDENTITY_AUTO_DISCOVERY=false` and `-c.mac.identity=null`.
+- When `CSC_LINK` or `CSC_KEY_PASSWORD` is absent (e.g., standard `feature/**`, `main`, or PR runs), `scripts/build_macos_app.sh` automatically sets `CSC_IDENTITY_AUTO_DISCOVERY=false` and `-c.mac.identity=null`. `scripts/adhoc_sign_mac.cjs` then signs the app ad hoc, because macOS reports a downloaded app without a valid signature as damaged.
 - Both `macos-15` (`arm64`) and `macos-15-intel` (`x64`) CI jobs remain green without secrets and still produce `.app`, `.dmg`, `.zip`, `latest-mac-<arch>.yml`, and `SHA512SUMS-<arch>.txt` artifacts.
 
 ---

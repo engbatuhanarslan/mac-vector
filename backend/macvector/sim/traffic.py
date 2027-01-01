@@ -1,7 +1,7 @@
 """Built-in Automotive CAN + SAE J1939 + Transport Protocol Traffic Simulator.
 
 Generates realistic, physics-correlated CAN traffic over python-can `virtual` buses
-so the entire MacVector suite (Trace, Overwrite, Graphics oscilloscope, CANdb++,
+so the entire MacVector suite (Trace, Overwrite, Graphics oscilloscope, DBC,
 J1939 PGN & BAM/RTS-CTS multi-packet Transport Protocol) can be tested and
 demonstrated out-of-the-box without physical CAN hardware.
 """

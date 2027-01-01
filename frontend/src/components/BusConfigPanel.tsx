@@ -606,7 +606,7 @@ export const BusConfigPanel: React.FC<BusConfigPanelProps> = ({
                       type="button"
                       className="btn btn-xs"
                       onClick={() => onInspectDbc(dbc.dbc_id)}
-                      title={`Inspect ${dbc.filename} in CANdb++ Studio`}
+                      title={`Inspect ${dbc.filename} in DBC Studio`}
                     >
                       Inspect
                     </button>

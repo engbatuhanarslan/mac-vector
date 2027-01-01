@@ -472,7 +472,7 @@ function buildAppMenu() {
           accelerator: 'CmdOrCtrl+3',
           click: () => sendCmd('tab:split_trace_graphics'),
         },
-        { label: 'CANdb++ Studio', accelerator: 'CmdOrCtrl+4', click: () => sendCmd('tab:candb') },
+        { label: 'DBC Studio', accelerator: 'CmdOrCtrl+4', click: () => sendCmd('tab:candb') },
         { label: 'Transmit & Logging', accelerator: 'CmdOrCtrl+5', click: () => sendCmd('tab:transmit') },
         { label: 'Recording Review', accelerator: 'CmdOrCtrl+9', click: () => sendCmd('tab:recording_review') },
         { label: 'Bus & Hardware Config', click: () => sendCmd('tab:bus_config') },
@@ -564,7 +564,7 @@ async function createWindow() {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#0e1116',
-    title: 'MacVector — Automotive CAN, CANdb++ & SAE J1939 Analyzer',
+    title: 'MacVector — Automotive CAN, DBC & SAE J1939 Analyzer',
     icon: windowIcon(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

@@ -326,7 +326,7 @@ fn has_frame_layout(line: &str) -> bool {
     }
     let (a, b) = (next(), next());
     if !direction(a) {
-        // CANoe 7 order: ID, direction, BRS, ESI, marker.
+        // Alternative field order: ID, direction, BRS, ESI, marker.
         return id(a)
             && direction(b)
             && bit(next())

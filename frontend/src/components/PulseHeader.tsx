@@ -36,7 +36,7 @@ const VIEW_META: Record<WorkspaceTab, { title: string; subtitle: string }> = {
     subtitle: 'Customizable live numeric signal cards with status & source identity',
   },
   candb: {
-    title: 'CANdb++ Studio',
+    title: 'DBC Studio',
     subtitle: 'DBC database viewer, 8×8 bit matrix & signal editor',
   },
   vss: {

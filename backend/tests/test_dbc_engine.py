@@ -1,4 +1,4 @@
-"""Unit tests for CANdb++ DBC engine, 8x8 bit matrix Intel/Motorola layout, editing, and export."""
+"""Unit tests for DBC engine, 8x8 bit matrix Intel/Motorola layout, editing, and export."""
 
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ def test_signal_edit_overlap_validation_and_export() -> None:
             minimum=-540.0,
             maximum=540.0,
             unit="deg",
-            comment="Added in CANdb++ test",
+            comment="Added in DBC test",
         ),
     )
     msg_256 = next(m for m in detail["messages"] if m["frame_id"] == 0x100)

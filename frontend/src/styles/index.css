@@ -2708,7 +2708,7 @@ body,
   transform: scale(1.12);
 }
 
-/* CANdb++ Studio 3-Column Layout */
+/* DBC Studio 3-Column Layout */
 .candb-layout {
   display: grid;
   grid-template-columns: 240px 1fr 310px;
@@ -2743,7 +2743,7 @@ body,
   background: var(--bg-panel-header);
 }
 
-/* Vector CANdb++ 8x8 Byte/Bit Matrix Grid */
+/* DBC 8x8 Byte/Bit Matrix Grid */
 .bit-matrix-table {
   width: 100%;
   border-collapse: collapse;
@@ -2783,7 +2783,7 @@ body,
   outline-offset: -2px;
 }
 
-/* CANdb++ Observed RX Signal Discovery */
+/* DBC Observed RX Signal Discovery */
 .candb-discovery-card {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
