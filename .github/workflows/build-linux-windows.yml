@@ -153,24 +153,23 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          . ./scripts/windows/installer_checks.ps1
           $setup = (Get-Item release/*.exe).FullName
           $app = "$env:RUNNER_TEMP\MacVector-installed"
           # The crash fixed by fix_nsis_first_install.cjs hit about one in three first installs.
           foreach ($round in 1..10) {
-            $install = Start-Process $setup -ArgumentList '/S', '/currentuser', "/D=$app" -Wait -PassThru
-            if ($install.ExitCode -ne 0) { throw "Installer failed in round ${round}: $($install.ExitCode)" }
-            $uninstall = Start-Process "$app\Uninstall MacVector.exe" -ArgumentList '/S', '/currentuser', "_?=$app" -Wait -PassThru
-            if ($uninstall.ExitCode -ne 0 -or (Test-Path "$app\MacVector.exe")) { throw "Uninstall failed in round $round" }
+            Install-MacVector $setup $app
+            Uninstall-MacVector $app
             Write-Host "ok: first install and uninstall, round $round"
           }
-          $install = Start-Process $setup -ArgumentList '/S', '/currentuser', "/D=$app" -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          Test-UninstallWithHeldFile $setup $app
+          Install-MacVector $setup $app
           python scripts/check_app_start.py "$app\MacVector.exe"
           if ($LASTEXITCODE -ne 0) { throw 'The installed app did not start and quit cleanly' }
           node scripts/check_app_ui.mjs ui-check "$app\MacVector.exe"
           if ($LASTEXITCODE -ne 0) { throw 'The window of the installed app failed its check' }
-          $uninstall = Start-Process "$app\Uninstall MacVector.exe" -ArgumentList '/S', '/currentuser', "_?=$app" -Wait -PassThru
-          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$app\MacVector.exe")) { throw 'Uninstall failed' }
+          Uninstall-AsUser $app
+          Write-Host 'ok: the command from Installed apps removes MacVector'
 
       - name: Upload the window screenshots
         if: ${{ !cancelled() }}

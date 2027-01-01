@@ -144,7 +144,8 @@
       "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "differentialPackage": false
+      "differentialPackage": false,
+      "include": "scripts/windows/installer.nsh"
     }
   },
   "devDependencies": {
