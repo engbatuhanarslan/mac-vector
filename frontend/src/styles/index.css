@@ -3227,6 +3227,11 @@ body,
   grid-template-columns: var(--sidebar-collapsed-width) minmax(0, 1fr) 0px;
 }
 
+/* An open sidebar is fixed and leaves the grid, so the workspace must not move into its column. */
+.pulse-shell.is-compact-viewport > .pulse-center {
+  grid-column: 2;
+}
+
 .pulse-shell.is-compact-viewport.sidebar-overlay-open .pulse-sidebar {
   position: fixed;
   top: 0;
