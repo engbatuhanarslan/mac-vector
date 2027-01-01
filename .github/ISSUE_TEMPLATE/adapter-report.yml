@@ -1,0 +1,49 @@
+name: Adapter report
+description: Tell us how MacVector works with your CAN adapter
+title: "Adapter: "
+labels: [help wanted]
+body:
+  - type: input
+    id: adapter
+    attributes:
+      label: Adapter model and firmware
+      placeholder: CANable 2.0, candleLight firmware
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Interface in MacVector
+      options: [pcan, gs_usb, canalystii, slcan, socketcan, Other]
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system, processor and driver version
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MacVector version or commit
+    validations:
+      required: true
+  - type: input
+    id: bitrate
+    attributes:
+      label: Bitrate, and data bitrate for CAN FD
+  - type: checkboxes
+    id: worked
+    attributes:
+      label: What worked?
+      options:
+        - label: The adapter was detected
+        - label: The channel opened
+        - label: Frames were received
+        - label: Frames were sent (on a test bench)
+        - label: Reconnecting after unplugging
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes and error messages

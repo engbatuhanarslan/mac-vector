@@ -2,7 +2,7 @@
 
 **Trace CAN traffic, decode SAE J1939 messages and plot signals on macOS.** MacVector includes two virtual buses, so you can explore an electric powertrain and a heavy-duty engine without a CAN adapter.
 
-[Run from source](#run-from-source) · [Follow an engine speed signal](#follow-an-engine-speed-signal) · [Analyze a recording](#analyze-a-recording) · [Connect hardware](#connect-hardware) · [Build the desktop app](#build-the-desktop-app)
+[Run from source](#run-from-source) · [Follow an engine speed signal](#follow-an-engine-speed-signal) · [Analyze a recording](#analyze-a-recording) · [Connect hardware](#connect-hardware) · [Build the desktop app](#build-the-desktop-app) · [Contribute](#contribute)
 
 ![MacVector in light mode with the CAN trace and live speed plots side by side](docs/screenshots/workspace.png)
 
@@ -309,6 +309,12 @@ uv run python ../result_viewer.py
 The [UXAgent integration](https://github.com/neuhai/uxagent) writes run data to `ux-evaluation/uxagent/runs/` and the HTML viewer to `ux-evaluation/reports/uxagent_result_viewer.html`.
 
 </details>
+
+## Contribute
+
+Bug reports, adapter tests and pull requests are welcome. Real-hardware reports for `gs_usb`, CANalyst-II, PCAN FD, Linux and Windows help the most. Start with the [contribution guide](CONTRIBUTING.md) or [open an issue](https://github.com/engbatuhanarslan/mac-vector/issues/new/choose).
+
+If MacVector is useful to you, a star helps other CAN engineers find it.
 
 ## License
 

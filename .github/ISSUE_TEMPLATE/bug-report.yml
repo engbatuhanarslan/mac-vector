@@ -1,0 +1,40 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Remove VINs, serial numbers and confidential DBC data before you attach a file.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Trace Monitor
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and processor
+      placeholder: macOS 15, Apple silicon
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MacVector version or commit
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Data source
+      placeholder: Simulator, a recording (format) or an adapter (model)
