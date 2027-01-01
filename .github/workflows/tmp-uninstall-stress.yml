@@ -6,17 +6,11 @@ permissions:
   contents: read
   actions: read
 jobs:
-  race:
+  compare:
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4, 5, 6, 7, 8]
-        mode: [delay, deletable]
-        exclude:
-          - { mode: deletable, copy: 5 }
-          - { mode: deletable, copy: 6 }
-          - { mode: deletable, copy: 7 }
-          - { mode: deletable, copy: 8 }
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -24,8 +18,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: MacVector-windows-x64
-          path: package
+          path: package/old
           run-id: 53068238781
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: MacVector-windows-x64
+          path: package/new
+          run-id: 53070904110
+          github-token: ${{ github.token }}
       - shell: pwsh
-        run: ./scripts/tmp_stress.ps1 -Setup (Get-Item package/*.exe).FullName -Mode ${{ matrix.mode }} -Rounds ${{ matrix.mode == 'delay' && 20 || 8 }}
+        run: ./scripts/tmp_stress.ps1 -Setup $PWD/package -Rounds 12

@@ -24,25 +24,21 @@ public static class Probe {
 '@
 $find = [Delegate]::CreateDelegate([Func[string, string[]]], [FileHolders].GetMethod('Find'))
 $base = "$env:RUNNER_TEMP\MacVector-stress"
-$failed = 0
+$packages = [ordered]@{ old = (Get-Item "$Setup/old/*.exe").FullName; new = (Get-Item "$Setup/new/*.exe").FullName }
+$failed = @{ old = 0; new = 0 }
 foreach ($round in 1..$Rounds) {
-  $app = "$base-$round"
-  Install-MacVector $Setup $app
-  if ($Mode -eq 'deletable') {
-    $hits = [Probe]::Run("$app\MacVector.exe", 2500, $find)
-    "ok round $round"; $hits | ForEach-Object { "probe round ${round}: $_" }
+  $delay = Get-Random -Minimum 330 -Maximum 560
+  foreach ($name in $packages.Keys) {
+    $app = "$base-$name-$round"
+    Install-MacVector $packages[$name] $app
+    Start-Sleep -Milliseconds $delay
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process "$app\$UninstallerName" -ArgumentList '/S', '/currentuser', "_?=$app" -Wait -PassThru
-  } else {
-    $delay = Get-Random -Maximum 700; Start-Sleep -Milliseconds $delay
-    $p = Start-Process "$app\$UninstallerName" -ArgumentList '/S', '/currentuser', "_?=$app" -Wait -PassThru
+    $ms = $clock.ElapsedMilliseconds
     $left = Get-LeftFile $app -InPlace
-    if ($p.ExitCode -ne 0 -or $left.Count) { $failed++; "FAILED round $round delay=$delay"; Get-UninstallReport $app $p.ExitCode $left; Start-Sleep 1; "  1 s later: $($left.Count) files, error $([Probe]::CanDelete($left[0].FullName))" }
-    else { "ok round $round delay=$delay" }
+    if ($p.ExitCode -ne 0 -or $left.Count) { $failed[$name]++; "FAILED $name round $round delay=$delay $ms ms"; Get-UninstallReport $app $p.ExitCode $left }
+    else { "ok $name round $round delay=$delay $ms ms" }
+    Remove-Item $app -Recurse -Force -ErrorAction SilentlyContinue
   }
-  Remove-Item $app -Recurse -Force -ErrorAction SilentlyContinue
 }
-"SUMMARY mode=$Mode rounds=$Rounds failed=$failed"
-if ($Mode -eq 'deletable') {
-  $app = "$base-mapped"; Install-MacVector $Setup $app; Start-Sleep 2
-  foreach ($flag in 0x2, 0x20, 0x22) { $h = [Probe]::LoadLibraryExW("$app\MacVector.exe", 0, $flag); "MAPPED flag=$flag loaded=$($h -ne 0) delete error=$([Probe]::CanDelete("$app\MacVector.exe"))"; [void][Probe]::FreeLibrary($h) }
-}
+"SUMMARY rounds=$Rounds old failed=$($failed.old) new failed=$($failed.new)"
