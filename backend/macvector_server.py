@@ -21,6 +21,7 @@ import uvicorn
 
 from macvector.api.guard import TOKEN_ENV, is_loopback_host
 from macvector.api.server import create_app
+from macvector.api.ws_shutdown import quit_safe_ws_protocol
 
 
 def _bundle_root() -> Path:
@@ -80,6 +81,7 @@ def main() -> None:
         port=args.port,
         log_level="info",
         proxy_headers=False,
+        ws=quit_safe_ws_protocol(),
         # Outside macOS the desktop app waits for the engine and then ends it. An open request
         # must not use up that time, because the recording is finished after the requests.
         timeout_graceful_shutdown=None if sys.platform == "darwin" else 5,
