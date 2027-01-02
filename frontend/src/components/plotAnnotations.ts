@@ -37,8 +37,8 @@ const TAG_H = 17;
 const LANE_HEADER_H = 28;
 /** Height of the row with the A/B handles and the Δt badge. */
 const HANDLE_ROW_H = 26;
-/** The HTML buttons at the right edge of each plot lie above the canvas. */
-const PLOT_BUTTONS_W = 130;
+/** The HTML close button at the right edge of each plot lies above the canvas. */
+const PLOT_BUTTONS_W = 40;
 const MAX_HOVER_ROWS = 10;
 const MAX_LABEL_CHARS = 30;
 
@@ -142,20 +142,58 @@ export function drawDeltaTimeBadge(
   ctx.restore();
 }
 
-/** Signal values next to cursor A and B. The B tag also carries ΔY = B − A. */
+/** Handle of a lone cursor. It shows the time, because there is no second cursor to name it against. */
+export function drawCursorTimeHandle(
+  ctx: CanvasRenderingContext2D,
+  o: {
+    x: number;
+    top: number;
+    text: string;
+    color: string;
+    outline: string | null;
+    padL: number;
+    plotW: number;
+  }
+) {
+  ctx.save();
+  ctx.font = '700 11px "JetBrains Mono", monospace';
+  const w = ctx.measureText(o.text).width + 14;
+  const x = clamp(o.x - w / 2, 4, Math.max(4, o.padL + o.plotW + 8 - w));
+  drawRoundedRect(ctx, x, o.top, w, 18, 4);
+  ctx.fillStyle = o.color;
+  ctx.fill();
+  if (o.outline) {
+    ctx.strokeStyle = o.outline;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#090d14';
+  ctx.textAlign = 'left';
+  ctx.fillText(o.text, x + 7, o.top + 12.5);
+  ctx.restore();
+}
+
+/**
+ * Signal values next to the cursors. The B tag also carries ΔY = B − A.
+ * With one cursor `second` is null.
+ */
 export function drawCursorValueTags(
   ctx: CanvasRenderingContext2D,
   o: {
     lanes: DrawnLane[];
     xA: number;
-    xB: number;
     tA: number;
-    tB: number;
+    second: { x: number; t: number } | null;
     padL: number;
     plotW: number;
     theme: AnnotationTheme;
   }
 ) {
+  const cursors = [
+    { x: o.xA, t: o.tA, isB: false, onLeft: o.second !== null && o.xA <= o.second.x },
+    ...(o.second ? [{ ...o.second, isB: true, onLeft: o.second.x < o.xA }] : []),
+  ];
+  const plotRight = o.padL + o.plotW;
   ctx.save();
   ctx.font = FONT;
   ctx.textAlign = 'left';
@@ -163,17 +201,13 @@ export function drawCursorValueTags(
     const top = lane.y + LANE_HEADER_H;
     const bottom = lane.y + lane.h - 2;
     const capacity = Math.max(0, Math.floor((bottom - top) / TAG_H));
-    for (const id of ['A', 'B'] as const) {
-      const x = id === 'A' ? o.xA : o.xB;
-      const onLeft = id === 'A' ? o.xA <= o.xB : o.xB < o.xA;
+    for (const { x, t, isB, onLeft } of cursors) {
       const tags: Array<{ y: number; text: string; color: string }> = [];
       for (const trace of lane.traces) {
-        const vA = traceValueAt(trace.points, o.tA);
-        const vB = traceValueAt(trace.points, o.tB);
-        const v = id === 'A' ? vA : vB;
+        const v = traceValueAt(trace.points, t);
         if (v === null) continue;
-        const delta =
-          id === 'B' && vA !== null && vB !== null ? `  Δ ${formatSignedReading(vB - vA)}` : '';
+        const vA = isB ? traceValueAt(trace.points, o.tA) : null;
+        const delta = vA !== null ? `  Δ ${formatSignedReading(v - vA)}` : '';
         tags.push({
           y: valueToY(lane, trace, v) - TAG_H / 2,
           text: `${formatReading(v, trace.unit)}${delta}`,
@@ -190,8 +224,13 @@ export function drawCursorValueTags(
         const leftX = x - 9 - w;
         const rightX = x + 9;
         const fitsLeft = leftX >= o.padL;
-        const fitsRight = rightX + w <= o.padL + o.plotW;
-        const tagX = (onLeft && fitsLeft) || !fitsRight ? Math.max(o.padL, leftX) : rightX;
+        const fitsRight = rightX + w <= plotRight;
+        // A tag that moves to the left must not cover the tag of the other cursor.
+        const hitsOther = cursors.some((c) => c.onLeft && !onLeft && leftX < c.x);
+        const tagX =
+          (onLeft && fitsLeft) || (!fitsRight && !hitsOther)
+            ? Math.max(o.padL, leftX)
+            : Math.min(rightX, plotRight - w);
         drawBox(ctx, tagX, y, w, TAG_H - 1, o.theme.background, hexToRgba(tag.color, 0.7));
         ctx.fillStyle = o.theme.text;
         ctx.fillText(tag.text, tagX + 6, y + 12);
@@ -265,9 +304,11 @@ export function drawHoverReadout(
   const hidden = rows.length - shown.length;
   const title = `t = ${o.t.toFixed(3)} s`;
   const offsets =
-    o.tA !== null && o.tB !== null
-      ? `from A ${formatDeltaTime(o.t - o.tA)} · from B ${formatDeltaTime(o.t - o.tB)}`
-      : null;
+    o.tA === null
+      ? null
+      : o.tB === null
+      ? `from cursor ${formatDeltaTime(o.t - o.tA)}`
+      : `from A ${formatDeltaTime(o.t - o.tA)} · from B ${formatDeltaTime(o.t - o.tB)}`;
 
   ctx.font = FONT;
   const width = (s: string) => ctx.measureText(s).width;

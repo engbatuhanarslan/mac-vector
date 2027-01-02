@@ -7,6 +7,8 @@ import { VssSignalTree } from './components/VssSignalTree';
 import { BusConfigPanel } from './components/BusConfigPanel';
 import { CanDbStudio } from './components/CanDbStudio';
 import { ScriptEditorPanel } from './components/ScriptEditorPanel';
+import type { CursorMode } from './utils/cursorMode';
+import type { PlotSize, YRange, YScaleMode } from './utils/plotScale';
 import { createInitialScriptDraft, type ScriptDraftState } from './utils/scriptEditor';
 import {
   captureClearBuffersSnapshot,
@@ -840,16 +842,29 @@ export const App: React.FC = () => {
     [updateActiveGraphicsView]
   );
 
-  const handleChangeGraphicsCursorsEnabled = useCallback(
-    (nextOrUpdater: React.SetStateAction<boolean>) => {
+  const handleChangeGraphicsCursorMode = useCallback(
+    (cursorMode: CursorMode) => {
       updateActiveGraphicsView((view) => ({
         ...view,
-        cursorsEnabled:
-          typeof nextOrUpdater === 'function'
-            ? nextOrUpdater(view.cursorsEnabled)
-            : nextOrUpdater,
+        cursorMode,
+        cursorsEnabled: cursorMode !== 'off',
       }));
     },
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsPlotSize = useCallback(
+    (plotSize: PlotSize) => updateActiveGraphicsView((view) => ({ ...view, plotSize })),
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsYScaleMode = useCallback(
+    (yScaleMode: YScaleMode) => updateActiveGraphicsView((view) => ({ ...view, yScaleMode })),
+    [updateActiveGraphicsView]
+  );
+
+  const handleChangeGraphicsYRange = useCallback(
+    (yRange: YRange | null) => updateActiveGraphicsView((view) => ({ ...view, yRange })),
     [updateActiveGraphicsView]
   );
 
@@ -1494,7 +1509,7 @@ export const App: React.FC = () => {
   );
 
   const handleReorderPlotSignal = useCallback(
-    (key: string, delta: -1 | 1) => {
+    (key: string, delta: number) => {
       setActivePlottedSignals((prev) => {
         const idx = prev.findIndex((s) => s.key === key);
         if (idx < 0) return prev;
@@ -2322,8 +2337,14 @@ export const App: React.FC = () => {
             onChangePaused={handleChangeGraphicsPaused}
             autoScale={activeGraphicsView.autoScale}
             onChangeAutoScale={handleChangeGraphicsAutoScale}
-            cursorsEnabled={activeGraphicsView.cursorsEnabled}
-            onChangeCursorsEnabled={handleChangeGraphicsCursorsEnabled}
+            plotSize={activeGraphicsView.plotSize}
+            onChangePlotSize={handleChangeGraphicsPlotSize}
+            yScaleMode={activeGraphicsView.yScaleMode}
+            onChangeYScaleMode={handleChangeGraphicsYScaleMode}
+            yRange={activeGraphicsView.yRange}
+            onChangeYRange={handleChangeGraphicsYRange}
+            cursorMode={activeGraphicsView.cursorMode}
+            onChangeCursorMode={handleChangeGraphicsCursorMode}
             cursorAPct={activeGraphicsView.cursorAPct}
             onChangeCursorAPct={handleChangeGraphicsCursorA}
             cursorBPct={activeGraphicsView.cursorBPct}
@@ -2412,8 +2433,14 @@ export const App: React.FC = () => {
                 onChangePaused={handleChangeGraphicsPaused}
                 autoScale={activeGraphicsView.autoScale}
                 onChangeAutoScale={handleChangeGraphicsAutoScale}
-                cursorsEnabled={activeGraphicsView.cursorsEnabled}
-                onChangeCursorsEnabled={handleChangeGraphicsCursorsEnabled}
+                plotSize={activeGraphicsView.plotSize}
+                onChangePlotSize={handleChangeGraphicsPlotSize}
+                yScaleMode={activeGraphicsView.yScaleMode}
+                onChangeYScaleMode={handleChangeGraphicsYScaleMode}
+                yRange={activeGraphicsView.yRange}
+                onChangeYRange={handleChangeGraphicsYRange}
+                cursorMode={activeGraphicsView.cursorMode}
+                onChangeCursorMode={handleChangeGraphicsCursorMode}
                 cursorAPct={activeGraphicsView.cursorAPct}
                 onChangeCursorAPct={handleChangeGraphicsCursorA}
                 cursorBPct={activeGraphicsView.cursorBPct}

@@ -111,3 +111,19 @@ MacVector implements the read-only local receiver in `backend/macvector/ets2/rec
   python3 bridge/ets2/verify_bridge.py
   ```
 - **Unverified in game:** Live ETS2 bundle loading, Rosetta 2 execution, signing constraints, and in-game callback delivery remain untested.
+
+## Phase 4.3 ETS2 DBC (#1305)
+
+`sample_dbc/ets2_telemetry.dbc` describes two simulated ETS2 signals with the same IDs, layout, scaling and SPNs as `sample_dbc/j1939_heavy_duty.dbc`. It is not loaded by default, and nothing sends these messages yet.
+
+| Signal | Message | Source | Resolution | Range |
+| --- | --- | --- | --- | --- |
+| `EngineSpeed` (SPN 190) | `EEC1`, `0x0CF00400` | `rpm` | 0.125 rpm | 0 to 8031.875 rpm |
+| `WheelBasedVehicleSpeed` (SPN 84) | `CCVS1`, `0x18FEF100` | `speed_mps * 3.6` | 1/256 km/h (0.00390625) | 0 to 250.996 km/h |
+
+Limits:
+
+- **Reverse speed cannot be represented.** The CCVS1 speed is unsigned. Do not clamp a negative speed, take its absolute value or replace it with 0.
+- **Values outside the range must be refused.** cantools does this with `strict=True`. `DbcEngine.encode_frame` uses `strict=False`: it refuses only values that do not fit in 16 bits. It encodes 251 km/h into the J1939 reserved range and rounds a very small negative speed to 0. Check the range before calling it.
+- **Missing values need separate handling.** `DbcEngine.encode_frame` fills a signal that is left out with its minimum, here 0. Do not call it for a `null` value.
+- How to send reverse and missing values is decided in #1306. The DBC sets no cycle time.

@@ -7,13 +7,9 @@ import type {
 } from '../types';
 import {
   ACTIVE_SIGNAL_WINDOW_SECONDS,
-  filterAndSortCatalogSignals,
-  formatSignalLastSeenAge,
-  groupCatalogSignalsByChannel,
   normalizeActiveWindowSeconds,
   type ActiveCatalogSignal,
 } from '../utils/activeSignalCatalog';
-import { formatShortcut } from '../utils/platformGuidance';
 import {
   computeDerivedSeriesFromBuffers,
   inferDerivedUnit,
@@ -43,7 +39,6 @@ import {
 } from '../utils/signalWatch';
 import {
   adaptGraphicsSettingsForTheme,
-  GRAPHICS_TIME_SPAN_OPTIONS,
   TRACE_COLORS,
   hexToRgba,
   isLightColor,
@@ -52,12 +47,41 @@ import {
   type GraphicsDisplaySettings,
   type PlotLayoutMode,
 } from './graphicsConfig';
+import { AddSignalsPanel } from './AddSignalsPanel';
+import { CursorReadoutPanel } from './CursorReadoutPanel';
 import { GraphicsSettingsPopover } from './GraphicsSettingsPopover';
+import { GraphicsToolbar } from './GraphicsToolbar';
+import { PlotScaleRow } from './PlotScaleRow';
+import { PlottedSignalList } from './PlottedSignalList';
+import './GraphicsWindow.css';
 import { LogComparisonPanel } from './LogComparisonPanel';
 import { UdsLogViewerPanel } from './UdsLogViewerPanel';
 import { RecordingTriggerControl } from './RecordingTriggerControl';
 import { ResizableDock } from './ResizableDock';
 import {
+  formatCursorTime,
+  pressCursor,
+  secondCursorPct,
+  type CursorId,
+  type CursorMode,
+} from '../utils/cursorMode';
+import { listDatabaseSignals } from '../utils/plotPresets';
+import {
+  computeAutoRange,
+  computeLaneLayout,
+  createAxisScaler,
+  hasOwnLimits,
+  LANE_GAP,
+  PAD_TOP,
+  roundRangeOutward,
+  yLabelIndexes,
+  type PlotSize,
+  type Range,
+  type YRange,
+  type YScaleMode,
+} from '../utils/plotScale';
+import {
+  drawCursorTimeHandle,
   drawCursorValueTags,
   drawDeltaTimeBadge,
   drawHoverReadout,
@@ -69,9 +93,6 @@ import {
 import {
   computeIntervalStats,
   firstSampleAtOrAfter,
-  formatDeltaRate,
-  formatReading,
-  formatSignedReading,
   loadMeasurePreferences,
   nearestSampleTime,
   saveMeasurePreferences,
@@ -121,7 +142,7 @@ interface GraphicsWindowProps {
   onChangeColor: (key: string, color: string) => void;
   onToggleVisible: (key: string) => void;
   onChangeYBounds: (key: string, yMin: number | null, yMax: number | null) => void;
-  onReorderSignal?: (key: string, delta: -1 | 1) => void;
+  onReorderSignal?: (key: string, delta: number) => void;
   onSoloSignal?: (key: string) => void;
   onChangePane?: (key: string, pane: number) => void;
   onSeparateSignal?: (key: string, fromOverlay?: boolean) => void;
@@ -134,8 +155,14 @@ interface GraphicsWindowProps {
   onChangePaused?: React.Dispatch<React.SetStateAction<boolean>>;
   autoScale?: boolean;
   onChangeAutoScale?: React.Dispatch<React.SetStateAction<boolean>>;
-  cursorsEnabled?: boolean;
-  onChangeCursorsEnabled?: React.Dispatch<React.SetStateAction<boolean>>;
+  plotSize?: PlotSize;
+  onChangePlotSize?: (size: PlotSize) => void;
+  yScaleMode?: YScaleMode;
+  onChangeYScaleMode?: (mode: YScaleMode) => void;
+  yRange?: YRange | null;
+  onChangeYRange?: (range: YRange | null) => void;
+  cursorMode?: CursorMode;
+  onChangeCursorMode?: (mode: CursorMode) => void;
   cursorAPct?: number;
   onChangeCursorAPct?: React.Dispatch<React.SetStateAction<number>>;
   cursorBPct?: number;
@@ -149,10 +176,6 @@ interface GraphicsWindowProps {
   theme?: 'dark' | 'light';
 }
 
-const PAD_TOP = 26;
-const PAD_BOTTOM = 26;
-const LANE_GAP = 14;
-const MIN_LANE_HEIGHT = 124;
 const SNAP_RADIUS_PX = 12;
 
 function getPlotHorizontalGeometry(width: number, layoutMode: PlotLayoutMode, hasRightAxis = false) {
@@ -169,6 +192,16 @@ function formatAxisValue(v: number): string {
   if (abs >= 1) return v.toFixed(2);
   if (abs === 0) return '0';
   return v.toFixed(3);
+}
+
+/** State that the parent keeps, or this component when the parent passes no change handler. */
+function useOwnedState<T extends string | object | null>(
+  value: T | undefined,
+  onChange: ((next: T) => void) | undefined,
+  fallback: T
+): [T, (next: T) => void] {
+  const [own, setOwn] = useState<T>(value ?? fallback);
+  return onChange ? [value ?? fallback, onChange] : [own, setOwn];
 }
 
 export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
@@ -208,8 +241,14 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   onChangePaused,
   autoScale: controlledAutoScale,
   onChangeAutoScale,
-  cursorsEnabled: controlledCursorsEnabled,
-  onChangeCursorsEnabled,
+  plotSize: controlledPlotSize,
+  onChangePlotSize,
+  yScaleMode: controlledYScaleMode,
+  onChangeYScaleMode,
+  yRange: controlledYRange,
+  onChangeYRange,
+  cursorMode: controlledCursorMode,
+  onChangeCursorMode,
   cursorAPct: controlledCursorAPct,
   onChangeCursorAPct,
   cursorBPct: controlledCursorBPct,
@@ -237,23 +276,30 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const [internalAutoScale, setInternalAutoScale] = useState<boolean>(true);
   const autoScale = controlledAutoScale ?? internalAutoScale;
   const setAutoScale = onChangeAutoScale ?? setInternalAutoScale;
-  const [internalCursorsEnabled, setInternalCursorsEnabled] = useState<boolean>(true);
-  const cursorsEnabled = controlledCursorsEnabled ?? internalCursorsEnabled;
-  const setCursorsEnabled = onChangeCursorsEnabled ?? setInternalCursorsEnabled;
+  const [plotSize, setPlotSize] = useOwnedState<PlotSize>(controlledPlotSize, onChangePlotSize, 'fit');
+  const [yScaleMode, setYScaleMode] = useOwnedState<YScaleMode>(
+    controlledYScaleMode,
+    onChangeYScaleMode,
+    'auto'
+  );
+  const [yRange, setYRange] = useOwnedState<YRange | null>(controlledYRange, onChangeYRange, null);
+  const [cursorMode, setCursorMode] = useOwnedState<CursorMode>(
+    controlledCursorMode,
+    onChangeCursorMode,
+    'off'
+  );
   const [internalCursorAPct, setInternalCursorAPct] = useState<number>(30);
   const cursorAPct = controlledCursorAPct ?? internalCursorAPct;
   const setCursorAPct = onChangeCursorAPct ?? setInternalCursorAPct;
   const [internalCursorBPct, setInternalCursorBPct] = useState<number>(75);
   const cursorBPct = controlledCursorBPct ?? internalCursorBPct;
   const setCursorBPct = onChangeCursorBPct ?? setInternalCursorBPct;
-  const [signalSearch, setSignalSearch] = useState<string>('');
   const [readoutTick, setReadoutTick] = useState<number>(0);
   const [wrapSize, setWrapSize] = useState<{ width: number; height: number }>({
     width: 720,
     height: 360,
   });
 
-  // Feature 12: Signal Browser Enhancements (Favorites, Group by Channel, Last Seen, Adjustable Active Window)
   const [localActiveWindowSec, setLocalActiveWindowSec] = useState<number>(
     ACTIVE_SIGNAL_WINDOW_SECONDS
   );
@@ -262,34 +308,6 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     const normalized = normalizeActiveWindowSeconds(nextSec);
     setLocalActiveWindowSec(normalized);
     onChangeActiveWindowSeconds?.(normalized);
-  };
-
-  const [favoriteKeys, setFavoriteKeys] = useState<Set<string>>(() => {
-    try {
-      if (typeof window === 'undefined') return new Set();
-      const raw = window.localStorage.getItem('macvector.favoriteSignals.v1');
-      if (!raw) return new Set();
-      const arr = JSON.parse(raw);
-      return Array.isArray(arr) ? new Set(arr.filter((x) => typeof x === 'string')) : new Set();
-    } catch {
-      return new Set();
-    }
-  });
-  const [favoritesOnly, setFavoritesOnly] = useState<boolean>(false);
-  const [groupByChannel, setGroupByChannel] = useState<boolean>(false);
-
-  const toggleFavoriteKey = (key: string) => {
-    setFavoriteKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      try {
-        window.localStorage.setItem('macvector.favoriteSignals.v1', JSON.stringify(Array.from(next)));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
   };
 
   // Feature 7: Signal Watch Table state (sample scope + clean reset)
@@ -385,16 +403,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     if (!theme || controlledDisplaySettings) return;
     setInternalSettings((prev) => adaptGraphicsSettingsForTheme(prev, theme));
   }, [theme, controlledDisplaySettings]);
-  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [canvasCursor, setCanvasCursor] = useState<'crosshair' | 'ew-resize' | 'grabbing'>('crosshair');
 
-  const draggingCursorRef = useRef<'A' | 'B' | null>(null);
-  const hoveredCursorRef = useRef<'A' | 'B' | null>(null);
-  const frozenSignalRangesRef = useRef<Map<string, [number, number]>>(new Map());
-  const frozenAxisRangesRef = useRef<{ Y1: [number, number]; Y2: [number, number] }>({
-    Y1: [0, 100],
-    Y2: [0, 100],
-  });
+  const draggingCursorRef = useRef<CursorId | null>(null);
+  const hoveredCursorRef = useRef<CursorId | null>(null);
+  const axisRangeCacheRef = useRef<Map<string, Range>>(new Map());
   const fitOnceTriggerRef = useRef<number>(0);
 
   // Mouse readout. Kept in refs so that moving the mouse repaints the canvas without a React render.
@@ -460,21 +473,6 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // Close settings popover on outside click or Escape
-  useEffect(() => {
-    if (!settingsOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSettingsOpen(false);
-    };
-    const onDocClick = () => setSettingsOpen(false);
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('click', onDocClick);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('click', onDocClick);
-    };
-  }, [settingsOpen]);
-
   const visibleSignals = useMemo(
     () => selectedSignals.filter((s) => s.visible !== false),
     [selectedSignals]
@@ -514,27 +512,6 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     return [];
   }, [settings.layoutMode, visibleSignals]);
 
-  // Distinct pane numbers across all selected signals for the custom pane selector
-  const availablePaneNumbers = useMemo(() => {
-    const nums = new Set<number>([1]);
-    selectedSignals.forEach((s, idx) => {
-      nums.add(s.pane && s.pane >= 1 ? s.pane : idx + 1);
-    });
-    const maxPane = Math.max(...Array.from(nums));
-    const list: number[] = [];
-    for (let i = 1; i <= maxPane; i++) list.push(i);
-    return list;
-  }, [selectedSignals]);
-
-  const paneCounts = useMemo(() => {
-    const counts = new Map<number, number>();
-    selectedSignals.forEach((s, idx) => {
-      const p = s.pane && s.pane >= 1 ? s.pane : idx + 1;
-      counts.set(p, (counts.get(p) ?? 0) + 1);
-    });
-    return counts;
-  }, [selectedSignals]);
-
   const isMultiLaneMode = settings.layoutMode === 'separate' || settings.layoutMode === 'grouped';
   const hasGroupedRightAxis =
     settings.layoutMode === 'grouped' &&
@@ -544,23 +521,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   const canvasLayout = useMemo(() => {
     const containerW = Math.max(300, wrapSize.width);
     const containerH = Math.max(160, wrapSize.height);
-    let targetHeight = containerH;
-
-    if (isMultiLaneMode && plotLanes.length > 0) {
-      const minNeeded =
-        PAD_TOP +
-        PAD_BOTTOM +
-        plotLanes.length * MIN_LANE_HEIGHT +
-        Math.max(0, plotLanes.length - 1) * LANE_GAP;
-      targetHeight = Math.max(containerH, minNeeded);
-    }
-
-    const totalPlotH = Math.max(80, targetHeight - PAD_TOP - PAD_BOTTOM);
-    const n = Math.max(1, plotLanes.length);
-    const laneH = isMultiLaneMode && plotLanes.length > 0
-      ? (totalPlotH - LANE_GAP * (n - 1)) / n
-      : totalPlotH;
-
+    const lanes = computeLaneLayout(isMultiLaneMode ? plotLanes.length : 0, plotSize, containerH);
     const { padL, padR, plotW } = getPlotHorizontalGeometry(
       containerW,
       settings.layoutMode,
@@ -569,14 +530,12 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
     return {
       width: containerW,
-      height: targetHeight,
-      totalPlotH,
-      laneH,
+      ...lanes,
       padL,
       padR,
       plotW,
     };
-  }, [wrapSize, isMultiLaneMode, plotLanes.length, settings.layoutMode, hasGroupedRightAxis]);
+  }, [wrapSize, isMultiLaneMode, plotLanes.length, plotSize, settings.layoutMode, hasGroupedRightAxis]);
 
   const handlePopSignalToSeparatePlot = (sigKey: string) => {
     const wasOverlay = settings.layoutMode === 'overlay';
@@ -588,23 +547,10 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     }
   };
 
-  // Signal Catalog strictly reflects live/replayed decoded numeric signals active within the adjustable active window
-  const catalogSignals = useMemo(
-    () =>
-      filterAndSortCatalogSignals(availableSignals, {
-        searchQuery: signalSearch,
-        favorites: favoriteKeys,
-        favoritesOnly,
-      }),
-    [availableSignals, signalSearch, favoriteKeys, favoritesOnly]
+  const databaseSignals = useMemo(
+    () => listDatabaseSignals(channels, dbcDetails),
+    [channels, dbcDetails]
   );
-
-  const groupedCatalogSignals = useMemo(
-    () => (groupByChannel ? groupCatalogSignalsByChannel(catalogSignals, favoriteKeys) : []),
-    [groupByChannel, catalogSignals, favoriteKeys]
-  );
-
-  const hasSearchFilter = signalSearch.trim().length > 0 || favoritesOnly;
   const hasAnyBoundDbc = useMemo(() => {
     if (!channels || !dbcDetails) return Object.keys(dbcDetails || {}).length > 0;
     return Object.values(channels).some((ch) => ch.enabled && ch.dbc_ids.length > 0);
@@ -621,26 +567,13 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
         map.set(s.key, { key: s.key, unit: s.unit || '' });
       }
     }
-    if (channels && dbcDetails) {
-      for (const ch of Object.values(channels)) {
-        for (const dbcId of ch.dbc_ids || []) {
-          const dbc = dbcDetails[dbcId];
-          if (!dbc) continue;
-          for (const msg of dbc.messages) {
-            for (const sig of msg.signals) {
-              const key = `${ch.id}.${msg.name}.${sig.name}`;
-              if (!map.has(key)) {
-                map.set(key, { key, unit: sig.unit || '' });
-              }
-            }
-          }
-        }
-      }
+    for (const s of databaseSignals) {
+      if (!map.has(s.key)) map.set(s.key, s);
     }
     return Array.from(map.values()).sort((a, b) =>
       a.key.localeCompare(b.key, undefined, { numeric: true })
     );
-  }, [availableSignals, selectedSignals, channels, dbcDetails]);
+  }, [availableSignals, selectedSignals, databaseSignals]);
 
   useEffect(() => {
     if (!mathOpA && mathOperandOptions.length > 0) {
@@ -681,33 +614,6 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   // 60 FPS Canvas Oscilloscope Renderer (Supports Separate Subplots, Custom Panes & Overlay)
   useEffect(() => {
     let rafId = 0;
-
-    const computeSignalsAutoRange = (
-      sigs: PlottedSignalConfig[],
-      tMin: number,
-      tMax: number
-    ): [number, number] | null => {
-      let lo = Infinity;
-      let hi = -Infinity;
-      for (const sig of sigs) {
-        const pts = readPoints(sig.key);
-        for (let i = pts.length - 1; i >= 0; i--) {
-          const p = pts[i];
-          if (p.t < tMin) break;
-          if (p.t <= tMax) {
-            if (p.v < lo) lo = p.v;
-            if (p.v > hi) hi = p.v;
-          }
-        }
-      }
-      if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
-      if (Math.abs(hi - lo) < 1e-4) {
-        const pad = Math.max(1, Math.abs(lo) * 0.1);
-        return [lo - pad, hi + pad];
-      }
-      const margin = (hi - lo) * 0.14;
-      return [lo - margin, hi + margin];
-    };
 
     const drawGridLines = (
       ctx: CanvasRenderingContext2D,
@@ -830,25 +736,18 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       y0: number,
       w: number,
       h: number,
-      tA: number,
-      tB: number,
-      xA: number,
-      xB: number,
+      cursors: ReadonlyArray<{ t: number; x: number }>,
       yMin: number,
       yMax: number,
       bgHex: string
     ) => {
-      if (!pts.length) return;
+      if (!pts.length || cursors.length === 0) return;
       const ySpan = Math.max(1e-6, yMax - yMin);
-      const markers = [
-        { t: tA, x: xA, ring: settings.cursorAColor },
-        { t: tB, x: xB, ring: settings.cursorBColor },
-      ];
       ctx.save();
       ctx.beginPath();
       ctx.rect(x0 - 6, y0 - 6, w + 12, h + 12);
       ctx.clip();
-      for (const m of markers) {
+      for (const m of cursors) {
         const val = traceValueAt(pts, m.t);
         if (val === null) continue;
         const y = y0 + (1 - (val - yMin) / ySpan) * h;
@@ -897,8 +796,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
           ctx.fillRect(0, 0, width, height);
 
           // Determine latest time across plotted signals
-          let maxT = readLatestTime(selectedSignals);
-          if (maxT <= 0) maxT = windowSec;
+          const newestT = readLatestTime(selectedSignals);
+          const maxT = newestT > 0 ? newestT : windowSec;
           const tMax = Math.max(windowSec, maxT) - panOffsetSec;
           const tMin = tMax - windowSec;
 
@@ -907,9 +806,23 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
           const xA = padL + (cursorAPct / 100) * plotW;
           const xB = padL + (cursorBPct / 100) * plotW;
 
-          const drawnLanes: DrawnLane[] = [];
+          const cursors =
+            cursorMode === 'off'
+              ? []
+              : cursorMode === 'one'
+              ? [{ t: tA, x: xA }]
+              : [{ t: tA, x: xA }, { t: tB, x: xB }];
 
-          const forceFitNow = fitOnceTriggerRef.current !== 0;
+          const drawnLanes: DrawnLane[] = [];
+          const axisRange = createAxisScaler({
+            mode: yScaleMode,
+            setRange: yRange,
+            visibleSignals,
+            held: !autoScale,
+            refit: fitOnceTriggerRef.current !== 0,
+            cache: axisRangeCacheRef.current,
+            measure: (sigs) => computeAutoRange(sigs.map((sig) => readPoints(sig.key)), tMin, tMax),
+          });
 
           if (visibleSignals.length === 0) {
             drawGridLines(
@@ -960,33 +873,6 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 settings.gridYDivisions
               );
 
-              const resolveGroupRange = (
-                cacheKey: string,
-                sigs: PlottedSignalConfig[]
-              ): [number, number] => {
-                if (sigs.length === 1) {
-                  const s = sigs[0];
-                  const hasManual =
-                    !autoScale &&
-                    s.yMin !== undefined &&
-                    s.yMin !== null &&
-                    s.yMax !== undefined &&
-                    s.yMax !== null &&
-                    s.yMax > s.yMin;
-                  if (hasManual) {
-                    return [s.yMin as number, s.yMax as number];
-                  }
-                }
-                if (autoScale || forceFitNow || !frozenSignalRangesRef.current.has(cacheKey)) {
-                  const autoR = computeSignalsAutoRange(sigs, tMin, tMax);
-                  if (autoR) {
-                    frozenSignalRangesRef.current.set(cacheKey, autoR);
-                    return autoR;
-                  }
-                }
-                return frozenSignalRangesRef.current.get(cacheKey) ?? [0, 100];
-              };
-
               const y1Sigs = isSingleSig
                 ? lane.signals
                 : lane.signals.filter((s) => s.axis === 'Y1');
@@ -996,19 +882,17 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
               const [y1Min, y1Max] =
                 y1Sigs.length > 0
-                  ? resolveGroupRange(`${lane.id}_Y1`, y1Sigs)
-                  : resolveGroupRange(`${lane.id}_ALL`, lane.signals);
+                  ? axisRange(`${lane.id}_Y1`, y1Sigs)
+                  : axisRange(`${lane.id}_ALL`, lane.signals);
               const [y2Min, y2Max] =
                 y2Sigs.length > 0
-                  ? resolveGroupRange(`${lane.id}_Y2`, y2Sigs)
+                  ? axisRange(`${lane.id}_Y2`, y2Sigs)
                   : [y1Min, y1Max];
 
               // Draw Y-axis labels for this subplot
               ctx.font = '11px "JetBrains Mono", monospace';
               const yDivs = settings.gridYDivisions;
-              const labelStep = yDivs > 8 ? 2 : 1;
-              for (let i = 0; i <= yDivs; i++) {
-                if (i !== 0 && i !== yDivs && i % labelStep !== 0) continue;
+              for (const i of yLabelIndexes(yDivs, laneH)) {
                 const y = laneY + (laneH * i) / yDivs;
                 const yText = i === 0 ? y + 8 : i === yDivs ? y - 2 : y + 3;
 
@@ -1037,8 +921,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                     : [y1Min, y1Max];
                 drawnLane.traces.push({ ...sig, points: pts, yMin, yMax });
                 drawPolyline(ctx, pts, sig.color, padL, laneY, plotW, laneH, tMin, tMax, yMin, yMax);
-                if (cursorsEnabled) {
-                  drawCursorIntersections(
+                drawCursorIntersections(
                     ctx,
                     pts,
                     sig.color,
@@ -1046,15 +929,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                     laneY,
                     plotW,
                     laneH,
-                    tA,
-                    tB,
-                    xA,
-                    xB,
+                    cursors,
                     yMin,
                     yMax,
                     settings.canvasBgColor
                   );
-                }
               }
 
               // Draw top-left subplot header pill(s)
@@ -1073,9 +952,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                   settings.layoutMode === 'grouped' ? `[P${lane.paneNumber}] ` : '';
                 const titleText = `${prefix}${sig.label} · ${latestText}`;
                 const textW = ctx.measureText(titleText).width;
-                const maxAvail = Math.max(80, padL + plotW - 140 - pillX);
+                const maxAvail = Math.max(80, padL + plotW - 44 - pillX);
                 const pillW = Math.min(maxAvail, textW + 24);
-                if (pillX + pillW > padL + plotW - 110 && pillX > padL + 10) break;
+                if (pillX + pillW > padL + plotW - 40 && pillX > padL + 10) break;
 
                 drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 4);
                 ctx.fillStyle = badgeBg;
@@ -1105,21 +984,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             // =================================================================
             // OVERLAY MODE — Shared canvas with Y1 (left) and Y2 (right) axes
             // =================================================================
-            const computeAxisRange = (axis: 'Y1' | 'Y2'): [number, number] => {
-              if (!autoScale && !forceFitNow) {
-                return frozenAxisRangesRef.current[axis];
-              }
-              const axisSigs = visibleSignals.filter((s) => s.axis === axis);
-              const computed = computeSignalsAutoRange(axisSigs, tMin, tMax);
-              if (!computed) {
-                return frozenAxisRangesRef.current[axis];
-              }
-              frozenAxisRangesRef.current[axis] = computed;
-              return computed;
-            };
-
-            const [y1Min, y1Max] = computeAxisRange('Y1');
-            const [y2Min, y2Max] = computeAxisRange('Y2');
+            const onAxis = (axis: 'Y1' | 'Y2') => visibleSignals.filter((s) => s.axis === axis);
+            const [y1Min, y1Max] = axisRange('Y1', onAxis('Y1'));
+            const [y2Min, y2Max] = axisRange('Y2', onAxis('Y2'));
 
             drawGridLines(
               ctx,
@@ -1134,7 +1001,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             ctx.font = '11px "JetBrains Mono", monospace';
             const yDivs = settings.gridYDivisions;
             const hasY2 = visibleSignals.some((s) => s.axis === 'Y2');
-            for (let i = 0; i <= yDivs; i++) {
+            for (const i of yLabelIndexes(yDivs, totalPlotH)) {
               const y = PAD_TOP + (totalPlotH * i) / yDivs;
               const y1Val = y1Max - ((y1Max - y1Min) * i) / yDivs;
               ctx.fillStyle = axisLabelColor;
@@ -1168,8 +1035,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 yMin,
                 yMax
               );
-              if (cursorsEnabled) {
-                drawCursorIntersections(
+              drawCursorIntersections(
                   ctx,
                   pts,
                   sig.color,
@@ -1177,23 +1043,17 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                   PAD_TOP,
                   plotW,
                   totalPlotH,
-                  tA,
-                  tB,
-                  xA,
-                  xB,
+                  cursors,
                   yMin,
                   yMax,
                   settings.canvasBgColor
                 );
-              }
             }
           }
 
           drawnFrameRef.current = { lanes: drawnLanes, tMin };
 
-          if (forceFitNow) {
-            fitOnceTriggerRef.current = 0;
-          }
+          fitOnceTriggerRef.current = 0;
 
           // Shared Bottom Time X-Axis labels
           ctx.font = '11px "JetBrains Mono", monospace';
@@ -1205,7 +1065,13 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             if (i !== 0 && i !== xDivs && i % xLabelStep !== 0) continue;
             const x = padL + (plotW * i) / xDivs;
             const tVal = tMin + ((tMax - tMin) * i) / xDivs;
-            ctx.fillText(`${tVal.toFixed(1)}s`, x, PAD_TOP + totalPlotH + 17);
+            const label = `${tVal.toFixed(1)}s`;
+            if (i === xDivs && width - x < 30) {
+              ctx.textAlign = 'right'; // centred, its end would be cut off
+              ctx.fillText(label, width - 2, PAD_TOP + totalPlotH + 17);
+            } else {
+              ctx.fillText(label, x, PAD_TOP + totalPlotH + 17);
+            }
           }
 
           // =================================================================
@@ -1219,15 +1085,16 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             border: laneBorderColor,
             canvasBg: settings.canvasBgColor,
           };
-          if (cursorsEnabled) {
+          if (cursorMode !== 'off') {
+            const two = cursorMode === 'two';
             const bandLeft = Math.min(xA, xB);
             const bandW = Math.abs(xB - xA);
-            if (bandW > 1) {
+            if (two && bandW > 1) {
               ctx.fillStyle = hexToRgba(settings.cursorAColor, lightBg ? 0.06 : 0.045);
               ctx.fillRect(bandLeft, PAD_TOP, bandW, totalPlotH);
             }
 
-            const drawCursor = (id: 'A' | 'B', x: number, color: string) => {
+            const drawCursor = (id: CursorId, x: number, color: string) => {
               const isActive =
                 draggingCursorRef.current === id || hoveredCursorRef.current === id;
 
@@ -1240,17 +1107,31 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               ctx.lineTo(x, PAD_TOP + totalPlotH);
               ctx.stroke();
               ctx.setLineDash([]);
+              const outline = isActive ? (lightBg ? '#0f172a' : '#ffffff') : null;
+              if (!two) {
+                drawCursorTimeHandle(ctx, {
+                  x,
+                  top: viewTop + 4, // stay visible while stacked plots are scrolled
+                  text: formatCursorTime(tA, paused || newestT <= 0 ? null : newestT),
+                  color,
+                  outline,
+                  padL,
+                  plotW,
+                });
+                ctx.restore();
+                return;
+              }
 
               const handleW = 24;
               const handleH = 18;
               const hx = Math.max(padL - 8, Math.min(padL + plotW - handleW + 8, x - handleW / 2));
-              const hy = viewTop + 4; // stay visible while stacked plots are scrolled
+              const hy = viewTop + 4;
 
               drawRoundedRect(ctx, hx, hy, handleW, handleH, 4);
               ctx.fillStyle = color;
               ctx.fill();
-              if (isActive) {
-                ctx.strokeStyle = lightBg ? '#0f172a' : '#ffffff';
+              if (outline) {
+                ctx.strokeStyle = outline;
                 ctx.lineWidth = 1.5;
                 ctx.stroke();
               }
@@ -1263,27 +1144,28 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             };
 
             drawCursor('A', xA, settings.cursorAColor);
-            drawCursor('B', xB, settings.cursorBColor);
+            if (two) drawCursor('B', xB, settings.cursorBColor);
 
             drawCursorValueTags(ctx, {
               lanes: drawnLanes,
               xA,
-              xB,
               tA,
-              tB,
+              second: two ? { x: xB, t: tB } : null,
               padL,
               plotW,
               theme: annotationTheme,
             });
-            drawDeltaTimeBadge(ctx, {
-              xA,
-              xB,
-              dt: tB - tA,
-              top: viewTop + 4,
-              padL,
-              plotW,
-              theme: annotationTheme,
-            });
+            if (two) {
+              drawDeltaTimeBadge(ctx, {
+                xA,
+                xB,
+                dt: tB - tA,
+                top: viewTop + 4,
+                padL,
+                plotW,
+                theme: annotationTheme,
+              });
+            }
           }
 
           const hover = hoverRef.current;
@@ -1293,8 +1175,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               x: hover.x,
               y: hover.y,
               t: tMin + ((hover.x - padL) / plotW) * windowSec,
-              tA: cursorsEnabled ? tA : null,
-              tB: cursorsEnabled ? tB : null,
+              tA: cursorMode !== 'off' ? tA : null,
+              tB: cursorMode === 'two' ? tB : null,
               plotTop: PAD_TOP,
               plotH: totalPlotH,
               viewTop,
@@ -1334,7 +1216,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     panOffsetSec,
     paused,
     autoScale,
-    cursorsEnabled,
+    yScaleMode,
+    yRange,
+    cursorMode,
     cursorAPct,
     cursorBPct,
     settings,
@@ -1344,13 +1228,12 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
   // Compute semantic cursor delta measurements & current chart window bounds
   const cursorMetrics = useMemo(() => {
     void readoutTick;
-    let maxT = readLatestTime(selectedSignals);
-    if (maxT <= 0) maxT = windowSec;
+    const newestT = readLatestTime(selectedSignals);
+    const maxT = newestT > 0 ? newestT : windowSec;
     const tMax = Math.max(windowSec, maxT) - panOffsetSec;
     const tMin = tMax - windowSec;
     const tA = tMin + (cursorAPct / 100) * windowSec;
     const tB = tMin + (cursorBPct / 100) * windowSec;
-    const dt = tB - tA;
 
     const rows = selectedSignals.map((sig, idx) => {
       const pts = readPoints(sig.key);
@@ -1365,12 +1248,12 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
         valA,
         valB,
         dy,
-        stats: computeIntervalStats(pts, tA, tB),
+        stats: cursorMode === 'two' ? computeIntervalStats(pts, tA, tB) : null,
       };
     });
 
-    return { tMin, tMax, tA, tB, dt, rows };
-  }, [selectedSignals, readPoints, readLatestTime, windowSec, panOffsetSec, cursorAPct, cursorBPct, readoutTick]);
+    return { tMin, tMax, tA, tB, newest: paused || newestT <= 0 ? null : newestT, rows };
+  }, [selectedSignals, readPoints, readLatestTime, windowSec, panOffsetSec, paused, cursorMode, cursorAPct, cursorBPct, readoutTick]);
 
   // Feature 7: Signal Watch Table (current, min, max, mean, units, sample scope, reset)
   const watchRows = useMemo(() => {
@@ -1470,7 +1353,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     [limitStates]
   );
 
-  // Pointer interaction helpers for smooth direct dragging of BOTH Cursor A and Cursor B
+  // Pointer helpers for placing and dragging the cursors
   const computePctFromPointer = (clientX: number, clientY: number, rect: DOMRect) => {
     const { padL, plotW } = getPlotHorizontalGeometry(
       rect.width,
@@ -1502,8 +1385,8 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     repaintPausedRef.current();
   };
 
-  const hitTestCursor = (clientX: number, rect: DOMRect): 'A' | 'B' | null => {
-    if (!cursorsEnabled) return null;
+  const hitTestCursor = (clientX: number, rect: DOMRect): CursorId | null => {
+    if (cursorMode === 'off') return null;
     const { padL, plotW } = getPlotHorizontalGeometry(
       rect.width,
       settings.layoutMode,
@@ -1513,7 +1396,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     const xA = padL + (cursorAPct / 100) * plotW;
     const xB = padL + (cursorBPct / 100) * plotW;
     const dA = Math.abs(localX - xA);
-    const dB = Math.abs(localX - xB);
+    const dB = cursorMode === 'two' ? Math.abs(localX - xB) : Infinity;
     const hitRadius = 15;
     if (Math.min(dA, dB) <= hitRadius) {
       return dA <= dB ? 'A' : 'B';
@@ -1525,21 +1408,20 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     if (e.button !== 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const pct = computePctFromPointer(e.clientX, e.clientY, rect);
-    setCursorsEnabled(true);
-
-    const directHit = hitTestCursor(e.clientX, rect);
-    let target: 'A' | 'B';
-    if (directHit) {
-      target = directHit;
-    } else if (e.shiftKey) {
-      target = 'B';
-    } else {
-      target = Math.abs(pct - cursorAPct) <= Math.abs(pct - cursorBPct) ? 'A' : 'B';
-    }
+    const { mode, target } = pressCursor({
+      mode: cursorMode,
+      shift: e.shiftKey,
+      hit: hitTestCursor(e.clientX, rect),
+      pct,
+      aPct: cursorAPct,
+      bPct: cursorBPct,
+    });
+    if (mode !== cursorMode) setCursorMode(mode);
+    e.currentTarget.focus({ preventScroll: true }); // so that Esc removes the cursors
 
     draggingCursorRef.current = target;
     hoveredCursorRef.current = target;
-    setHover(null); // the A/B tags show the values during a drag
+    setHover(null); // the cursor tags show the values during a drag
     setCanvasCursor('grabbing');
     e.currentTarget.setPointerCapture(e.pointerId);
 
@@ -1588,6 +1470,31 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       setCanvasCursor('crosshair');
     }
   };
+
+  const handleChangeCursorMode = (mode: CursorMode) => {
+    if (mode === 'two' && cursorMode !== 'two') setCursorBPct(secondCursorPct(cursorAPct, cursorBPct));
+    setCursorMode(mode);
+  };
+
+  /** Common range of the samples that are on the chart now, or null without samples. */
+  const measureShownRange = (): YRange | null => {
+    const { tMin } = drawnFrameRef.current;
+    const range = computeAutoRange(
+      visibleSignals.map((sig) => readPoints(sig.key)),
+      tMin,
+      tMin + windowSec
+    );
+    return range && roundRangeOutward(range);
+  };
+
+  const handleChangeYScaleMode = (mode: YScaleMode) => {
+    if (mode === 'range' && !yRange) setYRange(measureShownRange());
+    setYScaleMode(mode);
+  };
+
+  const signalsWithOwnRange = selectedSignals.filter(hasOwnLimits);
+  const clearOwnRanges = () =>
+    signalsWithOwnRange.forEach((sig) => onChangeYBounds(sig.key, null, null));
 
   const handleFitOnce = () => {
     fitOnceTriggerRef.current = Date.now();
@@ -1696,41 +1603,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
     }
   };
 
-  const renderLayoutToggle = (idPrefix: string) => (
-    <div className="segmented-toggle" role="group" aria-label="Plot Layout Mode">
-      <button
-        id={`${idPrefix}-separate`}
-        type="button"
-        className={`segmented-btn ${settings.layoutMode === 'separate' ? 'active' : ''}`}
-        onClick={() => updateSettings({ ...settings, layoutMode: 'separate' })}
-        title="Separate Graphs: display every signal in its own individual plot with an independent Y-axis"
-      >
-        Separate
-      </button>
-      <button
-        id={`${idPrefix}-grouped`}
-        type="button"
-        className={`segmented-btn ${settings.layoutMode === 'grouped' ? 'active' : ''}`}
-        onClick={() => updateSettings({ ...settings, layoutMode: 'grouped' })}
-        title="Custom Panes: assign signals freely to Plot 1, Plot 2, Plot 3… to group or separate specific signals"
-      >
-        Custom Panes
-      </button>
-      <button
-        id={`${idPrefix}-overlay`}
-        type="button"
-        className={`segmented-btn ${settings.layoutMode === 'overlay' ? 'active' : ''}`}
-        onClick={() => updateSettings({ ...settings, layoutMode: 'overlay' })}
-        title="Overlay: combine all signals on a single shared graph with dual Y1/Y2 axes"
-      >
-        Overlay
-      </button>
-    </div>
-  );
-
   return (
     <section className="panel" aria-label="Graphics Real-Time Signal Plotter">
-      <div className="panel-header" style={{ position: 'relative' }}>
+      <div className="panel-header graphics-window-header">
         <div className="panel-title-group">
           <h2 className="panel-title">Graphics Window</h2>
           {viewOptions && viewOptions.length > 1 && onSelectView ? (
@@ -1755,156 +1630,63 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             </span>
           ) : null}
           <span className="badge badge-sky mono panel-count-badge">
-            {visibleSignals.length}/{selectedSignals.length} traces
-          </span>
-          <span className="badge badge-teal">
-            {settings.layoutMode === 'separate'
-              ? `${plotLanes.length} separate plots`
-              : settings.layoutMode === 'grouped'
-              ? `${plotLanes.length} custom panes`
-              : '1 shared overlay'}
+            {visibleSignals.length === selectedSignals.length
+              ? `${selectedSignals.length} signals`
+              : `${visibleSignals.length} of ${selectedSignals.length} signals shown`}
           </span>
         </div>
 
-        <div className="panel-toolbar">
-          {/* Separate / Custom Panes / Overlay Plot Layout Toggle */}
-          {renderLayoutToggle('btn-graphics-layout')}
-
-          <select
-            id="sel-graphics-window-sec"
-            name="graphics_time_window"
-            className="select mono"
-            value={windowSec}
-            onChange={(e) => setWindowSec(Number(e.target.value))}
-            title="Oscilloscope Time Span"
-          >
-            {GRAPHICS_TIME_SPAN_OPTIONS.map((sec) => (
-              <option key={sec} value={sec}>
-                Span: {sec}s
-              </option>
-            ))}
-          </select>
-
-          <button
-            id="btn-graphics-pan-back"
-            type="button"
-            className="btn btn-xs"
-            onClick={() => setPanOffsetSec((p) => p + windowSec * 0.25)}
-            title="Pan Back in Time"
-          >
-            ◀ Pan
-          </button>
-          <button
-            id="btn-graphics-pan-live"
-            type="button"
-            className="btn btn-xs"
-            disabled={panOffsetSec === 0}
-            onClick={() => setPanOffsetSec(0)}
-          >
-            Live Edge
-          </button>
-
-          <button
-            id="btn-graphics-autoscale"
-            type="button"
-            className={`btn btn-xs ${autoScale ? 'btn-active' : ''}`}
-            onClick={() => setAutoScale((p) => !p)}
-            title={
-              autoScale
-                ? 'Auto-Scale Y is active (each separate plot scales independently)'
-                : 'Auto-Scale Y is frozen — use Fit Y or edit per-signal Y bounds'
-            }
-          >
-            Auto-Scale Y
-          </button>
-
-          {!autoScale && (
-            <button
-              id="btn-graphics-fit-y"
-              type="button"
-              className="btn btn-xs"
-              onClick={handleFitOnce}
-              title="Snap-fit Y axes once to current visible signal data"
-            >
-              Fit Y
-            </button>
+        <GraphicsToolbar
+          layoutMode={settings.layoutMode}
+          onChangeLayout={(layoutMode) => updateSettings({ ...settings, layoutMode })}
+          windowSec={windowSec}
+          onChangeWindowSec={setWindowSec}
+          atLiveEdge={panOffsetSec === 0}
+          onPanBack={() => setPanOffsetSec((p) => p + windowSec * 0.25)}
+          onPanLive={() => setPanOffsetSec(0)}
+          plotSize={plotSize}
+          onChangePlotSize={setPlotSize}
+          yScaleMode={yScaleMode}
+          onChangeYScaleMode={handleChangeYScaleMode}
+          scaleHeld={!autoScale}
+          onToggleScaleHeld={() => setAutoScale((p) => !p)}
+          onFitY={handleFitOnce}
+          cursorMode={cursorMode}
+          onChangeCursorMode={handleChangeCursorMode}
+          paused={paused}
+          onTogglePaused={() => setPaused((p) => !p)}
+          hoverValues={measurePrefs.hoverValues}
+          onToggleHoverValues={() => updateMeasurePrefs({ hoverValues: !measurePrefs.hoverValues })}
+          alarmsMuted={alarmsMuted}
+          onToggleAlarmsMuted={handleToggleAlarmsMuted}
+          onExportPng={() => void handleExportPng()}
+          onExportCsv={() => void handleExportCsv()}
+          renderDisplaySettings={(close) => (
+            <GraphicsSettingsPopover
+              settings={settings}
+              selectedSignals={selectedSignals}
+              onChange={updateSettings}
+              onChangeSignalColor={onChangeColor}
+              onClose={close}
+            />
           )}
-
-          <button
-            id="btn-graphics-cursors"
-            type="button"
-            className={`btn btn-xs ${cursorsEnabled ? 'btn-primary' : ''}`}
-            onClick={() => setCursorsEnabled((p) => !p)}
-          >
-            Cursors A/B
-          </button>
-          <button
-            id="btn-graphics-hover-values"
-            type="button"
-            className={`btn btn-xs ${measurePrefs.hoverValues ? 'btn-primary' : ''}`}
-            aria-pressed={measurePrefs.hoverValues}
-            onClick={() => updateMeasurePrefs({ hoverValues: !measurePrefs.hoverValues })}
-            title="Show signal values at the mouse position on the chart"
-          >
-            Hover Values
-          </button>
-
-          <button
-            id="btn-graphics-pause"
-            type="button"
-            className={`btn btn-xs ${paused ? 'btn-active' : ''}`}
-            onClick={() => setPaused((p) => !p)}
-          >
-            {paused ? '▶ Resume' : '⏸ Pause'}
-          </button>
-
-          <div style={{ position: 'relative' }}>
-            <button
-              id="btn-graphics-display-settings"
-              type="button"
-              className={`btn btn-xs ${settingsOpen ? 'btn-primary' : ''}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                setSettingsOpen((o) => !o);
-              }}
-              title="Customize grid density, background & grid colors, and signal colors"
-            >
-              ⚙ Grid & Colors
-            </button>
-
-            {settingsOpen && (
-              <GraphicsSettingsPopover
-                settings={settings}
-                selectedSignals={selectedSignals}
-                onChange={updateSettings}
-                onChangeSignalColor={onChangeColor}
-                onClose={() => setSettingsOpen(false)}
-              />
-            )}
-          </div>
-
-          <button
-            id="btn-graphics-mute-alarms"
-            type="button"
-            className={`btn btn-xs ${alarmsMuted ? 'btn-active' : ''}`}
-            onClick={handleToggleAlarmsMuted}
-            title={
-              alarmsMuted
-                ? 'Audible limit breach warnings are muted — click to unmute'
-                : 'Mute audible signal limit warnings'
-            }
-          >
-            {alarmsMuted ? '🔇 Muted' : '🔔 Sound'}
-          </button>
-
-          <button id="btn-graphics-export-png" type="button" className="btn btn-xs" onClick={() => void handleExportPng()}>
-            PNG
-          </button>
-          <button id="btn-graphics-export-csv" type="button" className="btn btn-xs" onClick={() => void handleExportCsv()}>
-            CSV
-          </button>
-        </div>
+        />
       </div>
+
+      <PlotScaleRow
+        mode={yScaleMode}
+        range={yRange}
+        exceptions={signalsWithOwnRange.map((sig) => sig.label)}
+        onApplyToAll={(range) => {
+          setYRange(range);
+          clearOwnRanges();
+        }}
+        onUseDataRange={() => {
+          const range = measureShownRange();
+          if (range) setYRange(range);
+        }}
+        onClearExceptions={clearOwnRanges}
+      />
 
       {/* Active & Transient Signal Limit Breach Warning Banner (clears automatically upon recovery / transient hold expiry) */}
       {visibleLimitAlerts.length > 0 && (
@@ -1989,584 +1771,34 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
       )}
 
       <div className="graphics-layout">
-        {/* Left Sidebar: Active Plotted Signals Manager + DBC Signal Catalog */}
-        <aside className="signal-picker-sidebar" aria-label="DBC Signal Picker">
-          {/* Active Plotted Signals Section — Manage, Separate, Solo & Reorder */}
-          <div className="active-traces-box">
-            <div className="active-traces-header">
-              <h3 className="section-heading">Active Plots ({selectedSignals.length})</h3>
-              <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-                {settings.layoutMode !== 'separate' && selectedSignals.length > 1 && (
-                  <button
-                    id="btn-graphics-separate-all"
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    onClick={() => updateSettings({ ...settings, layoutMode: 'separate' })}
-                    title="Put every active signal into its own separate plot"
-                  >
-                    Separate All
-                  </button>
-                )}
-                {onClearSignals && selectedSignals.length > 0 && (
-                  <button
-                    id="btn-graphics-clear-signals"
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={onClearSignals}
-                    title="Remove all plotted signals"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {renderLayoutToggle('btn-sidebar-layout')}
-
-            {selectedSignals.length === 0 ? (
-              <div className="text-muted-xs" style={{ padding: '6px 2px' }}>
-                No active signals. Pick signals below or click <strong>+ Plot</strong> in Trace SIG.
-              </div>
-            ) : (
-              <div className="active-traces-list">
-                {selectedSignals.map((sig, idx) => {
-                  const isVisible = sig.visible !== false;
-                  const isSolo = soloActiveKey === sig.key;
-                  const resolvedPane = sig.pane && sig.pane >= 1 ? sig.pane : idx + 1;
-                  const sharesPaneInGrouped =
-                    settings.layoutMode === 'grouped' && (paneCounts.get(resolvedPane) ?? 0) > 1;
-                  const rowMetric = cursorMetrics.rows[idx];
-                  const liveText =
-                    rowMetric && rowMetric.latestVal !== null
-                      ? `${rowMetric.latestVal.toFixed(2)}${sig.unit ? ` ${sig.unit}` : ''}`
-                      : 'waiting…';
-
-                  return (
-                    <div
-                      key={sig.key}
-                      className="active-trace-card"
-                      style={{
-                        borderColor: hexToRgba(sig.color, 0.5),
-                        opacity: isVisible ? 1 : 0.55,
-                      }}
-                    >
-                      <div className="active-trace-top">
-                        <input
-                          type="color"
-                          className="color-swatch-input compact"
-                          value={sig.color}
-                          title={`Change trace color for ${sig.label}`}
-                          onChange={(e) => onChangeColor(sig.key, e.target.value)}
-                        />
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div
-                            className="mono text-xs"
-                            style={{
-                              fontWeight: 700,
-                              color: sig.color,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                            title={sig.key}
-                          >
-                            {sig.label}
-                          </div>
-                          <div className="mono text-muted-xs">{liveText}</div>
-                        </div>
-                        <button
-                          id={`btn-remove-plot-${idx}`}
-                          type="button"
-                          className="btn btn-xs trace-icon-btn"
-                          onClick={() => onToggleSignal(sig.key, sig.unit)}
-                          title={`Remove ${sig.label} from plot`}
-                        >
-                          ✕
-                        </button>
-                      </div>
-
-                      <div className="active-trace-controls">
-                        {settings.layoutMode === 'separate' && (
-                          <span className="badge mono" title="Dedicated independent subplot">
-                            Plot #{idx + 1}
-                          </span>
-                        )}
-
-                        {settings.layoutMode === 'grouped' && (
-                          <>
-                            <select
-                              aria-label={`Select plot pane for ${sig.label}`}
-                              className="select select-xs mono"
-                              style={{ padding: '1px 4px', height: '22px' }}
-                              value={resolvedPane}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (val === 'NEW') {
-                                  handlePopSignalToSeparatePlot(sig.key);
-                                } else if (onChangePane) {
-                                  onChangePane(sig.key, Number(val));
-                                }
-                              }}
-                            >
-                              {availablePaneNumbers.map((pNum) => (
-                                <option key={pNum} value={pNum}>
-                                  Plot {pNum}
-                                </option>
-                              ))}
-                              <option value="NEW">+ New Plot</option>
-                            </select>
-                            {sharesPaneInGrouped && (
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-primary"
-                                onClick={() => handlePopSignalToSeparatePlot(sig.key)}
-                                title="Separate this signal into its own new plot pane"
-                              >
-                                Separate
-                              </button>
-                            )}
-                          </>
-                        )}
-
-                        {settings.layoutMode === 'overlay' && (
-                          <>
-                            <select
-                              id={`sel-axis-${sig.key}`}
-                              aria-label={`Axis for ${sig.label}`}
-                              className="select select-xs mono"
-                              style={{ padding: '1px 4px', height: '22px' }}
-                              value={sig.axis}
-                              onChange={(e) =>
-                                onChangeAxis(sig.key, e.target.value as 'Y1' | 'Y2')
-                              }
-                            >
-                              <option value="Y1">Y1</option>
-                              <option value="Y2">Y2</option>
-                            </select>
-                            {selectedSignals.length > 1 && (
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-primary"
-                                onClick={() => handlePopSignalToSeparatePlot(sig.key)}
-                                title="Pop this signal out into its own separate plot"
-                              >
-                                Separate
-                              </button>
-                            )}
-                          </>
-                        )}
-
-                        <div style={{ display: 'inline-flex', gap: '3px', marginLeft: 'auto' }}>
-                          {onSoloSignal && selectedSignals.length > 1 && (
-                            <button
-                              type="button"
-                              className={`btn btn-xs ${isSolo ? 'btn-active' : ''}`}
-                              onClick={() => onSoloSignal(sig.key)}
-                              title={
-                                isSolo
-                                  ? 'Show all plotted signals again'
-                                  : `Solo: show only ${sig.label}`
-                              }
-                            >
-                              Solo
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            onClick={() => onToggleVisible(sig.key)}
-                            title={isVisible ? 'Hide trace temporarily' : 'Show trace'}
-                          >
-                            {isVisible ? 'Hide' : 'Show'}
-                          </button>
-                          {onReorderSignal && selectedSignals.length > 1 && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-xs trace-icon-btn"
-                                disabled={idx === 0}
-                                onClick={() => onReorderSignal(sig.key, -1)}
-                                title="Move plot up"
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-xs trace-icon-btn"
-                                disabled={idx === selectedSignals.length - 1}
-                                onClick={() => onReorderSignal(sig.key, 1)}
-                                title="Move plot down"
-                              >
-                                ↓
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      {!autoScale && isMultiLaneMode && (
-                        <div className="signal-manual-bounds">
-                          <span className="text-muted-xs">Y:</span>
-                          <input
-                            type="number"
-                            className="input mono"
-                            style={{ width: '58px', padding: '2px 5px' }}
-                            placeholder="Min"
-                            value={sig.yMin ?? ''}
-                            onChange={(e) => {
-                              const v = e.target.value === '' ? null : Number(e.target.value);
-                              onChangeYBounds(
-                                sig.key,
-                                Number.isFinite(v) ? v : null,
-                                sig.yMax ?? null
-                              );
-                            }}
-                          />
-                          <span className="text-muted-xs">to</span>
-                          <input
-                            type="number"
-                            className="input mono"
-                            style={{ width: '58px', padding: '2px 5px' }}
-                            placeholder="Max"
-                            value={sig.yMax ?? ''}
-                            onChange={(e) => {
-                              const v = e.target.value === '' ? null : Number(e.target.value);
-                              onChangeYBounds(
-                                sig.key,
-                                sig.yMin ?? null,
-                                Number.isFinite(v) ? v : null
-                              );
-                            }}
-                          />
-                          {(sig.yMin != null || sig.yMax != null) && (
-                            <button
-                              type="button"
-                              className="btn btn-xs"
-                              onClick={() => onChangeYBounds(sig.key, null, null)}
-                              title="Clear manual Y bounds"
-                            >
-                              ×
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <h3 className="section-heading">Quick Multi-Signal Presets</h3>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
-            <button
-              id="btn-plot-preset-ev"
-              type="button"
-              className="btn btn-xs"
-              onClick={() => {
-                if (!selectedSignals.some((s) => s.key === 'CAN1.Inverter_Status.MotorRPM')) {
-                  onToggleSignal('CAN1.Inverter_Status.MotorRPM', 'rpm');
-                }
-                if (!selectedSignals.some((s) => s.key === 'CAN1.VCU_DriveCommand.TorqueRequestNm')) {
-                  onToggleSignal('CAN1.VCU_DriveCommand.TorqueRequestNm', 'Nm');
-                }
-              }}
-              title="Plot EV MotorRPM and TorqueRequestNm"
-            >
-              Preset: EV RPM + Torque
-            </button>
-            <button
-              id="btn-plot-preset-j1939"
-              type="button"
-              className="btn btn-xs"
-              onClick={() => {
-                if (!selectedSignals.some((s) => s.key === 'CAN2.EEC1.EngineSpeed')) {
-                  onToggleSignal('CAN2.EEC1.EngineSpeed', 'rpm');
-                }
-                if (!selectedSignals.some((s) => s.key === 'CAN2.CCVS1.WheelBasedVehicleSpeed')) {
-                  onToggleSignal('CAN2.CCVS1.WheelBasedVehicleSpeed', 'km/h');
-                }
-              }}
-              title="Plot J1939 EngineSpeed and WheelBasedVehicleSpeed"
-            >
-              Preset: J1939 RPM + Speed
-            </button>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginTop: '2px', flexWrap: 'wrap' }}>
-            <h3 className="section-heading" id="graphics-signal-catalog-heading">
-              Signal Catalog ({hasSearchFilter ? `${catalogSignals.length}/${availableSignals.length}` : availableSignals.length})
-            </h3>
-            <span
-              className={`badge ${availableSignals.length > 0 ? 'badge-emerald' : ''}`}
-              title={`Shows decoded numeric signals sampled on the bus or replay stream within the last ${effectiveActiveWindowSec} seconds`}
-            >
-              Active · {effectiveActiveWindowSec}s window
-            </span>
-          </div>
-
-          {/* Signal Browser Enhancements: Adjustable Active Time (default 5s), Favorites Filter & Group by Channel */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '4px',
-              flexWrap: 'wrap',
-            }}
-          >
-            <label
-              htmlFor="inp-active-window-sec"
-              className="text-muted-xs"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-              title="Adjustable active signal retention window in seconds (default 5s)"
-            >
-              Active window:
-              <input
-                id="inp-active-window-sec"
-                type="number"
-                min={1}
-                max={120}
-                step={1}
-                className="input input-xs mono"
-                style={{ width: '52px', padding: '1px 5px', height: '21px' }}
-                value={effectiveActiveWindowSec}
-                onChange={(e) => handleActiveWindowInput(Number(e.target.value))}
-              />
-              <span>s</span>
-            </label>
-
-            <div style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
-              <button
-                id="btn-catalog-favorites-only"
-                type="button"
-                className={`btn btn-xs ${favoritesOnly ? 'btn-active' : ''}`}
-                onClick={() => setFavoritesOnly((f) => !f)}
-                title="Filter catalog to starred favorite signals"
-              >
-                ★ Favs{favoriteKeys.size > 0 ? ` (${favoriteKeys.size})` : ''}
-              </button>
-              <button
-                id="btn-catalog-group-channel"
-                type="button"
-                className={`btn btn-xs ${groupByChannel ? 'btn-primary' : ''}`}
-                onClick={() => setGroupByChannel((g) => !g)}
-                title="Group active signals by CAN channel"
-              >
-                By Ch
-              </button>
-            </div>
-          </div>
-
-          <div className="text-muted-xs" style={{ marginTop: '-2px' }}>
-            Only decoded numeric signals seen in the last {effectiveActiveWindowSec}s appear here.
-          </div>
-          <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-            <input
-              id="inp-graphics-signal-search"
-              name="graphics_signal_search"
-              title="Search active bus signals by signal, message, or channel"
-              type="text"
-              className="input"
-              style={{ flex: 1 }}
-              placeholder="Search active signals (name, msg, ch)..."
-              value={signalSearch}
-              onChange={(e) => setSignalSearch(e.target.value)}
-            />
-            {hasSearchFilter && (
-              <button
-                id="btn-graphics-clear-signal-search"
-                type="button"
-                className="btn btn-xs"
-                onClick={() => {
-                  setSignalSearch('');
-                  setFavoritesOnly(false);
-                }}
-                title="Clear signal catalog search and favorites filter"
-              >
-                ×
-              </button>
-            )}
-          </div>
-
-          <div
-            id="graphics-signal-catalog-list"
-            style={{ display: 'flex', flexDirection: 'column', gap: '5px', overflow: 'auto', flex: 1 }}
-          >
-            {availableSignals.length === 0 ? (
-              <div
-                id="graphics-catalog-empty-state"
-                className="empty-state-box"
-                style={{ padding: '12px 10px', textAlign: 'left', lineHeight: 1.45 }}
-              >
-                <div style={{ fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                  No active signals in the last {effectiveActiveWindowSec}s
-                </div>
-                {!wsConnected ? (
-                  <div className="text-muted-xs">
-                    Live stream disconnected. Waiting to reconnect to MacVector engine…
-                  </div>
-                ) : status && !status.running && !status.replaying ? (
-                  <div className="text-muted-xs">
-                    Measurement is stopped. Press{' '}
-                    <strong className="mono">
-                      Start Measurement ({formatShortcut('R', status?.platform_capabilities)})
-                    </strong>{' '}
-                    or run an
-                    offline replay to discover live signals on the bus.
-                  </div>
-                ) : !hasAnyBoundDbc ? (
-                  <div className="text-muted-xs">
-                    No DBC database is bound to an enabled channel. Load and bind a <code className="mono">.dbc</code>{' '}
-                    in <strong>Bus &amp; Hardware Config</strong> so incoming frames decode into signals.
-                  </div>
-                ) : (
-                  <div className="text-muted-xs">
-                    Listening for decoded numeric CAN / J1939 signals on connected channels. Signals appear
-                    automatically on arrival and expire after {effectiveActiveWindowSec}s of inactivity (existing
-                    plots above stay intact).
-                  </div>
-                )}
-              </div>
-            ) : catalogSignals.length === 0 ? (
-              <div
-                id="graphics-catalog-no-match-state"
-                className="empty-state-box"
-                style={{ padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'center' }}
-              >
-                <div className="text-muted-xs">
-                  {favoritesOnly && !signalSearch.trim() ? (
-                    <>No starred favorite signals active in the last {effectiveActiveWindowSec}s.</>
-                  ) : (
-                    <>
-                      No active signals match <strong className="mono">&ldquo;{signalSearch.trim()}&rdquo;</strong> ({availableSignals.length}{' '}
-                      active in last {effectiveActiveWindowSec}s).
-                    </>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  onClick={() => {
-                    setSignalSearch('');
-                    setFavoritesOnly(false);
-                  }}
-                >
-                  Clear Filter
-                </button>
-              </div>
-            ) : (
-              (() => {
-                const nowMono = typeof performance !== 'undefined' ? performance.now() : 0;
-                const renderCatalogRow = (item: ActiveCatalogSignal) => {
-                  const active = selectedSignals.find((s) => s.key === item.key);
-                  const isFav = favoriteKeys.has(item.key);
-                  const seenLabel =
-                    typeof item.lastSeenMonoMs === 'number'
-                      ? formatSignalLastSeenAge(item.lastSeenMonoMs, nowMono)
-                      : null;
-
-                  return (
-                    <div
-                      key={item.key}
-                      draggable
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData('text/plain', JSON.stringify({ key: item.key, unit: item.unit }));
-                      }}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '5px',
-                        padding: '5px 7px',
-                        borderRadius: 'var(--radius-xs)',
-                        background: active ? 'var(--bg-row-selected)' : 'var(--bg-panel)',
-                        border: `1px solid ${active ? hexToRgba(active.color, 0.45) : 'var(--border-subtle)'}`,
-                      }}
-                    >
-                      <button
-                        id={`btn-fav-${item.channel}-${item.message}-${item.signal}`}
-                        type="button"
-                        className="btn btn-xs trace-icon-btn"
-                        style={{
-                          padding: '1px 4px',
-                          color: isFav ? 'var(--accent-amber)' : 'var(--text-muted)',
-                          borderColor: 'transparent',
-                          background: 'transparent',
-                        }}
-                        onClick={() => toggleFavoriteKey(item.key)}
-                        title={isFav ? `Unstar ${item.key}` : `Star ${item.key} as favorite`}
-                      >
-                        {isFav ? '★' : '☆'}
-                      </button>
-
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div
-                          className="mono text-sm"
-                          style={{
-                            fontWeight: 600,
-                            color: active ? active.color : 'var(--text-primary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {item.signal} {item.unit ? `(${item.unit})` : ''}
-                        </div>
-                        <div className="text-muted-xs" style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                          <span>
-                            {item.channel} · {item.message}
-                          </span>
-                          {seenLabel && (
-                            <span className="mono" style={{ color: 'var(--accent-teal)' }}>
-                              seen {seenLabel}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      <button
-                        id={`btn-toggle-plot-${item.channel}-${item.message}-${item.signal}`}
-                        type="button"
-                        className={`btn btn-xs ${active ? 'btn-primary' : ''}`}
-                        onClick={() => onToggleSignal(item.key, item.unit)}
-                      >
-                        {active ? 'Plotted' : '+ Plot'}
-                      </button>
-                    </div>
-                  );
-                };
-
-                if (groupByChannel) {
-                  return groupedCatalogSignals.map((group) => (
-                    <div
-                      key={group.channel}
-                      style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}
-                    >
-                      <div
-                        className="mono text-xs"
-                        style={{
-                          padding: '3px 6px',
-                          background: 'var(--bg-panel-header)',
-                          borderRadius: 'var(--radius-xs)',
-                          color: 'var(--accent-sky)',
-                          fontWeight: 700,
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                        }}
-                      >
-                        <span>{group.channel}</span>
-                        <span>{group.signals.length}</span>
-                      </div>
-                      {group.signals.map(renderCatalogRow)}
-                    </div>
-                  ));
-                }
-
-                return catalogSignals.map(renderCatalogRow);
-              })()
-            )}
-          </div>
+        <aside className="signal-picker-sidebar" aria-label="Signals on the chart">
+          <PlottedSignalList
+            signals={selectedSignals}
+            latestValues={cursorMetrics.rows.map((row) => row.latestVal)}
+            layoutMode={settings.layoutMode}
+            soloKey={soloActiveKey}
+            onToggleSignal={onToggleSignal}
+            onChangeColor={onChangeColor}
+            onToggleVisible={onToggleVisible}
+            onChangeAxis={onChangeAxis}
+            onChangeYBounds={onChangeYBounds}
+            onChangePane={onChangePane}
+            onMoveToOwnPlot={handlePopSignalToSeparatePlot}
+            onReorderSignal={onReorderSignal}
+            onSoloSignal={onSoloSignal}
+            onClearSignals={onClearSignals}
+          />
+          <AddSignalsPanel
+            availableSignals={availableSignals}
+            databaseSignals={databaseSignals}
+            plottedSignals={selectedSignals}
+            onToggleSignal={onToggleSignal}
+            activeWindowSec={effectiveActiveWindowSec}
+            onChangeActiveWindowSec={handleActiveWindowInput}
+            hasBoundDatabase={hasAnyBoundDbc}
+            status={status}
+            wsConnected={wsConnected}
+          />
         </aside>
 
         {/* Right Stage: 60 FPS Multi-Subplot / Overlay Canvas + Direct Subplot Controls + Cursor Table */}
@@ -2614,6 +1846,11 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
             >
               <canvas
                 ref={canvasRef}
+                tabIndex={0}
+                aria-label="Signal chart. Click to place a cursor. Escape removes it."
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setCursorMode('off');
+                }}
                 onPointerDown={handleCanvasPointerDown}
                 onPointerMove={handleCanvasPointerMove}
                 onPointerUp={handleCanvasPointerUp}
@@ -2628,120 +1865,42 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                 }}
               />
 
-              {/* Direct On-Graph Action Bar for Each Separated Subplot */}
               {isMultiLaneMode &&
                 plotLanes.map((lane, laneIdx) => {
-                  const laneY = PAD_TOP + laneIdx * (canvasLayout.laneH + LANE_GAP);
-                  const primarySig = lane.signals[0];
-                  const sigIdxInSelected = selectedSignals.findIndex(
-                    (s) => s.key === primarySig.key
-                  );
-                  const isSolo = soloActiveKey === primarySig.key && lane.signals.length === 1;
-
+                  if (lane.signals.length !== 1) return null;
+                  const sig = lane.signals[0];
                   return (
                     <div
                       key={lane.id}
                       className="subplot-floating-actions"
                       style={{
-                        top: `${laneY + 5}px`,
+                        top: `${PAD_TOP + laneIdx * (canvasLayout.laneH + LANE_GAP) + 5}px`,
                         right: `${canvasLayout.padR + 7}px`,
                       }}
-                      onPointerDown={(e) => e.stopPropagation()}
                     >
-                      {lane.signals.length > 1 && (
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-primary subplot-action-btn"
-                          onClick={() => updateSettings({ ...settings, layoutMode: 'separate' })}
-                          title="Split these signals into individual separate plots"
-                        >
-                          Separate
-                        </button>
-                      )}
-                      {lane.signals.length === 1 && onSoloSignal && selectedSignals.length > 1 && (
-                        <button
-                          type="button"
-                          className={`btn btn-xs subplot-action-btn ${isSolo ? 'btn-active' : ''}`}
-                          onClick={() => onSoloSignal(primarySig.key)}
-                          title={
-                            isSolo
-                              ? 'Restore all plotted signals'
-                              : `Solo: view only ${primarySig.label}`
-                          }
-                        >
-                          {isSolo ? 'All' : 'Solo'}
-                        </button>
-                      )}
-                      {lane.signals.length === 1 &&
-                        onReorderSignal &&
-                        selectedSignals.length > 1 && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-xs subplot-action-btn"
-                              disabled={sigIdxInSelected <= 0}
-                              onClick={() => onReorderSignal(primarySig.key, -1)}
-                              title="Move subplot up"
-                            >
-                              ↑
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-xs subplot-action-btn"
-                              disabled={sigIdxInSelected >= selectedSignals.length - 1}
-                              onClick={() => onReorderSignal(primarySig.key, 1)}
-                              title="Move subplot down"
-                            >
-                              ↓
-                            </button>
-                          </>
-                        )}
-                      {lane.signals.length === 1 && (
-                        <button
-                          type="button"
-                          className="btn btn-xs subplot-action-btn"
-                          onClick={() => onToggleSignal(primarySig.key, primarySig.unit)}
-                          title={`Close ${primarySig.label} subplot`}
-                        >
-                          ✕
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="btn btn-xs subplot-action-btn"
+                        onClick={() => onToggleSignal(sig.key, sig.unit)}
+                        aria-label={`Remove ${sig.label} from the chart`}
+                        title="Remove from the chart"
+                      >
+                        ✕
+                      </button>
                     </div>
                   );
                 })}
-
-              {/* Quick Separate Button directly on Overlay Canvas when >1 signals are combined */}
-              {settings.layoutMode === 'overlay' && visibleSignals.length > 1 && (
-                <div
-                  className="subplot-floating-actions"
-                  style={{
-                    top: `${PAD_TOP + 6}px`,
-                    right: `${canvasLayout.padR + 8}px`,
-                  }}
-                  onPointerDown={(e) => e.stopPropagation()}
-                >
-                  <button
-                    id="btn-canvas-separate-signals"
-                    type="button"
-                    className="btn btn-xs btn-primary subplot-action-btn"
-                    onClick={() => updateSettings({ ...settings, layoutMode: 'separate' })}
-                    title="Separate overlaid signals into individual stacked plots"
-                  >
-                    Separate Signals ({visibleSignals.length})
-                  </button>
-                </div>
-              )}
             </div>
           </div>
 
-          {/* Graphics Workspace Inspector Dock: Signal Watch, Cursors A/B, Limit Alarms, Math Signals, Trigger, Log Compare */}
+          {/* Graphics Workspace Inspector Dock: Signal Watch, Cursors, Limit Alarms, Math Signals, Trigger, Log Compare */}
           <ResizableDock
             ariaLabel="Graphics Signal Analysis Dock"
             storageKey="macvector.graphicsDockHeight.v1"
             defaultMaxHeight={inspectorTab === 'compare' || inspectorTab === 'uds' ? 440 : 270}
           >
             <div className="resizable-dock-header">
-              <div className="segmented-toggle" role="tablist" aria-label="Signal Analysis Tools">
+              <div className="segmented-toggle graphics-dock-tabs" role="tablist" aria-label="Signal Analysis Tools">
                 <button
                   id="tab-graphics-watch"
                   type="button"
@@ -2758,12 +1917,9 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
                   role="tab"
                   aria-selected={inspectorTab === 'cursors'}
                   className={`segmented-btn ${inspectorTab === 'cursors' ? 'active' : ''}`}
-                  onClick={() => {
-                    setInspectorTab('cursors');
-                    if (!cursorsEnabled) setCursorsEnabled(true);
-                  }}
+                  onClick={() => setInspectorTab('cursors')}
                 >
-                  Cursors A/B
+                  Cursors
                 </button>
                 <button
                   id="tab-graphics-limits"
@@ -2873,7 +2029,7 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
 
                 {watchRows.length === 0 ? (
                   <div className="text-muted-xs" style={{ padding: '6px 2px' }}>
-                    Select signals from the catalog to monitor live Current, Min, Max, and Mean statistics.
+                    Add a signal to see its current, lowest, highest and average value.
                   </div>
                 ) : (
                   <table className="data-table" aria-label="Signal Watch Statistics Table">
@@ -2957,178 +2113,25 @@ export const GraphicsWindow: React.FC<GraphicsWindowProps> = ({
               </div>
             )}
 
-            {/* 2. Existing Cursor Position Controls & Delta-Time / Delta-Value Readout Table */}
+            {/* 2. Cursor times and values */}
             {inspectorTab === 'cursors' && (
-              <div
-                role="region"
-                aria-label="Cursor Delta Measurement Readout"
-                style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: '12px',
-                  }}
-                >
-                  <div className="mono text-sm" style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
-                    <span>
-                      Cursor A:{' '}
-                      <strong style={{ color: settings.cursorAColor }}>
-                        {cursorMetrics.tA.toFixed(3)} s
-                      </strong>
-                    </span>
-                    <span>
-                      Cursor B:{' '}
-                      <strong style={{ color: settings.cursorBColor }}>
-                        {cursorMetrics.tB.toFixed(3)} s
-                      </strong>
-                    </span>
-                    <span>
-                      Δt:{' '}
-                      <strong style={{ color: 'var(--accent-emerald)' }}>
-                        {cursorMetrics.dt.toFixed(3)} s ({(cursorMetrics.dt * 1000).toFixed(1)} ms)
-                      </strong>
-                    </span>
-                    <span title="Frequency if A and B mark one period">
-                      1/Δt: <strong>{formatDeltaRate(cursorMetrics.dt) ?? '—'}</strong>
-                    </span>
-                    <span className="text-muted-xs" style={{ fontFamily: 'var(--font-sans)' }}>
-                      Drag A / B handles on graph · Shift+Click for B
-                    </span>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                    <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                      <span style={{ color: settings.cursorAColor, fontWeight: 700 }}>A</span> (%):
-                      <input
-                        id="inp-cursor-a-pos"
-                        name="cursor_a_pct"
-                        title="Cursor A Time Position Percent"
-                        type="number"
-                        min={0}
-                        max={100}
-                        step={0.5}
-                        className="input mono"
-                        style={{ width: '64px', padding: '2px 6px' }}
-                        value={Math.round(cursorAPct * 10) / 10}
-                        onChange={(e) =>
-                          setCursorAPct(Math.max(0, Math.min(100, Number(e.target.value))))
-                        }
-                      />
-                    </label>
-                    <label className="text-xs" style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                      <span style={{ color: settings.cursorBColor, fontWeight: 700 }}>B</span> (%):
-                      <input
-                        id="inp-cursor-b-pos"
-                        name="cursor_b_pct"
-                        title="Cursor B Time Position Percent"
-                        type="number"
-                        min={0}
-                        max={100}
-                        step={0.5}
-                        className="input mono"
-                        style={{ width: '64px', padding: '2px 6px' }}
-                        value={Math.round(cursorBPct * 10) / 10}
-                        onChange={(e) =>
-                          setCursorBPct(Math.max(0, Math.min(100, Number(e.target.value))))
-                        }
-                      />
-                    </label>
-                    <label
-                      className="text-xs"
-                      style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}
-                      title="While paused, a dragged cursor jumps to the nearest recorded sample"
-                    >
-                      <input
-                        id="chk-cursors-snap"
-                        type="checkbox"
-                        checked={measurePrefs.snapToSamples}
-                        onChange={(e) => updateMeasurePrefs({ snapToSamples: e.target.checked })}
-                      />
-                      Snap to samples (paused)
-                    </label>
-                    <button
-                      id="btn-cursors-reset"
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => {
-                        setCursorAPct(30);
-                        setCursorBPct(75);
-                      }}
-                      title="Reset Cursors A and B to 30% and 75%"
-                    >
-                      Reset A/B
-                    </button>
-                  </div>
-                </div>
-
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Signal</th>
-                      <th>
-                        {settings.layoutMode === 'separate'
-                          ? 'Plot / Scale'
-                          : settings.layoutMode === 'grouped'
-                          ? 'Pane'
-                          : 'Axis'}
-                      </th>
-                      <th>Value @ Cursor A</th>
-                      <th>Value @ Cursor B</th>
-                      <th>Delta (ΔY = B − A)</th>
-                      <th title="Lowest recorded sample between A and B">Min A–B</th>
-                      <th title="Highest recorded sample between A and B">Max A–B</th>
-                      <th title="Average of the recorded samples between A and B">Mean A–B</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {cursorMetrics.rows.map((r, rIdx) => (
-                      <tr key={r.key} style={{ opacity: r.visible === false ? 0.5 : 1 }}>
-                        <td className="mono" style={{ fontWeight: 600 }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                            <input
-                              type="color"
-                              className="color-swatch-input compact"
-                              value={r.color}
-                              title={`Change color for ${r.label}`}
-                              onChange={(e) => onChangeColor(r.key, e.target.value)}
-                            />
-                            <span style={{ color: r.color }}>{r.label}</span>
-                          </span>
-                        </td>
-                        <td className="mono">
-                          {settings.layoutMode === 'separate'
-                            ? autoScale
-                              ? `Plot #${rIdx + 1} (Auto)`
-                              : r.yMin != null && r.yMax != null
-                                ? `Plot #${rIdx + 1} (${r.yMin}..${r.yMax})`
-                                : `Plot #${rIdx + 1} (Held)`
-                            : settings.layoutMode === 'grouped'
-                              ? `Plot ${r.resolvedPane}`
-                              : r.axis}
-                        </td>
-                        <td className="mono">
-                          {r.valA !== null ? formatReading(r.valA, r.unit) : 'No sample'}
-                        </td>
-                        <td className="mono">
-                          {r.valB !== null ? formatReading(r.valB, r.unit) : 'No sample'}
-                        </td>
-                        <td className="mono" style={{ fontWeight: 600, color: 'var(--accent-emerald)' }}>
-                          {formatSignedReading(r.dy, r.unit)}
-                        </td>
-                        <td className="mono">{formatReading(r.stats?.min ?? null, r.unit)}</td>
-                        <td className="mono">{formatReading(r.stats?.max ?? null, r.unit)}</td>
-                        <td className="mono" title={`${r.stats?.count ?? 0} samples`}>
-                          {formatReading(r.stats?.mean ?? null, r.unit)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <CursorReadoutPanel
+                mode={cursorMode}
+                onChangeMode={handleChangeCursorMode}
+                layoutMode={settings.layoutMode}
+                rows={cursorMetrics.rows}
+                tA={cursorMetrics.tA}
+                tB={cursorMetrics.tB}
+                newest={cursorMetrics.newest}
+                aPct={cursorAPct}
+                bPct={cursorBPct}
+                onChangeAPct={setCursorAPct}
+                onChangeBPct={setCursorBPct}
+                colorA={settings.cursorAColor}
+                colorB={settings.cursorBColor}
+                snapToSamples={measurePrefs.snapToSamples}
+                onChangeSnap={(snapToSamples) => updateMeasurePrefs({ snapToSamples })}
+              />
             )}
 
             {/* 3. Feature 9: Configurable Signal Limits & Non-Spam Audible Warnings */}
