@@ -6,7 +6,7 @@
 
 ![MacVector in light mode with the CAN trace and live speed plots side by side](docs/screenshots/workspace.png)
 
-*Split: Trace + Graphics (⌘3) shows incoming frames alongside motor and engine speed. The live screenshots use the built-in simulators.*
+*Split: Trace + Graphics (⌘3) shows incoming frames alongside motor and engine speed. Unless noted otherwise, the live screenshots use the built-in simulators.*
 
 ## What you can do
 
@@ -105,7 +105,7 @@ To look for signals that the DBC does not describe, select a message and choose 
 
 Open **Graphics Plotter** (⌘2). The default plots show **MotorRPM** in blue and **EngineSpeed** in green. Add another signal with **+ Plot** in Trace Monitor or under **Add signals** on the left.
 
-![Separate motor and engine speed plots with two draggable time cursors and the Signal Watch table](docs/screenshots/graphics.png)
+![Separate motor and engine speed plots with two time cursors, the value change between them and the Signal Watch table](docs/screenshots/graphics.png)
 
 - **Plot size** sets the height of all plots at once. **Y scale** gives each plot its own range, one common range, or a minimum and maximum that you set for all plots.
 - Click the chart to place one **cursor** and read every signal at that time. **Shift+click** adds a second one and shows the elapsed time and the change in each signal. **Esc** removes them.
@@ -196,9 +196,13 @@ Stop measurement and open **Bus & Hardware Config**. Choose an available adapter
 | `slcan` | Serial adapters such as CANable with slcan firmware | No |
 | `socketcan` | Linux kernel CAN drivers | Depends on the adapter |
 
+![Graphics Plotter with one minute of engine speed, vehicle speed and oil pressure received through a PCAN-USB adapter](docs/screenshots/pcan-live.png)
+
+*MacVector 1.0.1 on macOS with a PCAN-USB adapter at 500 kbit/s. An STM32F407 board sends simulated J1939 truck data, not data from a vehicle.*
+
 `gs_usb`, CANalyst-II and PCAN FD have not yet been tested with real adapters.
 
-- **Listen Only** blocks transmission on supported PCAN and virtual channels. It also pauses the virtual simulator. A PCAN channel will fail to open if its driver cannot enable passive mode.
+- **Listen Only** blocks transmission on supported PCAN and virtual channels. It also pauses the virtual simulator. A PCAN channel will fail to open if its driver cannot enable passive mode. A passive adapter does not acknowledge frames, so leave **Listen Only** off when MacVector and one other device are the only nodes on the bus.
 - **Hardware transmission** requires confirmation. The engine accepts one confirmation for one send of that exact message, and it expires after two minutes. Editing the message or reconnecting the channel cancels it. **TX accepted** means the driver accepted the write. It does not confirm that another device received the frame.
 - **Reconnect** a disconnected PCAN channel after the adapter returns. Its previous transmit jobs stay stopped until you explicitly restart them.
 
